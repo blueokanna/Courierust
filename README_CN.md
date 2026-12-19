@@ -42,7 +42,7 @@
 
 ### std 网络层
 
-- **工作窃取线程池**（`courierust_pool`）：每个 worker 一条本地 LIFO 栈 + 全局 FIFO 窃取队列；任务可嵌套提交，窃取时优先挑空闲最久的 worker。
+- **任务队列**（`courierust_pool`）。`WorkQueue<T, N>` 使用内联存储，`PermitPool` 可按任务、连接或字节共享配额。两者都支持 `no_std` 和没有指针宽度原子操作的目标。启用 `std` 后，`ThreadPool` 将外部任务送入全局 FIFO，子任务优先留在本地，空闲线程可取走其他线程最早的任务。`try_spawn` 持有名额直到任务结束，超额时原样返回闭包。`join()` 会等待包括子任务在内的全部工作完成。
 - **客户端**（`courierust_client`）：
   - HTTP/1.1 keep-alive 连接池按 authority 分组并有上限；
   - HTTP/2 连接由独立 driver 多路复用；连接数达到 `max_connections_per_host` 上限时按**加权负载**选连接（活跃流 + 在途请求体字节 + 封顶的 EWMA 服务时间）；
@@ -78,7 +78,7 @@ RFC 9218 用 8 个 urgency 级别替代了旧版依赖树。我们把它实现�
 
 默认服务端路径是 accept 线程 + 事件循环线程 + 若干 event worker。陷阱在于：事件循环会阻塞在 `select`/`poll` 上，而*控制消息*（新连接、worker 刚服务完需要重新注册的连接）走 mpsc 通道。如果事件循环只在下一次 poll tick 才看到它们，每个 keep-alive 往返就要多付一整个 poll 超时（这就是当初那个 ~5 ms 的 P99 尖峰）。修法是一条 **self-pipe**：一对回环 socket，读端注册进 poller，于是 accept 线程和任何 worker 都能在消息入队的*那一刻*用一个字节打断阻塞的 poll。socket 就绪（客户端发数据）本来就会立刻唤醒 poll；有了 self-pipe，*消息*唤醒也是即时的，poll 超时只在完全没有事情发生时限定等待长度——它不在请求延迟路径上。就绪连接按**批**派发给 worker（每 16 个 id 一条通道消息），Windows 上 `select` 分批后每个后续批次都用零超时，因此第 k 批里就绪的 socket 不会被第 0..k-1 批的超时拖累。
 
-慢连接与空闲羊群的防护在 worker 介入之前就完成：不完整的请求挂在 poller 上（零 worker），超过 `idle_timeout` 的连接被回收，`max_connections` 直接封顶驻留连接数。
+未收完整的请求挂在 poller 上，不占用工作线程。空闲超过 `idle_timeout` 的连接会被回收。每个 TCP 监听器在入队前执行 `max_connections` 限制，转交给 TLS、HTTP/2、WebSocket 或隧道后仍保留名额。
 
 等待集合的诚实性是构造保证的：连接结束时 worker 把 socket 句柄交给事件循环，事件循环**先注销描述符再关闭它**，所以等待集合里永远不会出现已关闭的 socket（Winsock 的 `select` 会因一个坏描述符让整个等待集合失败，而 POSIX `poll` 只为该项报错）。万一等待仍然失败，事件循环会按连接注册表重建等待集合并退避，而不是空转——自愈次数计入 `Stats::event_wait_errors`，健康运行恒为 0（详见 [`src/courierust_server/README_CN.md`](https://github.com/blueokanna/Courierust/blob/main/src/courierust_server/README_CN.md)）。
 
@@ -416,6 +416,7 @@ flowchart TB
         BYTES["courierust_bytes<br/>Bytes · BytesMut"]
         IO["courierust_io<br/>Read · Write trait"]
         ERR["courierust_error<br/>统一错误类型"]
+        QUEUE["courierust_pool<br/>WorkQueue"]
     end
 
     %% ==================================================
@@ -447,6 +448,7 @@ flowchart TB
     BYTES -.-> H2
     BYTES -.-> H3
     IO -.-> NET
+    QUEUE --> POOL
 
     H1 --> CLIENT
     H1 --> SERVER
@@ -464,7 +466,7 @@ flowchart TB
     classDef core font-weight:bold;
     classDef runtime font-weight:bold;
 
-    class HTTP,H1,HPACK,H2,QUIC,H3,WS,DEFLATE,FP,CRYPTO,BYTES,IO,ERR core;
+    class HTTP,H1,HPACK,H2,QUIC,H3,WS,DEFLATE,FP,CRYPTO,BYTES,IO,ERR,QUEUE core;
     class TLS,NET,POOL,BODY,CLIENT,SERVER,GRPC runtime;
 ```
 
@@ -524,7 +526,7 @@ cargo fuzz run --fuzz-dir fuzz h2_frame -- -max_total_time=20
 下面的数量按测试二进制区分，可与一次实际运行一一对应：
 
 - **单元测试**（`cargo test --lib`）：覆盖 HPACK 全部 RFC 向量（C.2/C.3/C.4/C.5/C.6）、Huffman 编解码（含解码输出上限）、帧编解码、状态机、流控、WUCS 调度、JA3/JA4 公开记录比对、指纹解析、TLS 1.3 握手与 RFC 8448 密钥调度、TLS 1.2 握手（ECDHE-RSA/ECDSA AEAD 套件、PRF、RFC 5746 重协商回显、Ed25519 ServerKeyExchange 签名/验证）、X25519/Ed25519/ECDSA/RSA 原语、DEFLATE/gzip 编解码（往返、CRC-32 向量、损坏拒绝、输出上限、与 Python zlib 输出交叉验证，以及覆盖距离码 22-29 的远距离向量）、**WebSocket 引擎**（掩码相位表、最短长度编码、控制帧规则、增量 UTF-8 校验、握手解析、共享关闭标志、RFC 7692 协商）、轮询器 self-pipe（唤醒描述符）语义与「已关闭描述符」契约、h2 池的加权负载记账、`application/x-www-form-urlencoded` 编解码（WHATWG 透传集、`+`/`%XX` 往返、拒绝畸形转义与非 UTF-8）、h1/h2/h3 共用的字段值字符类，以及按 RFC 8446 §4.6.1 逐字段走线的 `NewSessionTicket` 线格式（空的扩展向量仍然是向量）与「武装的读截止时间在每个平台都表现为 `Timeout`」这条契约，PEM 读取器（护甲规则、三种私钥容器）、`Identity` 加载（PEM/DER 校验、私钥与证书不匹配、`Debug` 只打印私钥长度而非字节）、同时带两种分帧时的拒绝判定（RFC 9112 §6.1 / CWE-444），以及按 RFC 3986 §5.4 参考向量核对的重定向解析。
-- **集成测试 88 个**（`tests/integration.rs`）：真实 TCP 环回上的 h1/h2/HTTPS 请求往返、keep-alive 复用、chunked、重定向、h2 并发多路复用、流式响应、大体积流控往返、gRPC unary/服务端流/客户端流/双向流与错误状态/trailers/deadline 执行、gzip 往返、`grpc.health.v1.Health` `Check` + `Watch`、RFC 7540 §3.2 `h2c` Upgrade、并发证明（慢流不阻塞同连接其他流；大量空闲流按连接而非按流占 worker；空闲连接羊群不阻塞新请求；事件调度器回收 slow-loris 并执行 `max_connections`；服务端流式响应按短节奏冲刷；单条 h2 连接并发突发不饥饿）、**请求构建**（`Client::request` 与快捷方法发全部动词、`query`/`form` 编码、basic/bearer 认证、客户端默认头与请求自身字段的优先级、跨源重定向不被带回默认凭据、h1 与 h2 上的每请求截止时间且连接仍可复用、含 CR/LF 的头值在 h1/h2 均被拒绝）、**h1 分帧回归**（`Content-Length: 0` 必须被应答而不是挂起；HEAD 响应到头部块就结束），以及 **TLS 策略/加固**（信任拒绝、过期证书、不可信签发链、自签名但显式信任、主机名不匹配、ALPN 一致、TLS 1.2 与 TLS 1.3 分别用 RSA / P-384 / Ed25519 身份的完整往返、纯 TLS 1.3 客户端拒绝 TLS 1.2 服务器——绝不静默降级——与 RFC 8446 降级哨兵、握手中断失败、畸形 TLS 输入存活、`verify:false`），以及 **PEM 身份加载**（用 `tests/certs/*.pem` 的 OpenSSL 夹具启动的服务端能真的服务请求；带中间证书的链加载为两张证书；取自另一张证书的私钥在加载时被拒绝），以及 **请求走私防护**（同时带两种分帧的请求被**两个驱动**同样以 `400` 回答，其后面流水线发送的字节绝不会被当作第二个请求解析）和相对 `Location` 按请求路径解析（RFC 3986 §5.2）。
+- **集成测试**（`tests/integration.rs`）覆盖 TLS、排队中的 HTTP/2 和独立 `CONNECT` 隧道的连接上限、真实 TCP 环回上的 h1/h2/HTTPS 请求往返、keep-alive 复用、chunked、重定向、h2 并发多路复用、流式响应、大体积流控往返、gRPC unary/服务端流/客户端流/双向流与错误状态/trailers/deadline 执行、gzip 往返、`grpc.health.v1.Health` `Check` + `Watch`、RFC 7540 §3.2 `h2c` Upgrade、并发证明（慢流不阻塞同连接其他流；大量空闲流按连接而非按流占 worker；空闲连接羊群不阻塞新请求；事件调度器回收 slow-loris 并执行 `max_connections`；服务端流式响应按短节奏冲刷；单条 h2 连接并发突发不饥饿）、**请求构建**（`Client::request` 与快捷方法发全部动词、`query`/`form` 编码、basic/bearer 认证、客户端默认头与请求自身字段的优先级、跨源重定向不被带回默认凭据、h1 与 h2 上的每请求截止时间且连接仍可复用、含 CR/LF 的头值在 h1/h2 均被拒绝）、**h1 分帧回归**（`Content-Length: 0` 必须被应答而不是挂起；HEAD 响应到头部块就结束），以及 **TLS 策略/加固**（信任拒绝、过期证书、不可信签发链、自签名但显式信任、主机名不匹配、ALPN 一致、TLS 1.2 与 TLS 1.3 分别用 RSA / P-384 / Ed25519 身份的完整往返、纯 TLS 1.3 客户端拒绝 TLS 1.2 服务器——绝不静默降级——与 RFC 8446 降级哨兵、握手中断失败、畸形 TLS 输入存活、`verify:false`），以及 **PEM 身份加载**（用 `tests/certs/*.pem` 的 OpenSSL 夹具启动的服务端能真的服务请求；带中间证书的链加载为两张证书；取自另一张证书的私钥在加载时被拒绝），以及 **请求走私防护**（同时带两种分帧的请求被**两个驱动**同样以 `400` 回答，其后面流水线发送的字节绝不会被当作第二个请求解析）和相对 `Location` 按请求路径解析（RFC 3986 §5.2）。
 - **HTTP/3 测试 14 个**（`tests/h3.rs` + `tests/h3_key_update.rs`）：QUIC v1 + TLS 1.3 真实 UDP 套接字、走公共 `Client`/`Server`：GET/POST 往返、池化连接复用、双向 256 KiB 请求/响应流控、并发多路复用、每请求 deadline 执行、HEAD 响应不等 handler 的流式 body、双向 key update，以及 H3 TLS 安全（不信任 / 过期 / 错误证书链 / 主机名不匹配证书均在握手阶段拒绝）。
 - **HTTP/2 加固测试 39 个**（`tests/h2_hardening.rs`）：恶意帧输入（超长帧、畸形 SETTINGS/PING/WINDOW_UPDATE、填充越界的 PADDED HEADERS、流级零增量 `WINDOW_UPDATE` 必须停留在流级错误、空闲流上的 `WINDOW_UPDATE`、流控窗口溢出、HPACK 头表与 Huffman 炸弹、截断/EOS Huffman、伪头顺序、`content-length` 不一致、非法 `transfer-encoding`/`connection` 系头、含 NUL/CR/LF 的字段值报流错误而非连接错误、两端 `SETTINGS_MAX_CONCURRENT_STREAMS` 强制、`h2c` 存活检测：SETTINGS_TIMEOUT 与 keepalive 死对端检测）。
 - **WebSocket 端到端测试 37 个**（`tests/ws.rs`）：真实服务端 + 真实客户端 + 真实 socket，覆盖升级握手（含 RFC 6455 accept-key 官方向量）、双向掩码、带交错控制帧的分片重组、`permessage-deflate` 协商与 RFC 7692 互操作、UTF-8 失败码、关闭握手的干净性、本 crate TLS 上的 `wss://`、其他线程推送、握手上携带客户端默认头、Origin / 子协议策略、帧/消息/队列上限，以及 reactor 回归（一条连接关闭后仍打开的连接必须继续被服务；健康 reactor 的等待自愈次数为 0）。

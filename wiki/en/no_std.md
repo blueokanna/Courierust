@@ -14,8 +14,10 @@ The protocol core compiles for `no_std + alloc` with **zero** dependencies. This
 | `courierust_crypto` | MD5, SHA-256 |
 | `courierust_bytes` / `courierust_io` | byte buffers, Read/Write traits |
 | `courierust_error` | unified error type |
+| `courierust_pool::WorkQueue<T, N>` | inline job storage, owner LIFO and peer FIFO, no atomics |
+| `courierust_pool::PermitPool` | shared capacity with one allocation, `Arc` and atomics or single-threaded `Rc` and `Cell` |
 
-What requires `std` (behind the default feature): `courierust_pool`, `courierust_net`, `courierust_tls`, `courierust_body`, `courierust_client`, `courierust_server`, `courierust_grpc`.
+The default `std` feature adds `courierust_pool::ThreadPool`, `courierust_net`, `courierust_tls`, `courierust_body`, `courierust_client`, `courierust_server` and `courierust_grpc`.
 
 ## Enable it
 

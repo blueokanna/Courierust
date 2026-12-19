@@ -152,7 +152,7 @@ let handler = |_req: Request<Body>| -> Response<Body> {
 - 默认启用事件驱动连接路径。不完整或低速的明文 HTTP/1.1 连接会停放在轮询器中，不会一连接占用一个 worker。`max_connections` 默认是 1024，`0` 才是显式的无限制设置。`event_driven: false` 是旧版兼容模式，暴露到生产网络时必须配合有限的 `max_connections`。
 
 - 无响应体的 HTTP/1.1 响应会显式补 `Content-Length: 0`；长度未知时发 chunked。
-- 明文 HTTP/1.1 全平台默认走事件调度器：半截请求挂在轮询器上（零 worker），超过 `ServerConfig::idle_timeout` 的空转连接被回收，`max_connections` 封顶驻留连接数。TLS 与 HTTP/2 连接走阻塞池，由 `handshake_timeout` / `h2_idle_timeout` 约束。设 `event_driven: false` 恢复旧的每连接一池任务模型。
+- 明文 HTTP/1.1 默认走事件调度器。未收完整的请求挂在轮询器上，不占用工作线程。空闲超过 `ServerConfig::idle_timeout` 的连接会被回收。每个 TCP 监听器在入队前执行 `max_connections` 限制，转交给 TLS、HTTP/2、WebSocket 或隧道后仍保留名额。TLS 与 HTTP/2 走阻塞池，受 `handshake_timeout` 和 `h2_idle_timeout` 约束。设 `event_driven: false` 恢复每连接一个池任务的模型，同样受连接上限约束。
 - **同步 handler** 阻塞多久就占住事件 worker 多久——与任何同步服务器一致。流式场景用 channel body（`Body::Channel`，或 `courierust_body::channel()`），worker 可及时归还：生产者两块钱之间连接是挂起的，生产者的 `send` 直接唤醒 reactor（`Body::Stream`）；裸 `Body::Channel` 没有生产者侧唤醒，则转为轮询。对 `Connection: close` 请求的流式响应会完整写完再关连接。
 - gRPC 服务器就是这层之上的薄封装，见 [gRPC 使用指南](gRPC-使用指南)。
 

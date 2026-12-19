@@ -120,7 +120,7 @@ QUIC v1 packet protection (RFC 9001 §5): Initial keys derived from the connecti
 
 ## pool
 
-The work-stealing scheduler under every server and client connection: per-worker LIFO caches, a global FIFO steal queue, nested job submission, and the idle-longest preference.
+The example exercises a fixed-capacity `WorkQueue` and a byte budget using `PermitPool`. With `std` it also demonstrates retry after `try_spawn` rejection, independent jobs, nested submission and `ThreadPool::join()`. Run `cargo run --no-default-features --example pool` to exercise the portable queue and budget.
 
 ## bytes
 

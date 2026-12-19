@@ -7,7 +7,7 @@ use alloc::string::ToString;
 use core::fmt;
 
 /// A request target: path + optional query, origin-form (`/x?y`),
-/// asterisk-form (`*`) or absolute-form (proxy).
+/// asterisk-form (`*`), absolute-form (proxy) or CONNECT authority-form.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PathAndQuery(Bytes);
 
@@ -37,6 +37,27 @@ impl PathAndQuery {
             return Err(Error::protocol("invalid absolute target"));
         }
         Ok(Self(Bytes::from(b)))
+    }
+
+    /// Parse a CONNECT destination without relaxing ordinary request targets.
+    pub(crate) fn from_connect_authority(bytes: &[u8]) -> Result<Self> {
+        let authority = core::str::from_utf8(bytes)
+            .map_err(|_| Error::protocol("invalid CONNECT authority"))?;
+        let (host, port) = authority
+            .rsplit_once(':')
+            .ok_or_else(|| Error::protocol("CONNECT requires an explicit port"))?;
+        parse_port(port)?;
+        if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            ip.parse::<core::net::Ipv6Addr>()
+                .map_err(|_| Error::protocol("invalid CONNECT IPv6 address"))?;
+        } else if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(Error::protocol("invalid CONNECT host"));
+        }
+        Ok(Self(Bytes::from(bytes)))
     }
 
     /// A static target (assumed valid).

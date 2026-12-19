@@ -1,21 +1,46 @@
-//! Work-stealing thread pool demo — the scheduler under every
-//! server/client connection in the crate.
-//!
-//! The single innovation demonstrated here is *the work-stealing model
-//! in isolation*: each worker keeps a private LIFO stack (hot, recently
-//! submitted tasks), while a global FIFO queue lets any idle worker
-//! steal work from another's tail. Tasks may also submit nested tasks.
-//!
-//! Run with `cargo run --example pool`.
-
-use courierust::courierust_pool::ThreadPool;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+//! `cargo run --example pool` exercises the server's worker pool.
+//! `cargo run --no-default-features --example pool` exercises the portable queue and budget.
 
 fn main() -> std::io::Result<()> {
+    use courierust::courierust_pool::{PermitPool, WorkQueue};
+
+    let bytes = PermitPool::new(4096);
+    let held = bytes.try_acquire_many(3072).unwrap();
+    assert!(bytes.try_acquire_many(2048).is_none());
+    drop(held);
+    assert_eq!(bytes.available(), 4096);
+
+    let mut ready = WorkQueue::<_, 2>::new();
+    ready.push("first").unwrap();
+    ready.push("second").unwrap();
+    assert_eq!(ready.push("retry"), Err("retry"));
+    assert_eq!(ready.pop(), Some("second"));
+    assert_eq!(ready.steal(), Some("first"));
+
+    #[cfg(feature = "std")]
+    threaded()?;
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+fn threaded() -> std::io::Result<()> {
+    use courierust::courierust_pool::{PermitPool, ThreadPool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
     let pool = ThreadPool::with_size(4)?;
     println!("pool running with {} workers", pool.len());
+
+    let budget = PermitPool::new(1);
+    let held = budget.try_acquire().unwrap();
+    let retry = pool
+        .try_spawn(&budget, || println!("admitted after retry"))
+        .unwrap_err();
+    drop(held);
+    assert!(pool.try_spawn(&budget, retry).is_ok());
+    pool.join();
+    assert_eq!(budget.available(), 1);
 
     // --- 1. Parallel fan-out -----------------------------------------
     let counter = Arc::new(AtomicUsize::new(0));
@@ -26,7 +51,7 @@ fn main() -> std::io::Result<()> {
             c.fetch_add(1, Ordering::SeqCst);
         });
     }
-    wait_until(|| counter.load(Ordering::SeqCst) == jobs);
+    pool.join();
     assert_eq!(counter.load(Ordering::SeqCst), jobs);
     println!("{jobs} independent jobs completed");
 
@@ -51,32 +76,27 @@ fn main() -> std::io::Result<()> {
         });
     }
     let expected = parent_count * per_parent;
-    wait_until(|| nested.load(Ordering::SeqCst) == expected);
+    pool.join();
     assert_eq!(nested.load(Ordering::SeqCst), expected);
     println!("{parent_count} parent jobs spawned {expected} nested jobs");
 
     // --- 3. Concurrency: with 4 workers, 8 slow jobs overlap ---------
     // Each job sleeps 50 ms; if the pool really runs 4 jobs at once,
-    // the whole batch takes ~100 ms (two waves), not 400 ms. `done`
-    // (not `running`) gates the wait, so we never exit before a single
-    // job has even started.
+    // the whole batch takes roughly 100 ms (two waves).
     let running = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let start = Instant::now();
     for _ in 0..8 {
         let running = running.clone();
-        let done = done.clone();
         let peak = peak.clone();
         pool.spawn(move || {
             let now = running.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(now, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(50));
             running.fetch_sub(1, Ordering::SeqCst);
-            done.fetch_add(1, Ordering::SeqCst);
         });
     }
-    wait_until(|| done.load(Ordering::SeqCst) == 8);
+    pool.join();
     let elapsed = start.elapsed();
     println!(
         "8 x 50ms jobs finished in {:?} (peak {}/4 workers busy)",
@@ -88,15 +108,5 @@ fn main() -> std::io::Result<()> {
         "the pool should overlap slow jobs across workers"
     );
 
-    println!("pool drops cleanly (workers joined on Drop)");
     Ok(())
-}
-
-/// Spin until `cond` is true (the pool exposes no completion signal).
-fn wait_until(cond: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !cond() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(cond(), "timed out waiting for pool jobs");
 }

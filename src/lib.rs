@@ -6,8 +6,8 @@
 //! `courierust_fingerprint`, `courierust_crypto`, `courierust_bytes`,
 //! `courierust_io`, `courierust_error`) compiles on `no_std + alloc`
 //! with **zero** third-party dependencies. The `std` feature (enabled by
-//! default) adds the threaded networking layer: `courierust_pool`
-//! (work-stealing scheduler), `courierust_net`, `courierust_tls` (the
+//! default) adds the threaded networking layer, including the thread
+//! pool, `courierust_net`, `courierust_tls` (the
 //! TLS 1.2/1.3 stack), `courierust_body` (channel-backed streaming
 //! bodies), `courierust_client` (the h1 pool, the h2/h3 drivers and the
 //! WebSocket client), `courierust_server` (the event-driven scheduler
@@ -24,8 +24,10 @@
 //!
 //! Design highlights:
 //!
-//! * **Multi-core parallelism** — a work-stealing thread pool with
-//!   per-worker LIFO caches and a global FIFO steal queue; client pools
+//! * **Multi-core parallelism** — [`courierust_pool::WorkQueue`] and
+//!   [`courierust_pool::PermitPool`] work without `std`. The threaded
+//!   pool uses one queue per worker for nested
+//!   jobs and a global FIFO for external submissions. Client pools
 //!   are shared per authority, and up to `max_connections_per_host` a
 //!   request opens a fresh HTTP/2 connection. At that cap the pool picks
 //!   the *least-loaded* connection — active streams plus in-flight
@@ -117,6 +119,7 @@ pub mod courierust_h3;
 pub mod courierust_hpack;
 pub mod courierust_http;
 pub mod courierust_io;
+pub mod courierust_pool;
 pub mod courierust_quic;
 #[cfg(feature = "std")]
 pub mod courierust_tls;
@@ -130,8 +133,6 @@ pub mod courierust_client;
 pub mod courierust_grpc;
 #[cfg(feature = "std")]
 pub mod courierust_net;
-#[cfg(feature = "std")]
-pub mod courierust_pool;
 #[cfg(feature = "std")]
 pub mod courierust_server;
 

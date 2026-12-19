@@ -33,6 +33,7 @@ pub struct RequestLine {
 /// Parse a request line (`METHOD SP target SP HTTP/x.y`). Strict RFC 9112
 /// §3: exactly three tokens, version required; trailing junk is rejected
 /// so a proxy and this server cannot disagree on message boundaries.
+/// CONNECT requires a host and explicit port (RFC 9112 §3.2.3).
 pub fn parse_request_line(line: &[u8]) -> Result<RequestLine> {
     let line = trim_crlf(line);
     let mut parts = line.split(|&b| b == b' ');
@@ -44,8 +45,12 @@ pub fn parse_request_line(line: &[u8]) -> Result<RequestLine> {
     let target = parts
         .next()
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| Error::protocol("missing request target"))
-        .and_then(PathAndQuery::from_bytes)?;
+        .ok_or_else(|| Error::protocol("missing request target"))?;
+    let target = if method == Method::CONNECT {
+        PathAndQuery::from_connect_authority(target)?
+    } else {
+        PathAndQuery::from_bytes(target)?
+    };
     let version = parts
         .next()
         .filter(|v| !v.is_empty())
@@ -944,6 +949,34 @@ mod tests {
         assert!(parse_request_line(b"GET / HTTP/1.1 garbage\r\n").is_err());
         assert!(parse_request_line(b"GET / HTTP/1.1 extra more\r\n").is_err());
         assert!(parse_request_line(b"GET /\r\n").is_err()); // missing version
+    }
+
+    #[test]
+    fn connect_requires_authority_with_explicit_port() {
+        for target in ["example.test:443", "127.0.0.1:80", "[::1]:65535"] {
+            let line = alloc::format!("CONNECT {target} HTTP/1.1\r\n");
+            assert_eq!(
+                parse_request_line(line.as_bytes()).unwrap().target.as_str(),
+                target
+            );
+        }
+        for target in [
+            "/",
+            "host",
+            ":443",
+            "host:0",
+            "host:65536",
+            "host:+80",
+            "user@host:80",
+            "host/path:80",
+            "::1:80",
+            "[bad]:443",
+            "host\t:80",
+        ] {
+            let line = alloc::format!("CONNECT {target} HTTP/1.1\r\n");
+            assert!(parse_request_line(line.as_bytes()).is_err(), "{target:?}");
+        }
+        assert!(parse_request_line(b"GET example.test:443 HTTP/1.1\r\n").is_err());
     }
 
     #[test]

@@ -14,8 +14,10 @@
 | `courierust_crypto` | MD5、SHA-256 |
 | `courierust_bytes` / `courierust_io` | 字节缓冲、Read/Write trait |
 | `courierust_error` | 统一错误类型 |
+| `courierust_pool::WorkQueue<T, N>` | 内联任务存储，本地后进先出，窃取先进先出，无需原子操作 |
+| `courierust_pool::PermitPool` | 一次分配的共享配额，使用 `Arc` 和原子操作，或单线程的 `Rc` 和 `Cell` |
 
-需要 `std`（在默认 feature 后面）的：`courierust_pool`、`courierust_net`、`courierust_tls`、`courierust_body`、`courierust_client`、`courierust_server`、`courierust_grpc`。
+默认开启的 `std` 特性提供 `courierust_pool::ThreadPool`、`courierust_net`、`courierust_tls`、`courierust_body`、`courierust_client`、`courierust_server`、`courierust_grpc`。
 
 ## 开启方式
 

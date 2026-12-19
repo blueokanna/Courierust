@@ -1,282 +1,123 @@
-//! A work-stealing thread pool for multi-core connection handling.
-//!
-//! * Each worker keeps a **private LIFO** queue (the most recently added
-//!   job is hottest in cache).
-//! * A **global FIFO** queue holds externally submitted jobs; workers
-//!   drain it only after their local queue is empty.
-//! * When both are empty, a worker **steals** the oldest job from a
-//!   random peer's local queue bottom (FIFO end — the job the owner is
-//!   least likely to touch), which is the classic work-stealing policy
-//!   that bounds per-worker idle time while preserving locality.
-//! * Idle workers park on a condition variable, so an idle pool burns no
-//!   CPU.
-//!
-//! Worker count defaults to the number of logical cores
-//! ([`std::thread::available_parallelism`]), which is what makes
-//! connection handling scale across cores.
+//! A bounded work queue and shared resource budgets for `no_std` executors.
+//! The `std` feature also provides a work-stealing thread pool.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread::{self, JoinHandle};
+mod permit;
+pub use permit::{Permit, PermitPool};
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+#[cfg(feature = "std")]
+mod threaded;
+#[cfg(feature = "std")]
+pub use threaded::ThreadPool;
 
-/// Shared pool state visible to every worker.
-struct Shared {
-    /// Global FIFO of externally submitted jobs.
-    global: Mutex<VecDeque<Job>>,
-    /// Signaled when a job lands in the global queue or shutdown starts.
-    has_work: Condvar,
-    /// Weak refs to all workers (for stealing). Weak avoids a cycle.
-    workers: Mutex<Vec<Weak<Worker>>>,
-    /// Set when the pool is shutting down.
-    shutdown: AtomicBool,
-    /// Sequence number bumped each time a worker parks; used as a victim
-    /// freshness hint.
-    park_seq: AtomicUsize,
+/// A fixed-capacity deque with separate owner and thief operations.
+///
+/// All `N` slots are inline. Operations take constant time and need no
+/// allocator, atomics or `Send` bound. The caller supplies synchronization
+/// if multiple workers share the queue. A zero-capacity queue rejects every
+/// push, which can be useful when disabling local buffering.
+///
+/// ```
+/// use courierust::courierust_pool::WorkQueue;
+///
+/// let mut ready = WorkQueue::<_, 2>::new();
+/// ready.push(10).unwrap();
+/// ready.push(20).unwrap();
+/// assert_eq!(ready.push(30), Err(30));
+/// assert_eq!(ready.pop(), Some(20));
+/// assert_eq!(ready.steal(), Some(10));
+/// ```
+pub struct WorkQueue<T, const N: usize> {
+    slots: [Option<T>; N],
+    head: usize,
+    len: usize,
 }
 
-struct Worker {
-    id: usize,
-    shared: Arc<Shared>,
-    /// Private LIFO queue (mutex protects against concurrent steals).
-    local: Mutex<VecDeque<Job>>,
-    /// The park-sequence value recorded when this worker last went idle.
-    idle_seq: AtomicUsize,
-}
-
-impl Worker {
-    fn run(&self) {
-        loop {
-            if self.shared.shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            // 1. Local LIFO. The pop is bound to a local first so that the
-            // `MutexGuard` is released before the job runs. In the
-            // `if let ... = self.local.lock()...` spelling the guard is a
-            // temporary of the scrutinee and lives for the whole body
-            // (edition 2021), which holds this worker's LIFO lock for the
-            // entire duration of the job — a peer's `steal()` would then
-            // block on the lock instead of taking the queued work, and the
-            // pool would degenerate into "every worker runs only its own
-            // queue", which is the opposite of what it is for.
-            let job = crate::lock(&self.local).pop_back();
-            if let Some(job) = job {
-                run_job(job);
-                continue;
-            }
-            // 2. Global FIFO.
-            {
-                let mut g = crate::lock(&self.shared.global);
-                if let Some(job) = g.pop_front() {
-                    drop(g);
-                    run_job(job);
-                    continue;
-                }
-            }
-            // 3. Steal the oldest job from a peer's local queue bottom.
-            if let Some(job) = self.steal() {
-                run_job(job);
-                continue;
-            }
-            // 4. Park until new work arrives or shutdown.
-            self.idle_seq.store(
-                self.shared.park_seq.fetch_add(1, Ordering::Relaxed) + 1,
-                Ordering::Relaxed,
-            );
-            let mut g = crate::lock(&self.shared.global);
-            while g.is_empty() && !self.shared.shutdown.load(Ordering::Acquire) {
-                // A `Condvar` wait can only report poisoning, and the guard
-                // is handed back inside the error: recovering keeps a worker
-                // parked instead of killing it.
-                g = self
-                    .shared
-                    .has_work
-                    .wait(g)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        }
-    }
-
-    /// Try to steal the oldest job from a random peer.
-    fn steal(&self) -> Option<Job> {
-        let workers = {
-            let w = crate::lock(&self.shared.workers);
-            if w.len() <= 1 {
-                return None;
-            }
-            w.iter()
-                .filter_map(|x| x.upgrade())
-                .filter(|x| x.id != self.id)
-                .collect::<Vec<Arc<Worker>>>()
-        };
-        if workers.is_empty() {
-            return None;
-        }
-        // Bias toward the worker that has been idle longest (smallest
-        // idle_seq) — it is least likely to wake up on its own.
-        let victim = workers
-            .iter()
-            .min_by_key(|w| w.idle_seq.load(Ordering::Relaxed))
-            .unwrap();
-        let stolen = crate::lock(&victim.local).pop_front();
-        stolen
-    }
-}
-
-/// Run a job, containing panics so a panicking job cannot kill the
-/// worker thread — a worker must survive arbitrary handler failures
-/// (including application handlers panicking on crafted input).
-fn run_job(job: Job) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-    if let Err(p) = result {
-        let msg = p
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| p.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown panic".to_string());
-        eprintln!("courierust pool: job panicked: {msg}");
-    }
-}
-
-/// A work-stealing thread pool.
-pub struct ThreadPool {
-    shared: Arc<Shared>,
-    workers: Arc<Vec<Arc<Worker>>>,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl Default for ThreadPool {
+impl<T, const N: usize> Default for WorkQueue<T, N> {
     fn default() -> Self {
-        Self::new().unwrap_or_else(|_| Self::with_size(1).expect("pool"))
+        Self::new()
     }
 }
 
-impl ThreadPool {
-    /// Create a pool with one worker per logical core.
-    pub fn new() -> std::io::Result<Self> {
-        let count = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        Self::with_size(count)
-    }
+impl<T, const N: usize> WorkQueue<T, N> {
+    const EMPTY: Option<T> = None;
 
-    /// Create a pool with `size` workers.
-    pub fn with_size(size: usize) -> std::io::Result<Self> {
-        let size = size.max(1);
-        let shared = Arc::new(Shared {
-            global: Mutex::new(VecDeque::new()),
-            has_work: Condvar::new(),
-            workers: Mutex::new(Vec::new()),
-            shutdown: AtomicBool::new(false),
-            park_seq: AtomicUsize::new(0),
-        });
-        let mut handles = Vec::with_capacity(size);
-        let mut worker_arcs = Vec::with_capacity(size);
-        for id in 0..size {
-            let worker = Arc::new(Worker {
-                id,
-                shared: shared.clone(),
-                local: Mutex::new(VecDeque::new()),
-                idle_seq: AtomicUsize::new(0),
-            });
-            worker_arcs.push(worker.clone());
-            crate::lock(&shared.workers).push(Arc::downgrade(&worker));
-            let w2 = worker.clone();
-            handles.push(
-                thread::Builder::new()
-                    .name(format!("courierust-worker-{id}"))
-                    .spawn(move || w2.run())?,
-            );
+    /// Create an empty queue, including in a `const` context.
+    pub const fn new() -> Self {
+        Self {
+            slots: [Self::EMPTY; N],
+            head: 0,
+            len: 0,
         }
-        Ok(Self {
-            shared,
-            workers: Arc::new(worker_arcs),
-            handles,
-        })
     }
 
-    /// Number of workers.
-    pub fn len(&self) -> usize {
-        self.workers.len()
+    /// Number of queued jobs.
+    pub const fn len(&self) -> usize {
+        self.len
     }
 
-    /// Whether the pool has no workers.
-    pub fn is_empty(&self) -> bool {
-        self.workers.is_empty()
+    /// Whether there are no jobs to run or steal.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
-    /// Submit a job. The job runs on whichever worker picks it up.
-    pub fn spawn<F>(&self, f: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        if self.shared.shutdown.load(Ordering::Acquire) {
-            return;
+    /// Whether the next push would return its job to the caller.
+    pub const fn is_full(&self) -> bool {
+        self.len == N
+    }
+
+    /// Append a job, returning it unchanged if all slots are occupied.
+    pub fn push(&mut self, job: T) -> Result<(), T> {
+        if self.is_full() {
+            return Err(job);
         }
-        crate::lock(&self.shared.global).push_back(Box::new(f));
-        self.shared.has_work.notify_one();
+        let tail = (self.head + self.len) % N;
+        self.slots[tail] = Some(job);
+        self.len += 1;
+        Ok(())
     }
-}
 
-impl Drop for ThreadPool {
-    fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.has_work.notify_all();
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
+    /// Take the newest job for the owner (LIFO).
+    pub fn pop(&mut self) -> Option<T> {
+        self.len = self.len.checked_sub(1)?;
+        self.slots[(self.head + self.len) % N].take()
+    }
+
+    /// Take the oldest job for a peer (FIFO).
+    pub fn steal(&mut self) -> Option<T> {
+        self.len = self.len.checked_sub(1)?;
+        let head = self.head;
+        self.head = (head + 1) % N;
+        self.slots[head].take()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use super::WorkQueue;
+    use alloc::string::String;
 
     #[test]
-    fn runs_jobs() {
-        let pool = ThreadPool::new().unwrap();
-        let counter = Arc::new(AtomicUsize::new(0));
-        let n = 128;
-        for _ in 0..n {
-            let c = counter.clone();
-            pool.spawn(move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            });
+    fn wraparound_preserves_both_ends_and_returns_overflow() {
+        let mut q = WorkQueue::<_, 3>::new();
+        for name in ["a", "b", "c"] {
+            q.push(String::from(name)).unwrap();
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while counter.load(Ordering::SeqCst) < n && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(counter.load(Ordering::SeqCst), n);
+        let overflow = q.push(String::from("d")).unwrap_err();
+        assert_eq!(q.steal().as_deref(), Some("a"));
+        q.push(overflow).unwrap();
+        assert_eq!(q.pop().as_deref(), Some("d"));
+        q.push(String::from("e")).unwrap();
+        assert_eq!(q.steal().as_deref(), Some("b"));
+        assert_eq!(q.pop().as_deref(), Some("e"));
+        assert_eq!(q.steal().as_deref(), Some("c"));
+        assert!(q.pop().is_none());
     }
 
     #[test]
-    fn jobs_can_spawn_jobs() {
-        let pool = Arc::new(ThreadPool::with_size(4).unwrap());
-        let counter = Arc::new(AtomicUsize::new(0));
-        let n = 32;
-        for _ in 0..n {
-            let c = counter.clone();
-            let p_inner = pool.clone();
-            // Jobs that re-submit work through the same pool.
-            pool.spawn(move || {
-                for _ in 0..4 {
-                    let c = c.clone();
-                    let p2 = p_inner.clone();
-                    p2.spawn(move || {
-                        c.fetch_add(1, Ordering::SeqCst);
-                    });
-                }
-            });
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while counter.load(Ordering::SeqCst) < n * 4 && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(counter.load(Ordering::SeqCst), n * 4);
+    fn zero_capacity_returns_ownership() {
+        let mut q = WorkQueue::<_, 0>::new();
+        assert_eq!(q.push(7), Err(7));
+        assert_eq!(q.pop(), None);
+        assert_eq!(q.steal(), None);
     }
 }

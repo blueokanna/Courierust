@@ -37,7 +37,7 @@ use crate::courierust_body::Body;
 use crate::courierust_http::request::Request;
 use crate::courierust_http::response::Response;
 use crate::courierust_net::stats::Stats;
-use crate::courierust_pool::ThreadPool;
+use crate::courierust_pool::{Permit, PermitPool, ThreadPool};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -170,14 +170,10 @@ pub struct ServerConfig {
     /// request-latency path. Larger values cut idle wakeups; 0 falls back
     /// to the 50 ms default.
     pub event_poll_timeout_ms: u64,
-    /// Maximum number of concurrently open connections the server will keep.
-    /// The default is finite; `0` means unlimited and is intended only for
-    /// explicitly controlled deployments. New connections
-    /// beyond this cap are closed immediately, bounding the file
-    /// descriptors and parked slots a herd of idle / slow-loris clients
-    /// can consume even before the idle timeout reaps them. This bounds
-    /// the event path; TLS and HTTP/2 connections are additionally
-    /// bounded by the worker pool and their idle timeouts.
+    /// Per-listener connection limit. TCP sockets count from admission
+    /// through queueing, processing and upgrades, including TLS and HTTP/2.
+    /// Excess sockets are closed before queueing. HTTP/3 applies the same
+    /// limit independently on UDP. Set `0` to explicitly disable the cap.
     pub max_connections: usize,
     /// TLS handshake timeout: a client that connects and then stalls
     /// mid-handshake releases its pool worker after this long (instead of
@@ -533,7 +529,8 @@ impl Server {
         if config.event_driven {
             return event::serve_event(self.listener, handler, config, pool, stop);
         }
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let admission = Admission::new(&config);
+        let config = Arc::new(config);
         // A stop request has to reach a thread parked in `accept`: the
         // handle keeps a second reference to the listener and connects to
         // it, which makes the blocked accept return one throwaway socket.
@@ -544,27 +541,12 @@ impl Server {
             }
             match stream {
                 Ok(stream) => {
-                    if let Some(s) = config.stats.as_deref() {
-                        s.connections_accepted
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if !try_reserve(&active, config.max_connections) {
-                        drop(stream);
+                    let Some(permit) = admission.accept() else {
                         continue;
-                    }
+                    };
                     let h = handler.clone();
                     let c = config.clone();
-                    let p = pool.clone();
-                    let active = active.clone();
-                    if let Some(s) = config.stats.as_deref() {
-                        s.connections_active
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    let permit = ConnectionPermit {
-                        active: active.clone(),
-                        stats: config.stats.clone(),
-                    };
-                    p.spawn(move || {
+                    pool.spawn(move || {
                         let _permit = permit;
                         // TLS handshakes (blocking) also run on the pool.
                         let _ = serve_connection(stream, h.as_ref(), &c);
@@ -635,42 +617,49 @@ fn identity_error(config: &ServerConfig) -> Option<&'static str> {
     }
 }
 
-fn try_reserve(active: &std::sync::atomic::AtomicUsize, limit: usize) -> bool {
-    if limit == 0 {
-        active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        return true;
+/// Each listener has its own budget even when multiple servers share stats.
+struct Admission {
+    budget: Option<PermitPool>,
+    stats: Option<Arc<Stats>>,
+}
+
+impl Admission {
+    fn new(config: &ServerConfig) -> Self {
+        Self {
+            budget: (config.max_connections != 0).then(|| PermitPool::new(config.max_connections)),
+            stats: config.stats.clone(),
+        }
     }
-    let mut current = active.load(std::sync::atomic::Ordering::Acquire);
-    loop {
-        if current >= limit {
-            return false;
+
+    fn accept(&self) -> Option<ConnectionPermit> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(stats) = &self.stats {
+            stats.connections_accepted.fetch_add(1, Relaxed);
         }
-        match active.compare_exchange_weak(
-            current,
-            current + 1,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(observed) => current = observed,
-        }
+        let slot = match &self.budget {
+            Some(budget) => Some(budget.try_acquire()?),
+            None => None,
+        };
+        let active = self.stats.as_ref().map(|stats| {
+            stats.connections_active.fetch_add(1, Relaxed);
+            stats.connections_active.clone()
+        });
+        Some(ConnectionPermit {
+            _slot: slot,
+            active,
+        })
     }
 }
 
-/// Own one legacy pool connection permit until the job exits. The pool
-/// catches panics at its worker boundary, so a decrement placed after the
-/// connection handler would be skipped on a panic and permanently consume
-/// the configured connection limit.
 struct ConnectionPermit {
-    active: Arc<std::sync::atomic::AtomicUsize>,
-    stats: Option<Arc<Stats>>,
+    _slot: Option<Permit>,
+    active: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        Stats::decrement(&self.active, 1);
-        if let Some(stats) = self.stats.as_deref() {
-            Stats::decrement(&stats.connections_active, 1);
+        if let Some(active) = &self.active {
+            Stats::decrement(active, 1);
         }
     }
 }

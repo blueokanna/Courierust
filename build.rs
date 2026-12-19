@@ -514,24 +514,16 @@ fn parse_proto(text: &str) -> Result<ProtoFile, String> {
                     "`import {target}` is not supported: every .proto compiles standalone"
                 ));
             }
-            "option" => {
-                // Options carry no wire or API information the generator
-                // needs, so they are skipped up to their semicolon.
-                loop {
-                    match tokens.remove(0) {
-                        Token::Semicolon => break,
-                        Token::Eof => return Err("unterminated option".to_string()),
-                        _ => {}
-                    }
+            "option" => loop {
+                match tokens.remove(0) {
+                    Token::Semicolon => break,
+                    Token::Eof => return Err("unterminated option".to_string()),
+                    _ => {}
                 }
-            }
+            },
             other => return Err(format!("unsupported proto keyword: {other}")),
         }
     }
-    // Forward references are legal and nothing else is compiled in, so a
-    // field's message type has to be declared in this same file. Anything
-    // else would generate Rust naming a type that no module emits, and the
-    // error would surface as a syntax error inside the generated file.
     for message in &file.messages {
         for field in &message.fields {
             let referenced = match &field.ty {
@@ -757,7 +749,6 @@ fn rust_scalar_f32_f64(name: &str) -> &'static str {
 }
 
 fn generate_file(out: &mut String, file: &ProtoFile) {
-    // Nest under the package, if any.
     if let Some(package) = &file.package {
         let parts: Vec<&str> = package.split('.').collect();
         let mut full_pkg = String::new();
@@ -887,8 +878,6 @@ fn generate_message(out: &mut String, message: &Message, level: usize) {
         let n = field.number;
         match &field.ty {
             FieldType::Scalar(s) => {
-                // string/bytes are passed by reference; Copy scalars by
-                // value (the Encoder mirrors the wire type).
                 let expr = if is_length_delimited(s) {
                     format!("&self.{}", field.name)
                 } else {
@@ -997,8 +986,6 @@ fn generate_message(out: &mut String, message: &Message, level: usize) {
             )),
             FieldType::Repeated(s) => {
                 let kind = scalar_kind(s);
-                // Accept both packed (LengthDelimited) and unpacked
-                // (per-element wire type) encodings.
                 let element_wire = match *s {
                     "fixed32" | "float" => "proto::WireType::Fixed32",
                     "fixed64" | "double" => "proto::WireType::Fixed64",

@@ -24,7 +24,7 @@ The whole thing is held together by a **self-pipe** — a loopback socket pair w
 
 A closed descriptor sitting in a wait set is not a harmless stale entry: POSIX `poll` reports `POLLNVAL` for that one entry, but Winsock's `select` fails the **whole** wait with `WSAENOTSOCK`. So:
 
-- When a connection ends, the worker hands its socket handle to the event loop (`EventMsg::Closed { id, socket }`). The event loop unregisters the id from the poller **first** and drops the handle **after** — the descriptor is still open for as long as it can be named, so *"stop watching" strictly precedes "close"*.
+- On close or tunnel handoff, the worker sends `EventMsg::Unregister` with a live socket handle. The event loop removes the id from the poller **before** dropping the handle.
 - Every close that happens inside the event loop itself (idle reap, failed classification, dropped dispatch) unregisters before it closes, in the same order.
 - A wait can still fail (a reused descriptor, a close from elsewhere). The event loop then **rebuilds** the whole wait set from its registries (`pending` / h1 / WebSocket), which drops whatever no longer exists, and backs off instead of spinning if the rebuilt set still cannot be waited on. Recoveries are counted in `Stats::event_wait_errors`; a healthy run leaves it at zero.
 
@@ -34,7 +34,8 @@ A closed descriptor sitting in a wait set is not a harmless stale entry: POSIX `
 - A streaming response body parks between chunks too: the worker returns as soon as the producer stops feeding it, and the producer's own `send` wakes the reactor (a raw `Body::Channel` without that wake handle is polled instead). Waiting for the next chunk no longer holds a worker.
 - Streaming responses to a `Connection: close` request are written in full before the connection closes.
 - Connections idle for `idle_timeout` are reaped.
-- `max_connections` caps the parked population outright.
+- `max_connections` defaults to 1024 per TCP listener. Both accept loops reserve a slot before queueing a socket. HTTP/1.1, WebSocket, tunnels and queued or running TLS and HTTP/2 connections share this limit. Excess sockets close immediately. `0` disables the cap. HTTP/3 uses a separate UDP limit of the same size.
+- `Stats::connections_accepted` includes rejected TCP accepts. `connections_active` counts admitted connections through their lifetime. Multiple listeners can share stats without sharing capacity.
 - A herd of keep-alive / SSE / slow-loris connections cannot consume the pool — the concurrency benchmark proves it: 200 idle half-open connections + 2 workers still serve a probe in ~300 µs, while the legacy one-pool-job-per-connection model blocks entirely.
 
 ## Scope notes

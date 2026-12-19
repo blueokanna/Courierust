@@ -1,39 +1,55 @@
 # courierust_pool
 
-A work-stealing thread pool for multi-core connection handling. This is the "multi-core is explicit" part of Courierust.
+## Portable queue
 
-## How it works
-
-- Each worker keeps a **private LIFO** queue — the most recently submitted job is hottest in cache, so you want to run it first.
-- A **global FIFO** holds externally submitted jobs; workers drain it only after their local queue is empty.
-- When both are empty, a worker **steals the oldest job from a random peer's local queue bottom** — the FIFO end, the job the owner is least likely to touch. Classic work-stealing policy: bounds per-worker idle time while preserving locality.
-- Idle workers park on a condition variable — **an idle pool burns zero CPU**.
-
-Worker count defaults to `std::thread::available_parallelism()`. That's what makes connection handling actually scale across cores.
-
-## Where it's used
-
-- The server dispatches TLS and HTTP/2 connections (and, in the legacy model, every connection) through the pool.
-- The HTTP/3 server runtime runs its handler workers on it.
-- Jobs can spawn jobs — a handler that needs to hand off work doesn't deadlock the pool.
-
-## The subtle bits
-
-- `Weak<Worker>` refs in the shared state avoid a reference cycle between the pool and its workers.
-- A `park_seq` sequence number is bumped when a worker parks; stealers use it as a freshness hint to pick a victim that's been idle longest.
-- Stealing from the bottom (oldest) of a peer's LIFO is deliberate: the owner is about to run the newest job anyway, so taking the oldest one races least.
-
-## Usage
+`WorkQueue<T, N>` stores `N` jobs inline and uses only `core`. It needs no atomics or heap allocation. The crate as a whole still requires `alloc`. The caller controls synchronization and decides what to do with a rejected job.
 
 ```rust
-use courierust::courierust_pool::ThreadPool;
+use courierust::courierust_pool::WorkQueue;
+
+let mut q = WorkQueue::<_, 2>::new();
+q.push(1).unwrap();
+q.push(2).unwrap();
+assert_eq!(q.push(3), Err(3));
+assert_eq!(q.steal(), Some(1));
+assert_eq!(q.pop(), Some(2));
+```
+
+## Shared capacity with `no_std` and `alloc`
+
+`PermitPool` reserves units for jobs, connections or bytes. Creation allocates one counter. Cloning, reserving and releasing use no further allocations. Targets with pointer atomics use `Arc` and an atomic counter. Other targets use `Rc` and `Cell` for single-threaded use. Reservations only track capacity. Synchronize the data separately.
+
+```rust
+use courierust::courierust_pool::PermitPool;
+
+let bytes = PermitPool::new(1024);
+let held = bytes.try_acquire_many(768).unwrap();
+assert!(bytes.try_acquire_many(512).is_none());
+drop(held);
+assert_eq!(bytes.available(), 1024);
+```
+
+## Thread pool with `std`
+
+The server uses this pool for blocking connections and HTTP/3 handlers. External jobs and submissions from another pool enter the global FIFO. A worker submitting to its own pool fills a 64-slot local queue first. Overflow goes to the FIFO, so the total backlog is unbounded. Captured closures can allocate.
+
+The FIFO uses two buffers. Once workers exhaust a batch, one worker swaps in the pending submissions under both locks. All workers can take those jobs while producers fill the other buffer. The swap preserves dequeue order. Jobs can finish in any order.
+
+The owner pops the newest job first. After at most 64 local pops it checks the FIFO, then takes its own oldest job if the FIFO is empty. An idle worker scans peers in rotation for their oldest job before waiting on a condition variable. A scan costs at most one pass over the workers and allocates no temporary list.
+
+`join()` waits for an idle pool including nested work. Call it from outside the pool. Blocking all workers on their own children can prevent progress. Dropping the pool can discard pending jobs and normally joins the workers. If a worker drops the final handle, it signals shutdown and detaches the threads to avoid waiting for itself.
+
+`try_spawn` limits queued and running jobs sharing a budget, even across pools. When full, it returns the closure before boxing it. Completion, unwinding and discarded jobs release the reservation. `spawn` bypasses the budget. `PermitPool::new(0)` rejects every job.
+
+```rust
+use courierust::courierust_pool::{PermitPool, ThreadPool};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-let pool = ThreadPool::new()?;       // defaults to logical cores
-pool.spawn(move || { /* handle a connection */ });
-
-// Dropping the pool shuts it down and joins every worker.
-drop(pool);
+let pool = ThreadPool::with_size(4)?;
+let budget = PermitPool::new(16);
+assert!(pool.try_spawn(&budget, || { /* handle a connection */ }).is_ok());
+pool.join();
+assert_eq!(budget.available(), 16);
 # Ok(())
 # }
 ```

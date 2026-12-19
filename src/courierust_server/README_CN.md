@@ -24,7 +24,7 @@ flowchart LR
 
 等待集合里出现一个已关闭的描述符不是”无害的过期项“：POSIX `poll` 只为该项返回 `POLLNVAL`，但 Winsock 的 `select` 会让**整个等待**以 `WSAENOTSOCK` 失败。因此：
 
-- 连接结束时，worker 把 socket 句柄交给事件循环（`EventMsg::Closed { id, socket }`）。事件循环**先**从 poller 注销该 id，**然后**才放下句柄——描述符在被等待时永远仍然有效，*“停止监视”严格早于“关闭”*。
+- 连接关闭或交给隧道时，worker 用 `EventMsg::Unregister` 把仍有效的 socket 句柄交给事件循环。事件循环**先**从 poller 注销该 id，**再**释放句柄。
 - 所有在事件循环内部关闭的连接（idle 回收、分类失败、派发失败的丢弃）都先 `unregister` 再 drop，顺序相同。
 - 即使如此，等待仍然可能失败（fd 被复用、外部关闭等等）。此时事件循环不会空转：它按注册表（`pending` / h1 注册表 / WS 注册表）**重建**整个等待集合，让 fd 已死的项彻底消失；若重建后仍连续失败，则退避 1ms 一次，并计入 `Stats::event_wait_errors`——该计数在健康运行中永远为 0。
 
@@ -34,7 +34,8 @@ flowchart LR
 - 流式响应体在块与块之间同样挂着：生产者一停，worker 立刻返回，生产者的 `send` 自己唤醒 reactor（没有唤醒句柄的裸 `Body::Channel` 则转为轮询）。等下一块不再占着 worker。
 - 对 `Connection: close` 请求的流式响应会完整写完再关连接。
 - 超过 `idle_timeout` 没动静的连接被回收。
-- `max_connections` 直接封顶驻留连接数。
+- `max_connections` 默认每个 TCP 监听器 1024 条。两种接收模式都在入队前预留名额。HTTP/1.1、WebSocket、隧道以及排队或执行中的 TLS 和 HTTP/2 连接共用这一上限。超额连接立即关闭，`0` 表示不限。HTTP/3 在 UDP 侧独立使用同样的上限。
+- `Stats::connections_accepted` 包含超额关闭的 TCP 连接，`connections_active` 统计已接纳且仍存活的连接。多个监听器可以共享统计，各自的配额独立。
 - keep-alive / SSE / slow-loris 羊群耗不干池——并发基准证明了：200 条空闲半开连接 + 2 个 worker 仍能 ~300µs 内服务一次探测，而旧的"一连接一池任务"模型直接整体阻塞。
 
 ## 边界

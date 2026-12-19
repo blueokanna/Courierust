@@ -62,6 +62,9 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
+[workspace]
+members = ["pool"]
+
 [[bench]]
 name = "grpc"
 harness = false

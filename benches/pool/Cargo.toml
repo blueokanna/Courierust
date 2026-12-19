@@ -1,0 +1,18 @@
+[package]
+name = "courierust_pool_benchmark"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pool_baseline)'] }
+
+[dev-dependencies]
+courierust = { path = "../.." }
+rayon-core = "1.13"
+threadpool = "1.8"
+
+[[bench]]
+name = "pool"
+path = "pool.rs"
+harness = false

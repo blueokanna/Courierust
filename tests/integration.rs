@@ -2019,6 +2019,181 @@ fn request_header_timeout_stops_trickling_slowloris() {
     }
 }
 
+fn wait_for_count(counter: &AtomicUsize, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while counter.load(Ordering::Relaxed) != expected {
+        if Instant::now() >= deadline {
+            assert_eq!(counter.load(Ordering::Relaxed), expected);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn assert_over_cap(addr: std::net::SocketAddr) {
+    use std::io::{ErrorKind, Read};
+    let mut excess = std::net::TcpStream::connect(addr).unwrap();
+    excess
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    match excess.read(&mut [0]) {
+        Ok(0) => (),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            ()
+        }
+        result => panic!("excess connection remained open: {result:?}"),
+    }
+}
+
+#[test]
+fn connection_cap_covers_running_and_queued_h2_then_recovers() {
+    use courierust::courierust_net::stats::Stats;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    for event_driven in [true, false] {
+        let stats = Arc::new(Stats::default());
+        let config = ServerConfig {
+            stats: Some(stats.clone()),
+            event_driven,
+            event_workers: 1,
+            threads: 1,
+            http2: true,
+            max_connections: 2,
+            h2_settings_timeout: Some(Duration::from_secs(15)),
+            ..Default::default()
+        };
+        let server = Server::bind_with_config("127.0.0.1:0", config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = server.serve_background(echo_handler).unwrap();
+        let connect = || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+                .unwrap();
+            s
+        };
+        let mut first = connect();
+        let mut header = [0; 9];
+        first.read_exact(&mut header).unwrap();
+        assert_eq!(header[3], 4); // SETTINGS
+        assert_eq!(stats.connections_active.load(Ordering::Relaxed), 1);
+        let mut queued = connect();
+        wait_for_count(&stats.connections_active, 2);
+        assert_over_cap(addr);
+        assert_eq!(stats.h2_connections.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.connections_accepted.load(Ordering::Relaxed), 3);
+        drop(first);
+        queued.read_exact(&mut header).unwrap();
+        assert_eq!(header[3], 4);
+        assert_eq!(stats.connections_active.load(Ordering::Relaxed), 1);
+        drop(queued);
+        wait_for_count(&stats.connections_active, 0);
+        let mut fresh = connect();
+        fresh.read_exact(&mut header).unwrap();
+        assert_eq!(stats.h2_connections.load(Ordering::Relaxed), 3);
+        drop(fresh);
+        wait_for_count(&stats.connections_active, 0);
+        handle.stop();
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn event_connection_cap_survives_tls_handoff() {
+    use courierust::courierust_net::stats::Stats;
+    let stats = Arc::new(Stats::default());
+    let config = ServerConfig {
+        stats: Some(stats.clone()),
+        event_driven: true,
+        event_workers: 1,
+        max_connections: 1,
+        ..https_server_config(false)
+    };
+    let server = Server::bind_with_config("127.0.0.1:0", config).unwrap();
+    let addr = server.local_addr().unwrap();
+    let handle = server.serve_background(echo_handler).unwrap();
+    let client = Client::with_config(https_client_config(false));
+    let url = format!("https://{addr}/");
+    assert_eq!(client.get(&url).unwrap().status.as_u16(), 200);
+    assert_eq!(stats.connections_active.load(Ordering::Relaxed), 1);
+    assert_over_cap(addr);
+    drop(client);
+    wait_for_count(&stats.connections_active, 0);
+    handle.stop();
+    handle.join().unwrap();
+}
+
+#[test]
+fn event_connection_cap_follows_detached_tunnel_through_shutdown() {
+    use courierust::courierust_net::stats::Stats;
+    use courierust::courierust_server::{Handler, TunnelPlan, TunnelReply, TunnelService};
+    use std::io::Write;
+    use std::sync::mpsc;
+
+    struct Tunnel(Arc<dyn TunnelService>);
+    impl Handler for Tunnel {
+        fn handle(&self, _: Request<Body>) -> Response<Body> {
+            panic!("expected a tunnel");
+        }
+        fn tunnel(&self, _: &Request<Body>) -> TunnelReply {
+            TunnelReply::Accept(TunnelPlan::connect(self.0.clone()))
+        }
+    }
+
+    let stats = Arc::new(Stats::default());
+    let config = ServerConfig {
+        stats: Some(stats.clone()),
+        event_driven: true,
+        event_workers: 1,
+        threads: 1,
+        max_connections: 1,
+        ..Default::default()
+    };
+    let server = Server::bind_with_config("127.0.0.1:0", config).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (started, ready) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let handle = server
+        .serve_background(Tunnel(Arc::new(
+            move |mut conn: courierust::courierust_server::TunnelConn| {
+                use courierust::courierust_io::Read;
+                conn.set_deadline(Some(Duration::from_secs(3))).unwrap();
+                let mut byte = [0];
+                assert_eq!(conn.read(&mut byte).unwrap(), 1);
+                started.send(byte[0]).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            },
+        )))
+        .unwrap();
+    let mut tunnel = std::net::TcpStream::connect(addr).unwrap();
+    tunnel
+        .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\nx")
+        .unwrap();
+    tunnel
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut status = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(&tunnel), &mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status:?}");
+    assert_eq!(ready.recv_timeout(Duration::from_secs(5)).unwrap(), b'x');
+    assert_over_cap(addr);
+    handle.stop();
+    handle.join().unwrap();
+    assert_eq!(stats.connections_active.load(Ordering::Relaxed), 1);
+    release.send(()).unwrap();
+    wait_for_count(&stats.connections_active, 0);
+}
+
 /// The connection cap bounds the event path: connections beyond
 /// `max_connections` are closed immediately (a herd cannot grow without
 /// bound), and once the admitted connections go away the server keeps

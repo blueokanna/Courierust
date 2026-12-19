@@ -19,9 +19,9 @@ use std::sync::Arc;
 #[derive(Debug, Default)]
 pub struct Stats {
     // Server accept / event-loop reactor.
-    /// Total sockets accepted by the server listener.
+    /// TCP accepts (including over-limit sockets) and admitted HTTP/3 connections.
     pub connections_accepted: Arc<AtomicUsize>,
-    /// Sockets currently tracked by the server (pending or parked).
+    /// Live server connections, including queued, running and upgraded TCP sockets.
     pub connections_active: Arc<AtomicUsize>,
     /// Event-loop `poll()`/`select()` calls (one syscall each).
     pub event_poll_syscalls: Arc<AtomicUsize>,

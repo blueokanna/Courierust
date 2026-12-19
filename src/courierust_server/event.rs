@@ -30,7 +30,7 @@ use crate::courierust_http::response::Response;
 use crate::courierust_http::version::Version;
 use crate::courierust_net::poller::{fd_of, Fd, Poller, WAKE_ID};
 use crate::courierust_net::stats::Stats;
-use crate::courierust_server::{Handler, ServerConfig};
+use crate::courierust_server::{Admission, ConnectionPermit, Handler, ServerConfig};
 use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -95,6 +95,7 @@ enum EventMsg {
     NewConn {
         id: usize,
         stream: TcpStream,
+        permit: ConnectionPermit,
         /// Accept → registration timing (`COURIERUST_H1_TRACE`); `None`
         /// when tracing is off, so the message carries no timestamp
         /// overhead in the steady state.
@@ -116,39 +117,24 @@ enum EventMsg {
     BodyChunk {
         id: usize,
     },
-    Closed {
+    /// Keep the descriptor alive until the reactor has removed it from
+    /// the wait set. On tunnel handoff the tunnel owns the permit instead.
+    Unregister {
         id: usize,
-        /// A handle the reactor keeps alive until it has stopped
-        /// watching the descriptor.
-        ///
-        /// The alternative — letting the worker drop the last handle —
-        /// closes the descriptor while the reactor may be blocked in a
-        /// wait that still names it, and a wait set naming a closed
-        /// descriptor fails as a whole on Winsock. Holding one handle
-        /// across the handover makes "stop watching" strictly happen
-        /// before "close", so the failure cannot be reached at all.
-        socket: Option<Arc<TcpStream>>,
-    },
-    /// A worker handed this connection to a tunnel thread: stop watching
-    /// the descriptor. The connection slot stays counted until the tunnel
-    /// reports `Closed`, so a herd of tunnels is still bounded by
-    /// `max_connections`.
-    Detach {
-        id: usize,
-        socket: Option<Arc<TcpStream>>,
+        socket: Arc<TcpStream>,
+        permit: Option<ConnectionPermit>,
     },
 }
 
-/// The connection tables the reactor and its workers share.
-///
-/// A plain HTTP/1.1 connection (and a WebSocket whose upgrade has not
-/// completed) lives in `h1`; a connection whose upgrade has completed
-/// lives in `ws`. A connection never moves between the two: what changes
-/// at the upgrade is the policy that drives it, not its identity.
+/// The permit follows the socket, including while a worker owns it outside
+/// the registry or the reactor is shutting down.
+type Connections<T> = HashMap<usize, (T, ConnectionPermit)>;
+type Registry<T> = Arc<std::sync::Mutex<Connections<T>>>;
+
 #[derive(Clone)]
 struct Registries {
-    h1: Arc<std::sync::Mutex<HashMap<usize, EventConn>>>,
-    ws: Arc<std::sync::Mutex<HashMap<usize, crate::courierust_server::ws::WsEventConn>>>,
+    h1: Registry<EventConn>,
+    ws: Registry<crate::courierust_server::ws::WsEventConn>,
 }
 
 impl Registries {
@@ -1023,7 +1009,8 @@ impl EventConn {
                                 &plan.headers,
                             )?;
                             self.out_pos = 0;
-                            self.keep_alive = false;
+                            // Resume the handoff after the head drains, even across WouldBlock.
+                            self.keep_alive = true;
                             self.pending_tunnel = Some(plan);
                             continue;
                         }
@@ -1278,6 +1265,7 @@ pub(crate) fn serve_event(
     stop.install_reactor_wake(wake_writer.try_clone()?);
     stop.install_listener(listener.try_clone()?);
 
+    let config = Arc::new(config);
     let loop_handler = handler.clone();
     let loop_config = config.clone();
     let loop_pool = pool.clone();
@@ -1333,12 +1321,12 @@ pub(crate) fn serve_event(
 
     let a_msg_tx = msg_tx.clone();
     let a_wake = wake_writer.clone();
-    let a_stats = config.stats.clone();
+    let admission = Admission::new(&config);
     let a_stop = stop.clone();
     let accept_thread = thread::Builder::new()
         .name("courierust-accept".into())
         .spawn(move || {
-            accept_loop(listener, a_msg_tx, &a_wake, a_stats.as_deref(), &a_stop);
+            accept_loop(listener, a_msg_tx, &a_wake, admission, &a_stop);
         })?;
 
     let _ = accept_thread.join();
@@ -1359,7 +1347,7 @@ pub(crate) use crate::courierust_net::wake::{drain_wake, wake_nudge, wakeup_pair
 fn ws_due_ids(registries: &Registries, now: Instant) -> Vec<usize> {
     let ws = crate::lock(&registries.ws);
     ws.iter()
-        .filter(|(_, conn)| conn.next_deadline().is_some_and(|d| d <= now))
+        .filter(|(_, (conn, _))| conn.next_deadline().is_some_and(|d| d <= now))
         .map(|(&id, _)| id)
         .collect()
 }
@@ -1372,7 +1360,7 @@ fn ws_due_ids(registries: &Registries, now: Instant) -> Vec<usize> {
 fn h1_body_due_ids(registries: &Registries, now: Instant) -> Vec<usize> {
     crate::lock(&registries.h1)
         .iter()
-        .filter(|(_, conn)| conn.body_poll_due(now))
+        .filter(|(_, (conn, _))| conn.body_poll_due(now))
         .map(|(&id, _)| id)
         .collect()
 }
@@ -1382,7 +1370,7 @@ fn h1_body_due_ids(registries: &Registries, now: Instant) -> Vec<usize> {
 fn h1_body_next_deadline(registries: &Registries) -> Option<Instant> {
     crate::lock(&registries.h1)
         .values()
-        .filter_map(|conn| conn.body_poll_at())
+        .filter_map(|(conn, _)| conn.body_poll_at())
         .min()
 }
 
@@ -1404,7 +1392,7 @@ fn wake_connection(id: usize, poller: &mut Poller, ready_tx: &Sender<Vec<usize>>
 fn ws_next_deadline(registries: &Registries) -> Option<Instant> {
     crate::lock(&registries.ws)
         .values()
-        .filter_map(|conn| conn.next_deadline())
+        .filter_map(|(conn, _)| conn.next_deadline())
         .min()
 }
 
@@ -1422,17 +1410,17 @@ fn ws_next_deadline(registries: &Registries) -> Option<Instant> {
 /// keeps its guarantees instead of spinning on a broken descriptor set.
 fn rebuild_wait_set(
     poller: &mut Poller,
-    pending: &HashMap<usize, TcpStream>,
+    pending: &Connections<TcpStream>,
     registries: &Registries,
 ) {
     poller.clear();
-    for (id, stream) in pending.iter() {
+    for (id, (stream, _)) in pending.iter() {
         poller.register(*id, fd_of(stream), false);
     }
-    for (id, conn) in crate::lock(&registries.h1).iter() {
+    for (id, (conn, _)) in crate::lock(&registries.h1).iter() {
         poller.register(*id, fd_of(&conn.socket), conn.has_pending_output());
     }
-    for (id, conn) in crate::lock(&registries.ws).iter() {
+    for (id, (conn, _)) in crate::lock(&registries.ws).iter() {
         poller.register(*id, fd_of(conn.socket()), conn.has_queued_output());
     }
 }
@@ -1444,7 +1432,7 @@ fn rebuild_wait_set(
 /// instead of being threaded through every call separately.
 struct Reactor<'a> {
     poller: &'a mut Poller,
-    pending: &'a mut HashMap<usize, TcpStream>,
+    pending: &'a mut Connections<TcpStream>,
     activity: &'a mut HashMap<usize, Instant>,
 }
 
@@ -1456,8 +1444,6 @@ fn handle_msg(
     reactor: Reactor<'_>,
     registries: &Registries,
     ready_tx: &Sender<Vec<usize>>,
-    max_connections: usize,
-    stats: Option<&Stats>,
 ) {
     let Reactor {
         poller,
@@ -1465,26 +1451,28 @@ fn handle_msg(
         activity,
     } = reactor;
     match msg {
-        EventMsg::BodyChunk { id } => wake_connection(id, poller, ready_tx),
+        EventMsg::BodyChunk { id } => {
+            if activity.contains_key(&id) {
+                wake_connection(id, poller, ready_tx);
+            }
+        }
         EventMsg::NewConn {
             id,
             stream,
+            permit,
             accepted_at,
         } => {
-            if max_connections > 0 && activity.len() >= max_connections {
-                drop(stream);
-                return;
-            }
             if stream.set_nonblocking(true).is_err() {
                 return;
             }
+            // A wrapping id must never displace a still-live connection.
+            let std::collections::hash_map::Entry::Vacant(slot) = activity.entry(id) else {
+                return;
+            };
             let _ = stream.set_nodelay(true);
-            if let Some(s) = stats {
-                s.connections_active.fetch_add(1, Ordering::Relaxed);
-            }
             let fd = fd_of(&stream);
-            pending.insert(id, stream);
-            activity.insert(id, Instant::now());
+            pending.insert(id, (stream, permit));
+            slot.insert(Instant::now());
             poller.register(id, fd, false);
             if let Some(accepted_at) = accepted_at {
                 eprintln!(
@@ -1494,27 +1482,21 @@ fn handle_msg(
             }
         }
         EventMsg::Register { id, fd, want_write } => {
+            let Some(at) = activity.get_mut(&id) else {
+                return;
+            };
             let want_write = crate::lock(&registries.ws)
                 .get(&id)
-                .map(|c| c.has_queued_output())
+                .map(|(c, _)| c.has_queued_output())
                 .unwrap_or(want_write);
-            activity.insert(id, Instant::now());
+            *at = Instant::now();
             poller.register(id, fd, want_write);
         }
-        EventMsg::Closed { id, socket } => {
+        EventMsg::Unregister { id, socket, permit } => {
             poller.unregister(id);
-            pending.remove(&id);
-            if activity.remove(&id).is_some() {
-                if let Some(s) = stats {
-                    Stats::decrement(&s.connections_active, 1);
-                }
-            }
+            activity.remove(&id);
             drop(socket);
-        }
-        EventMsg::Detach { id, socket } => {
-            poller.unregister(id);
-            pending.remove(&id);
-            drop(socket);
+            drop(permit);
         }
     }
 }
@@ -1526,7 +1508,7 @@ fn handle_msg(
 struct LoopContext {
     ready_tx: Sender<Vec<usize>>,
     handler: Arc<dyn Handler>,
-    config: ServerConfig,
+    config: Arc<ServerConfig>,
     pool: Arc<crate::courierust_pool::ThreadPool>,
     registries: Registries,
     stop: crate::courierust_server::ServerStop,
@@ -1544,10 +1526,9 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
         stop,
     } = context;
     let mut poller = Poller::new();
-    let mut pending: HashMap<usize, TcpStream> = HashMap::new();
+    let mut pending = Connections::new();
     let mut activity: HashMap<usize, Instant> = HashMap::new();
-    let stats = config.stats.clone();
-    let stats = stats.as_deref();
+    let stats = config.stats.as_deref();
     let mut wait_errors = 0usize;
 
     let wake_fd = fd_of(&wake_reader);
@@ -1573,8 +1554,6 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                         },
                         &registries,
                         &ready_tx,
-                        config.max_connections,
-                        stats,
                     );
                 }
                 Err(TryRecvError::Disconnected) => return,
@@ -1598,8 +1577,6 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                     },
                     &registries,
                     &ready_tx,
-                    config.max_connections,
-                    stats,
                 ),
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -1621,7 +1598,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
         let next_header = header_timeout.and_then(|timeout| {
             crate::lock(&registries.h1)
                 .values()
-                .filter_map(|conn| conn.header_timeout_remaining(timeout, now))
+                .filter_map(|(conn, _)| conn.header_timeout_remaining(timeout, now))
                 .min()
         });
         let next_deadline = match (next_idle, next_header) {
@@ -1687,8 +1664,6 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                             },
                             &registries,
                             &ready_tx,
-                            config.max_connections,
-                            stats,
                         );
                     }
                     Err(TryRecvError::Disconnected) => return,
@@ -1708,62 +1683,47 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                 continue;
             }
             poller.unregister(id);
-            activity.insert(id, Instant::now());
-            if let Some(stream) = pending.remove(&id) {
+            let Some(at) = activity.get_mut(&id) else {
+                continue;
+            };
+            *at = Instant::now();
+            if let Some((stream, permit)) = pending.remove(&id) {
                 let mut prefix = [0u8; 24];
                 let n = match stream.peek(&mut prefix) {
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         let fd = fd_of(&stream);
-                        pending.insert(id, stream);
+                        pending.insert(id, (stream, permit));
                         poller.register(id, fd, false);
                         continue;
                     }
                     Err(_) => {
                         activity.remove(&id);
-                        if let Some(s) = stats {
-                            Stats::decrement(&s.connections_active, 1);
-                        }
                         continue;
                     }
                 };
-                if n == 0 {
-                    activity.remove(&id);
-                    if let Some(s) = stats {
-                        Stats::decrement(&s.connections_active, 1);
-                    }
-                    continue;
-                }
                 match classify(&prefix[..n]) {
-                    Class::Tls => {
-                        let _ = stream.set_nonblocking(false);
+                    class @ (Class::Tls | Class::H2) => {
+                        activity.remove(&id);
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let h = handler.clone();
                         let c = config.clone();
-                        let p = pool.clone();
-                        p.spawn(move || {
-                            let _ = crate::courierust_server::serve_connection(stream, &*h, &c);
+                        pool.spawn(move || {
+                            let _permit = permit;
+                            if class == Class::Tls {
+                                let _ = crate::courierust_server::serve_connection(stream, &*h, &c);
+                            } else {
+                                // Classification already verified the entire client preface.
+                                let conn = crate::courierust_net::ConnStream::plain(stream);
+                                if c.http2 {
+                                    let _ = super::h2::serve(&conn, &*h, &c);
+                                } else {
+                                    let _ = super::h1::serve(&Arc::new(conn), &*h, &c);
+                                }
+                            }
                         });
-                        activity.remove(&id);
-                        if let Some(s) = stats {
-                            Stats::decrement(&s.connections_active, 1);
-                        }
-                    }
-                    Class::H2 => {
-                        let _ = stream.set_nonblocking(false);
-                        let h = handler.clone();
-                        let c = config.clone();
-                        let p = pool.clone();
-                        p.spawn(move || {
-                            let _ = crate::courierust_server::dispatch(
-                                crate::courierust_net::ConnStream::plain(stream),
-                                &*h,
-                                &c,
-                            );
-                        });
-                        activity.remove(&id);
-                        if let Some(s) = stats {
-                            Stats::decrement(&s.connections_active, 1);
-                        }
                     }
                     Class::H1 => {
                         let conn = EventConn::new(
@@ -1776,19 +1736,16 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                         if let Some(s) = stats {
                             s.h1_connections.fetch_add(1, Ordering::Relaxed);
                         }
-                        crate::lock(&registries.h1).insert(id, conn);
+                        crate::lock(&registries.h1).insert(id, (conn, permit));
                         to_dispatch.push(id);
                     }
                     Class::NeedMore => {
                         let fd = fd_of(&stream);
-                        pending.insert(id, stream);
+                        pending.insert(id, (stream, permit));
                         poller.register(id, fd, false);
                     }
                     Class::Closed => {
                         activity.remove(&id);
-                        if let Some(s) = stats {
-                            Stats::decrement(&s.connections_active, 1);
-                        }
                     }
                 }
             } else {
@@ -1802,7 +1759,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
         if header_deadline_due {
             if let Some(timeout) = header_timeout {
                 let now = Instant::now();
-                for (&id, conn) in crate::lock(&registries.h1).iter() {
+                for (&id, (conn, _)) in crate::lock(&registries.h1).iter() {
                     if conn.header_timeout_remaining(timeout, now) == Some(Duration::ZERO) {
                         poller.unregister(id);
                         header_expired.insert(id);
@@ -1836,34 +1793,16 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                 .unwrap_or(false);
             if near_idle {
                 let now = Instant::now();
-                let mut expired = Vec::new();
-                let registered: HashSet<usize> = crate::lock(&registries.h1)
-                    .keys()
-                    .chain(crate::lock(&registries.ws).keys())
-                    .copied()
-                    .collect();
-                for (&id, &at) in &activity {
-                    if header_expired.contains(&id) {
-                        continue;
+                activity.retain(|&id, at| {
+                    if now.duration_since(*at) < t || header_expired.contains(&id) {
+                        return true;
                     }
-                    if now.duration_since(at) < t {
-                        continue;
-                    }
-                    if pending.contains_key(&id) || registered.contains(&id) {
-                        expired.push(id);
-                    }
-                }
-                for id in expired {
                     poller.unregister(id);
-                    pending.remove(&id);
-                    crate::lock(&registries.h1).remove(&id);
-                    crate::lock(&registries.ws).remove(&id);
-                    if activity.remove(&id).is_some() {
-                        if let Some(s) = stats {
-                            Stats::decrement(&s.connections_active, 1);
-                        }
-                    }
-                }
+                    // An in-flight worker still owns the socket and will re-register it.
+                    pending.remove(&id).is_none()
+                        && crate::lock(&registries.h1).remove(&id).is_none()
+                        && crate::lock(&registries.ws).remove(&id).is_none()
+                });
             }
         }
     }
@@ -1967,6 +1906,30 @@ fn emit_trace(conn: &mut EventConn, id: usize, handoff_us: u64, fresh_wait_us: u
     }
 }
 
+fn drive_websocket(
+    id: usize,
+    mut conn: super::ws::WsEventConn,
+    permit: ConnectionPermit,
+    registries: &Registries,
+) -> EventMsg {
+    use super::ws::WsStep;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| conn.step()))
+        .unwrap_or(WsStep::Close);
+    match outcome {
+        WsStep::Idle | WsStep::NeedWrite => {
+            let fd = fd_of(conn.socket());
+            let want_write = matches!(outcome, WsStep::NeedWrite);
+            crate::lock(&registries.ws).insert(id, (conn, permit));
+            EventMsg::Register { id, fd, want_write }
+        }
+        WsStep::Close => EventMsg::Unregister {
+            id,
+            socket: conn.socket().clone(),
+            permit: Some(permit),
+        },
+    }
+}
+
 /// One event worker: processes a *batch* of ready connections and
 /// re-registers the survivors. Each processed connection is followed by a
 /// wake byte, so the event loop re-registers it without waiting for a
@@ -1986,35 +1949,12 @@ fn event_worker(
         };
         for id in ids {
             let ws_conn = crate::lock(&registries.ws).remove(&id);
-            if let Some(mut ws_conn) = ws_conn {
-                let step =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ws_conn.step()));
-                let outcome = match step {
-                    Ok(o) => o,
-                    Err(_) => crate::courierust_server::ws::WsStep::Close,
-                };
-                match outcome {
-                    crate::courierust_server::ws::WsStep::Idle
-                    | crate::courierust_server::ws::WsStep::NeedWrite => {
-                        let fd = fd_of(ws_conn.socket());
-                        let want_write =
-                            matches!(outcome, crate::courierust_server::ws::WsStep::NeedWrite);
-                        crate::lock(&registries.ws).insert(id, ws_conn);
-                        let _ = msg_tx.send(EventMsg::Register { id, fd, want_write });
-                        wake_nudge(wake_writer);
-                    }
-                    crate::courierust_server::ws::WsStep::Close => {
-                        let socket = ws_conn.socket().clone();
-                        let _ = msg_tx.send(EventMsg::Closed {
-                            id,
-                            socket: Some(socket),
-                        });
-                        wake_nudge(wake_writer);
-                    }
-                }
+            if let Some((ws_conn, permit)) = ws_conn {
+                let _ = msg_tx.send(drive_websocket(id, ws_conn, permit, &registries));
+                wake_nudge(wake_writer);
                 continue;
             }
-            let mut conn = match crate::lock(&registries.h1).remove(&id) {
+            let (mut conn, permit) = match crate::lock(&registries.h1).remove(&id) {
                 Some(c) => c,
                 None => continue,
             };
@@ -2064,16 +2004,16 @@ fn event_worker(
                     if conn.trace {
                         conn.parked_at = Some(Instant::now());
                     }
-                    crate::lock(&registries.h1).insert(id, conn);
+                    crate::lock(&registries.h1).insert(id, (conn, permit));
                     let _ = msg_tx.send(EventMsg::Register { id, fd, want_write });
                     wake_nudge(wake_writer);
                 }
                 StepOutcome::Close => {
                     emit_trace(&mut conn, id, 0, 0);
-                    let socket = conn.socket.clone();
-                    let _ = msg_tx.send(EventMsg::Closed {
+                    let _ = msg_tx.send(EventMsg::Unregister {
                         id,
-                        socket: Some(socket),
+                        socket: conn.socket,
+                        permit: Some(permit),
                     });
                     wake_nudge(wake_writer);
                 }
@@ -2085,24 +2025,18 @@ fn event_worker(
                         leftover,
                         secure,
                     } = *job;
-                    let _ = msg_tx.send(EventMsg::Detach {
+                    let _ = msg_tx.send(EventMsg::Unregister {
                         id,
-                        socket: Some(conn.socket.clone()),
+                        socket: conn.socket,
+                        permit: None,
                     });
                     wake_nudge(wake_writer);
-                    let tx = msg_tx.clone();
-                    let wake = wake_writer.clone();
-                    let spawned = std::thread::Builder::new()
+                    let _ = std::thread::Builder::new()
                         .name("courierust-tunnel".into())
                         .spawn(move || {
+                            let _permit = permit;
                             run_tunnel(socket, leftover, secure, plan);
-                            let _ = tx.send(EventMsg::Closed { id, socket: None });
-                            wake_nudge(&wake);
                         });
-                    if spawned.is_err() {
-                        let _ = msg_tx.send(EventMsg::Closed { id, socket: None });
-                        wake_nudge(wake_writer);
-                    }
                 }
                 StepOutcome::Upgrade(upgraded) => {
                     let mut ws_conn = *upgraded;
@@ -2117,30 +2051,9 @@ fn event_worker(
                         });
                         wake_nudge(&wake);
                     }));
-                    let step =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ws_conn.step()));
-                    let outcome = match step {
-                        Ok(o) => o,
-                        Err(_) => crate::courierust_server::ws::WsStep::Close,
-                    };
-                    match outcome {
-                        crate::courierust_server::ws::WsStep::Idle
-                        | crate::courierust_server::ws::WsStep::NeedWrite => {
-                            let want_write =
-                                matches!(outcome, crate::courierust_server::ws::WsStep::NeedWrite);
-                            crate::lock(&registries.ws).insert(id, ws_conn);
-                            let _ = msg_tx.send(EventMsg::Register { id, fd, want_write });
-                            wake_nudge(wake_writer);
-                        }
-                        crate::courierust_server::ws::WsStep::Close => {
-                            let socket = ws_conn.socket().clone();
-                            let _ = msg_tx.send(EventMsg::Closed {
-                                id,
-                                socket: Some(socket),
-                            });
-                            wake_nudge(wake_writer);
-                        }
-                    }
+                    drop(conn);
+                    let _ = msg_tx.send(drive_websocket(id, ws_conn, permit, &registries));
+                    wake_nudge(wake_writer);
                 }
             }
         }
@@ -2159,7 +2072,9 @@ fn run_tunnel(
     secure: bool,
     plan: crate::courierust_server::tunnel::TunnelPlan,
 ) {
-    let _ = socket.set_nonblocking(false);
+    if socket.set_nonblocking(false).is_err() {
+        return;
+    }
     let stream = Arc::new(crate::courierust_net::ConnStream::plain_shared(socket));
     let mut reader =
         crate::courierust_io::BufReader::new(stream.clone(), leftover.len().max(16 * 1024));
@@ -2179,7 +2094,7 @@ fn accept_loop(
     listener: std::net::TcpListener,
     msg_tx: Sender<EventMsg>,
     wake_writer: &Arc<TcpStream>,
-    stats: Option<&Stats>,
+    admission: Admission,
     stop: &crate::courierust_server::ServerStop,
 ) {
     let mut next_id = 1usize;
@@ -2188,21 +2103,27 @@ fn accept_loop(
             return;
         }
         let Ok(stream) = stream else { continue };
-        if let Some(s) = stats {
-            s.connections_accepted.fetch_add(1, Ordering::Relaxed);
-        }
+        let Some(permit) = admission.accept() else {
+            continue;
+        };
         let id = next_id;
-        next_id += 1;
+        next_id = next_id.wrapping_add(1).max(1);
         let accepted_at = if h1_trace() {
             Some(Instant::now())
         } else {
             None
         };
-        let _ = msg_tx.send(EventMsg::NewConn {
-            id,
-            stream,
-            accepted_at,
-        });
+        if msg_tx
+            .send(EventMsg::NewConn {
+                id,
+                stream,
+                permit,
+                accepted_at,
+            })
+            .is_err()
+        {
+            return;
+        }
         wake_nudge(wake_writer);
     }
 }
@@ -2212,6 +2133,40 @@ mod tests {
     use super::*;
     use crate::courierust_error::ErrorKind;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn admission_is_per_listener_and_queued_sockets_release_on_disconnect() {
+        let stats = Arc::new(Stats::default());
+        let mut config = ServerConfig {
+            max_connections: 1,
+            stats: Some(stats.clone()),
+            ..Default::default()
+        };
+        let admission = Admission::new(&config);
+        let (tx, rx) = channel();
+        let (_, stream) = conn_pair();
+        assert!(tx
+            .send(EventMsg::NewConn {
+                id: 1,
+                stream,
+                permit: admission.accept().unwrap(),
+                accepted_at: None,
+            })
+            .is_ok());
+        assert!(admission.accept().is_none());
+        let independent = Admission::new(&config).accept().unwrap();
+        assert_eq!(stats.connections_active.load(Ordering::Relaxed), 2);
+        drop(rx);
+        assert_eq!(stats.connections_active.load(Ordering::Relaxed), 1);
+        drop(independent);
+        assert!(admission.accept().is_some());
+        config.max_connections = 0;
+        let unlimited = Admission::new(&config);
+        let held: Vec<_> = (0..16).map(|_| unlimited.accept().unwrap()).collect();
+        assert_eq!(stats.connections_active.load(Ordering::Relaxed), held.len());
+        drop(held);
+        assert_eq!(stats.connections_active.load(Ordering::Relaxed), 0);
+    }
 
     /// An `EventConn` on a connected loopback pair, plus the peer end so a
     /// test can read what the connection wrote.

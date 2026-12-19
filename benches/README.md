@@ -18,6 +18,36 @@
 
 `interop` 单独验证真实 socket、路径隔离、POST、连接复用、多路复用和流控。`h3` 上传/下载是本地诊断，不是独立实现对照。OpenSSL、curl、nginx 和 rustls/hyper TLS 外部互通由 `tls-interop.yml` 执行，本地回显不能代替该工作流。
 
+## 工作线程池对照
+
+从仓库根目录执行 `cargo bench --locked --manifest-path benches\pool\Cargo.toml --bench pool`。这个成员与协议基准共用锁文件，单独运行时只构建线程池对照需要的依赖。
+
+| 实现 | 提交接口 | 与本次测试有关的能力 |
+| --- | --- | --- |
+| [Courierust](../src/courierust_pool/README_CN.md) | `spawn` | 同池子任务优先留在本地，全局 FIFO 接收外部任务和溢出任务，`join()` 等待全池空闲。`no_std` 下可用队列和共享配额。本基准未启用 `try_spawn` 限额 |
+| [rayon-core](https://docs.rs/rayon-core/1.13.0/rayon_core/struct.ThreadPool.html) | `spawn` | 另有 `spawn_fifo`、`scope` 和并行执行两个闭包的 `join`，本次只测 `spawn` |
+| [threadpool](https://docs.rs/threadpool/1.8.1/threadpool/struct.ThreadPool.html) | `execute` | 提供 `join()`、排队数量和活跃线程数查询 |
+
+每个实现使用 1 或 4 个工作线程，预热一轮后轮换顺序测量 12 轮。每轮完成 32,768 个叶任务。`fanout=0` 表示从池外逐个提交，`8`、`64`、`256` 表示每个父任务提交的子任务数。不同扇出下父任务数量不同，应在同一配置内比较。
+
+`elapsed_ns` 从第一次提交计到收到最后一个叶任务的完成信号，包含闭包分配、原子计数及通知成本。创建池和准备校验数组在计时前，逐项检查每个任务恰好执行一次在计时后。缺失任务导致超时或校验失败。每行 `POOL|` 对应一个批次，保留全部轮次。这些结果只反映调度微基准，无法推断 HTTP 吞吐、连接尾延迟或阻塞任务的公平性。
+
+### 同进程加入历史版本
+
+在另一个目录检出要对照的版本，使用相同的 Rust 工具链运行 `cargo build --locked --release --lib`。若对照版本与当前版本号相同，可以在单独的 PowerShell 进程中先设置 `$env:RUSTFLAGS='-C metadata=courierust_pool_before_next'` 再构建对照库，以区分 Rust crate 标识。把生成的 `libcourierust.rlib` 的绝对路径赋给 PowerShell 变量 `$baseline`，然后在当前仓库根目录用默认编译参数运行以下命令。旧版本需要提供 `ThreadPool::with_size` 和 `spawn`。
+
+```powershell
+$artifacts = cargo rustc --locked --manifest-path .\benches\pool\Cargo.toml --profile bench --bench pool --message-format=json -- --cfg pool_baseline --extern "before=$baseline"
+if ($LASTEXITCODE -ne 0) { throw "Benchmark build failed" }
+$exe = $artifacts | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.executable -and $_.target.name -eq 'pool' } |
+    Select-Object -ExpandProperty executable
+& $exe
+if ($LASTEXITCODE -ne 0) { throw "Benchmark failed" }
+```
+
+历史版本的输出标为 `engine=baseline`。记录其提交号、工作树状态、编译器、CPU、系统与完整输出。建议独立运行多次，先计算每次运行的中位数，再报告这些中位数的中位数和范围。范围反映本机波动，不能用作置信区间。
+
 ## 运行与复核
 
 Windows 在仓库根目录运行，需要 Rust 工具链和 Git Bash。protobuf 编译器由锁定的构建依赖提供。
