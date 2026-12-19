@@ -57,14 +57,22 @@ fn configure_transport(stream: &ConnStream) -> Result<()> {
 const STREAMING_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5);
 const QUIET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Serve HTTP/2 requests on `stream` (client preface already verified via
-/// peek or ALPN; consumed here).
+/// Serve HTTP/2 after protocol selection by ALPN or a non-consuming peek.
 pub(crate) fn serve(
     stream: &ConnStream,
     handler: &dyn Handler,
     config: &ServerConfig,
 ) -> Result<()> {
     read_preface(stream)?;
+    serve_after_preface(stream, handler, config)
+}
+
+/// The caller has consumed and verified the entire client preface.
+pub(super) fn serve_after_preface(
+    stream: &ConnStream,
+    handler: &dyn Handler,
+    config: &ServerConfig,
+) -> Result<()> {
     configure_transport(stream)?;
     let stats = config.stats.clone();
     let stats = stats.as_deref();

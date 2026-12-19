@@ -535,14 +535,22 @@ cargo fuzz run --fuzz-dir fuzz h2_frame -- -max_total_time=20
 - **文档一致性测试 5 个**（`tests/readme_parity.rs`）：`README.md` 与 `README_CN.md` 必须包含完全相同的可复制代码块（逐字节）、同一张结构图，且只能使用绝对链接（crates.io/docs.rs 不提供相对目标的文件）；每个 `src/<模块>/README.md` / `README_CN.md` 对、以及每个 `wiki/en/*.md` / `wiki/zh/*.md` 对都必须包含相同的代码（注释可翻译）。
 - **README / wiki doctest**：`README.md`、每个 `src/<模块>/README.md` 以及每个 `wiki/en/*.md` 页面里的所有 `rust` 代码块都由 `cargo test --doc` 编译，因此示例一旦失效会在 CI 失败，而不是让用户照抄到坏代码。
 
-`benches/` 与 `fuzz/` 是各自独立的 workspace（自己的 lockfile 与 target 目录）——根目录的 `cargo test` / `cargo check --all-targets` **不会**覆盖它们，而 CI 两个都会构建（`cargo bench --manifest-path benches/Cargo.toml --locked --no-run`、`cargo check --manifest-path fuzz/Cargo.toml --locked --all-targets`）。它们依赖对标的第三方 crate，因此用固定版本的新工具链（1.98.0）而非 1.78 MSRV 构建。给公开结构体加字段时，必须把这两个工作区也编译一遍；编辑器任务 `ci: benches all targets (locked)` 与 `ci: fuzz all targets` 就是干这个的，两者都带 `--locked`，所以 lockfile 过期在本地就会失败，而不是拖到 CI。根 crate 同时是两个工作区的路径依赖，所以根 `Cargo.toml` 一升版本号，它们的 lockfile 立即失效：在同一次提交里用 `cargo update --manifest-path benches/Cargo.toml -p courierust`（`fuzz/Cargo.toml` 同理）重新生成。
+`benches/` 和 `fuzz/` 各有独立的锁文件，使用 Rust 1.98.0。根目录的 Cargo 命令不会覆盖这两个工作区。VS Code 任务 `ci: preflight` 会执行下列格式检查、Clippy 检查和全部 fuzz 目标的编译检查。`--workspace` 让协议基准和线程池基准一起接受检查。测试需单独运行。
 
 ```bash
+export RUSTFLAGS="-D warnings"
+cargo +1.78.0 fmt --all -- --check
+cargo +1.78.0 clippy --locked --all-targets -- -D warnings
+cargo +1.78.0 clippy --locked --no-default-features --lib -- -D warnings
+cargo +stable clippy --locked --all-targets -- -D warnings
+cargo +stable clippy --locked --no-default-features --lib -- -D warnings
+cargo +1.98.0 fmt --manifest-path benches/Cargo.toml --all -- --check
+cargo +1.98.0 clippy --manifest-path benches/Cargo.toml --locked --workspace --all-targets -- -D warnings
+cargo +1.98.0 check --manifest-path fuzz/Cargo.toml --locked --all-targets
 cargo +1.78.0 test --locked --all-targets
 cargo +1.78.0 test --locked --doc
-cargo +1.78.0 clippy --locked --no-default-features --lib -- -D warnings
-cargo +1.98.0 clippy --manifest-path benches/Cargo.toml --locked --all-targets -- -D warnings
-cargo +1.98.0 check --manifest-path fuzz/Cargo.toml --locked --all-targets
+cargo +1.98.0 test --manifest-path benches/Cargo.toml --locked --lib
+pwsh -File scripts/test_protocol_summary.ps1
 ```
 
 发版时，三个锁文件必须与包版本号在同一次提交中更新。根锁文件保留 Cargo v3 格式，保证 Rust 1.78 可以读取；bench 和 fuzz 的独立锁文件可以使用 v4。CI 同时检查最低支持版本与 stable Clippy，构建统一使用 `--locked`，避免构建过程悄悄修复过期的锁文件。

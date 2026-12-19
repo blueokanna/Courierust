@@ -2036,18 +2036,45 @@ fn assert_over_cap(addr: std::net::SocketAddr) {
     excess
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    match excess.read(&mut [0]) {
-        Ok(0) => (),
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-            ) =>
-        {
-            ()
-        }
+    match excess.read(&mut [0]).map_err(|err| err.kind()) {
+        Ok(0) | Err(ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {}
         result => panic!("excess connection remained open: {result:?}"),
     }
+}
+
+#[test]
+fn event_connection_cap_releases_stalled_preface() {
+    use courierust::courierust_net::stats::Stats;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let stats = Arc::new(Stats::default());
+    let config = ServerConfig {
+        stats: Some(stats.clone()),
+        threads: 1,
+        event_workers: 1,
+        max_connections: 1,
+        idle_timeout: Some(Duration::from_millis(200)),
+        request_header_timeout: None,
+        ..Default::default()
+    };
+    let server = Server::bind_with_config("127.0.0.1:0", config).unwrap();
+    let addr = server.local_addr().unwrap();
+    let handle = server.serve_background(echo_handler).unwrap();
+    let mut stalled = TcpStream::connect(addr).unwrap();
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stalled.write_all(b"P").unwrap();
+    let closed = stalled.read(&mut [0]);
+    let polls = stats.event_poll_syscalls.load(Ordering::Relaxed);
+    assert!(matches!(closed, Ok(0)), "read={closed:?}, polls={polls}");
+    assert!(polls < 100, "stalled prefix caused {polls} polls");
+    wait_for_count(&stats.connections_active, 0);
+    let response = Client::new().get(&format!("http://{addr}/")).unwrap();
+    assert_eq!(response.status.as_u16(), 200);
+    handle.stop();
+    handle.join().unwrap();
 }
 
 #[test]

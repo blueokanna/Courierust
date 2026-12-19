@@ -14,7 +14,7 @@ flowchart LR
 ```
 
 - **Accept thread** only accepts — it never reads, peeks, sleeps, or classifies, so a slow client can never stall the accept path.
-- **Event loop** parks plain-HTTP connections on the poller (Winsock `select` / POSIX `poll`), classifies TLS / h2 / h1 from the first bytes, and reaps idle connections.
+- **Event loop** parks plain-HTTP connections on Winsock `WSAPoll` or POSIX `poll`. It consumes matching fragments of the HTTP/2 preface and stores only their length. This lets an incomplete preface expire under `idle_timeout` without repeated wakeups. If the bytes turn out to start an HTTP/1 method such as `POST`, the parser receives the original prefix exactly once.
 - **Event workers** run an incremental request parser that resumes where it left off, so a partial request is parked again, not held.
 - **TLS and HTTP/2** go to the blocking pool, bounded by `handshake_timeout` / `h2_idle_timeout` / worker count.
 

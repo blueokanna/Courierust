@@ -607,14 +607,22 @@ Counts below are per test binary, so they can be checked one-to-one against a ru
 - **5 documentation-parity tests** (`tests/readme_parity.rs`): `README.md` and `README_CN.md` must contain the same copy-pasteable code blocks (byte for byte), the same layout graph, and only absolute links (crates.io/docs.rs do not serve relative targets); every `src/<module>/README.md` / `README_CN.md` pair and every `wiki/en/*.md` / `wiki/zh/*.md` pair must contain the same code, comments aside.
 - **README + wiki doctests**: every `rust` block in `README.md`, in each `src/<module>/README.md` and in each `wiki/en/*.md` page is compiled by `cargo test --doc`, so a sample that stops compiling fails CI instead of being copied by a user.
 
-`benches/` and `fuzz/` are workspaces of their own, with their own lockfiles and target directories — the root `cargo test` / `cargo check --all-targets` never reaches them, while CI builds both (`cargo bench --manifest-path benches/Cargo.toml --locked --no-run`, `cargo check --manifest-path fuzz/Cargo.toml --locked --all-targets`). They depend on the published crates they compare against, so they build on a pinned newer toolchain (1.98.0) rather than the 1.78 MSRV. Adding a field to a public struct means compiling them too; the editor tasks `ci: benches all targets (locked)` and `ci: fuzz all targets` do exactly that, and both pass `--locked`, so a stale lockfile fails locally instead of in CI. The root crate is a path dependency of both workspaces, so a version bump in the root `Cargo.toml` invalidates their lockfiles — regenerate them with `cargo update --manifest-path benches/Cargo.toml -p courierust` (likewise for `fuzz/Cargo.toml`) in the same commit as the bump.
+`benches/` and `fuzz/` have independent lockfiles and use Rust 1.98.0. Root Cargo commands skip these workspaces. The VS Code task `ci: preflight` runs the formatting and Clippy checks below and checks all fuzz targets. `--workspace` includes the pool benchmark alongside the protocol benchmarks. Run the tests separately.
 
 ```bash
+export RUSTFLAGS="-D warnings"
+cargo +1.78.0 fmt --all -- --check
+cargo +1.78.0 clippy --locked --all-targets -- -D warnings
+cargo +1.78.0 clippy --locked --no-default-features --lib -- -D warnings
+cargo +stable clippy --locked --all-targets -- -D warnings
+cargo +stable clippy --locked --no-default-features --lib -- -D warnings
+cargo +1.98.0 fmt --manifest-path benches/Cargo.toml --all -- --check
+cargo +1.98.0 clippy --manifest-path benches/Cargo.toml --locked --workspace --all-targets -- -D warnings
+cargo +1.98.0 check --manifest-path fuzz/Cargo.toml --locked --all-targets
 cargo +1.78.0 test --locked --all-targets
 cargo +1.78.0 test --locked --doc
-cargo +1.78.0 clippy --locked --no-default-features --lib -- -D warnings
-cargo +1.98.0 clippy --manifest-path benches/Cargo.toml --locked --all-targets -- -D warnings
-cargo +1.98.0 check --manifest-path fuzz/Cargo.toml --locked --all-targets
+cargo +1.98.0 test --manifest-path benches/Cargo.toml --locked --lib
+pwsh -File scripts/test_protocol_summary.ps1
 ```
 
 For a release, update all three lockfiles in the same commit as the package version. Keep the root lockfile in Cargo's v3 format so Rust 1.78 can read it; the independent bench and fuzz lockfiles may use v4. CI checks the MSRV and stable Clippy, and builds with `--locked` so it cannot silently repair an outdated lockfile.

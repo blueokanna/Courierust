@@ -183,9 +183,9 @@ jobs:
       - name: Fuzz workspace lockfile is in sync
         run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
       - name: Bench workspace is rustfmt-clean
-        run: cargo fmt --manifest-path benches/Cargo.toml -- --check
+        run: cargo fmt --manifest-path benches/Cargo.toml --all -- --check
       - name: Bench workspace is clippy-clean (warnings are errors)
-        run: cargo clippy --manifest-path benches/Cargo.toml --locked --all-targets -- -D warnings
+        run: cargo clippy --manifest-path benches/Cargo.toml --locked --workspace --all-targets -- -D warnings
       - name: Benchmark measurement regressions
         run: cargo test --manifest-path benches/Cargo.toml --locked --lib
       - name: Benchmark aggregation regressions

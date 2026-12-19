@@ -218,9 +218,6 @@ impl<'a> BitReader<'a> {
     /// remaining input, copying through the accumulator otherwise.
     fn read_bytes(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
         self.align_byte();
-        // Fast path: the accumulator holds whole bytes and they are
-        // contiguous in the input, which is true for every byte-aligned
-        // stored block we produce ourselves and for zlib's output.
         let whole = (self.nbits / 8) as usize;
         let from_acc = whole.min(n);
         for _ in 0..from_acc {
@@ -408,26 +405,21 @@ impl DecodeTable {
             table.count[l as usize] += 1;
         }
 
-        // Kraft-McMillan check: an over-subscribed code is rejected, and an
-        // incomplete one unless it has the one shape the format allows.
         let mut left: i32 = 1;
         let mut max_len = 0usize;
-        for len in 1..=15 {
-            left <<= 1;
-            left -= i32::from(table.count[len]);
+        let mut offset = 0u16;
+        for (len, &count) in table.count.iter().enumerate().skip(1) {
+            left = (left << 1) - i32::from(count);
             if left < 0 {
                 return Err(Error::protocol("deflate: over-subscribed code"));
             }
-            if table.count[len] != 0 {
+            table.offset[len] = offset;
+            offset += count;
+            if count != 0 {
                 max_len = len;
             }
         }
         if left != 0 {
-            // An empty alphabet (`max_len == 0`) is legal — the distance
-            // alphabet uses it to say "this block has no matches" — and is
-            // reported where a symbol is actually needed. Otherwise the only
-            // incomplete code any implementation accepts is a single one-bit
-            // code, so a longer incomplete code is a malformed stream.
             let allowed = match completeness {
                 Completeness::Complete => max_len == 0,
                 Completeness::SingleCodeAllowed => max_len <= 1,
@@ -437,11 +429,6 @@ impl DecodeTable {
             }
         }
 
-        let mut off = 0u32;
-        for len in 1..=15 {
-            table.offset[len] = off as u16;
-            off += u32::from(table.count[len]);
-        }
         let mut cursor = [0u16; 16];
         for (len, &l) in lens.iter().enumerate() {
             if l == 0 {
@@ -458,9 +445,6 @@ impl DecodeTable {
             cursor[l as usize] += 1;
         }
 
-        // Fill the fast lookup: canonical codes are assigned in order, so
-        // walk them once and mirror every code of length <= FAST_BITS
-        // across the 2^(FAST_BITS - len) low-bit suffixes.
         let mut code: u32 = 0;
         let mut next = 0usize;
         for len in 1..=15u32 {

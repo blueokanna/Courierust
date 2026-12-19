@@ -2,13 +2,12 @@
 //!
 //! The classic one-pool-job-per-connection model burns a worker per idle
 //! keep-alive / SSE / slow-loris connection. Here an event loop parks
-//! idle plain-HTTP connections on a readiness poller (Winsock `select` /
+//! idle plain-HTTP connections on a readiness poller (Winsock `WSAPoll` /
 //! POSIX `poll`) so they consume **zero** workers, and hands ready ones
 //! to event workers in batches. Key mechanics:
 //!
-//! * A dedicated accept thread only accepts; classification (TLS / h2 /
-//!   h1) is a non-blocking peek in the event loop, so a slow client
-//!   never stalls the accept path.
+//! * A dedicated accept thread only accepts. The event loop classifies
+//!   TLS / h2 / h1 incrementally without blocking the accept path.
 //! * A **self-pipe** (loopback socket pair) lets workers/accept thread
 //!   interrupt the event loop's blocking poll the instant a control
 //!   message is queued — messages never wait for a poll tick, keeping
@@ -24,6 +23,7 @@ use crate::courierust_body::{Body, ChannelStream};
 use crate::courierust_bytes::Bytes;
 use crate::courierust_error::{Error, Result};
 use crate::courierust_h1;
+use crate::courierust_h2::frame::CLIENT_PREFACE;
 use crate::courierust_http::header::HeaderMap;
 use crate::courierust_http::request::Request;
 use crate::courierust_http::response::Response;
@@ -180,8 +180,7 @@ struct TunnelJob {
     secure: bool,
 }
 
-/// The protocol class of a fresh connection, decided from its first
-/// bytes without consuming them.
+/// The protocol class of a fresh connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     /// A TLS handshake record (content type 0x16) — blocking TLS path.
@@ -192,33 +191,60 @@ enum Class {
     H1,
     /// The bytes so far are a prefix of the h2 preface; park for more.
     NeedMore,
-    /// The peer closed before sending anything.
+    /// The peer closed before classification completed.
     Closed,
 }
 
-/// The HTTP/2 client connection preface (RFC 9113 §3.5).
-const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+struct PendingConn {
+    stream: TcpStream,
+    /// Consumed bytes always equal `CLIENT_PREFACE[..matched]`. A split
+    /// HTTP/1 method such as `P` + `OST` can replay them without a buffer.
+    matched: usize,
+}
 
-/// Classify a connection from its first `buf` bytes (peeked, not
-/// consumed). TLS is identified by its first record's content type
-/// (0x16 = handshake); h2 by the exact client preface; everything else
-/// is HTTP/1.1. A prefix of the preface is parked (`NeedMore`) so a
-/// slow h2 preface is not mistaken for h1.
-fn classify(buf: &[u8]) -> Class {
-    if buf.is_empty() {
-        return Class::Closed;
+impl PendingConn {
+    fn classify(&mut self, http2: bool) -> std::io::Result<Class> {
+        use std::io::Read;
+
+        let expected = &CLIENT_PREFACE[self.matched..];
+        let mut buf = [0; CLIENT_PREFACE.len()];
+        let n = self.stream.peek(&mut buf[..expected.len()])?;
+        if n == 0 {
+            return Ok(Class::Closed);
+        }
+        if self.matched == 0 && buf[0] == 0x16 {
+            return Ok(Class::Tls);
+        }
+        if !http2 || !expected.starts_with(&buf[..n]) {
+            return Ok(Class::H1);
+        }
+        // This is the only reader. Drain just the verified prefix so a
+        // level-triggered poll cannot keep reporting the same bytes.
+        let consumed = self.stream.read(&mut buf[..n])?;
+        if consumed == 0 {
+            return Ok(Class::Closed);
+        }
+        self.matched += consumed;
+        Ok(if self.matched == CLIENT_PREFACE.len() {
+            Class::H2
+        } else {
+            Class::NeedMore
+        })
     }
-    if buf[0] == 0x16 {
-        return Class::Tls;
+
+    fn into_h1(self, config: &ServerConfig) -> EventConn {
+        let mut conn = EventConn::new(
+            self.stream,
+            config.max_body,
+            config.max_header_list,
+            config.stats.as_deref(),
+            crate::courierust_server::ws::WakeSlot::new(),
+        );
+        conn.reader
+            .buf
+            .extend_from_slice(&CLIENT_PREFACE[..self.matched]);
+        conn
     }
-    let n = buf.len().min(H2_PREFACE.len());
-    if buf[..n] != H2_PREFACE[..n] {
-        return Class::H1;
-    }
-    if buf.len() < H2_PREFACE.len() {
-        return Class::NeedMore;
-    }
-    Class::H2
 }
 
 // ---------------------------------------------------------------------
@@ -1410,12 +1436,12 @@ fn ws_next_deadline(registries: &Registries) -> Option<Instant> {
 /// keeps its guarantees instead of spinning on a broken descriptor set.
 fn rebuild_wait_set(
     poller: &mut Poller,
-    pending: &Connections<TcpStream>,
+    pending: &Connections<PendingConn>,
     registries: &Registries,
 ) {
     poller.clear();
-    for (id, (stream, _)) in pending.iter() {
-        poller.register(*id, fd_of(stream), false);
+    for (id, (conn, _)) in pending.iter() {
+        poller.register(*id, fd_of(&conn.stream), false);
     }
     for (id, (conn, _)) in crate::lock(&registries.h1).iter() {
         poller.register(*id, fd_of(&conn.socket), conn.has_pending_output());
@@ -1432,7 +1458,7 @@ fn rebuild_wait_set(
 /// instead of being threaded through every call separately.
 struct Reactor<'a> {
     poller: &'a mut Poller,
-    pending: &'a mut Connections<TcpStream>,
+    pending: &'a mut Connections<PendingConn>,
     activity: &'a mut HashMap<usize, Instant>,
 }
 
@@ -1471,7 +1497,7 @@ fn handle_msg(
             };
             let _ = stream.set_nodelay(true);
             let fd = fd_of(&stream);
-            pending.insert(id, (stream, permit));
+            pending.insert(id, (PendingConn { stream, matched: 0 }, permit));
             slot.insert(Instant::now());
             poller.register(id, fd, false);
             if let Some(accepted_at) = accepted_at {
@@ -1686,25 +1712,26 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
             let Some(at) = activity.get_mut(&id) else {
                 continue;
             };
-            *at = Instant::now();
-            if let Some((stream, permit)) = pending.remove(&id) {
-                let mut prefix = [0u8; 24];
-                let n = match stream.peek(&mut prefix) {
-                    Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let fd = fd_of(&stream);
-                        pending.insert(id, (stream, permit));
-                        poller.register(id, fd, false);
-                        continue;
+            if let Some((mut conn, permit)) = pending.remove(&id) {
+                let class = match conn.classify(config.http2) {
+                    Ok(class) => {
+                        *at = Instant::now();
+                        class
                     }
-                    Err(_) => {
-                        activity.remove(&id);
-                        continue;
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        Class::NeedMore
                     }
+                    Err(_) => Class::Closed,
                 };
-                match classify(&prefix[..n]) {
-                    class @ (Class::Tls | Class::H2) => {
+                match class {
+                    Class::Tls | Class::H2 => {
                         activity.remove(&id);
+                        let stream = conn.stream;
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
@@ -1713,26 +1740,15 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                         pool.spawn(move || {
                             let _permit = permit;
                             if class == Class::Tls {
-                                let _ = crate::courierust_server::serve_connection(stream, &*h, &c);
+                                let _ = super::serve_connection(stream, &*h, &c);
                             } else {
-                                // Classification already verified the entire client preface.
                                 let conn = crate::courierust_net::ConnStream::plain(stream);
-                                if c.http2 {
-                                    let _ = super::h2::serve(&conn, &*h, &c);
-                                } else {
-                                    let _ = super::h1::serve(&Arc::new(conn), &*h, &c);
-                                }
+                                let _ = super::h2::serve_after_preface(&conn, &*h, &c);
                             }
                         });
                     }
                     Class::H1 => {
-                        let conn = EventConn::new(
-                            stream,
-                            config.max_body,
-                            config.max_header_list,
-                            stats,
-                            crate::courierust_server::ws::WakeSlot::new(),
-                        );
+                        let conn = conn.into_h1(&config);
                         if let Some(s) = stats {
                             s.h1_connections.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1740,8 +1756,8 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                         to_dispatch.push(id);
                     }
                     Class::NeedMore => {
-                        let fd = fd_of(&stream);
-                        pending.insert(id, (stream, permit));
+                        let fd = fd_of(&conn.stream);
+                        pending.insert(id, (conn, permit));
                         poller.register(id, fd, false);
                     }
                     Class::Closed => {
@@ -1749,6 +1765,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                     }
                 }
             } else {
+                *at = Instant::now();
                 to_dispatch.push(id);
             }
         }
@@ -2168,13 +2185,60 @@ mod tests {
         assert_eq!(stats.connections_active.load(Ordering::Relaxed), 0);
     }
 
+    fn pending_pair() -> (PendingConn, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        (PendingConn { stream, matched: 0 }, peer)
+    }
+
+    #[test]
+    fn fragmented_preface_stops_before_the_first_frame() {
+        use std::io::{Read, Write};
+        let (mut conn, mut peer) = pending_pair();
+        let (&last, prefix) = CLIENT_PREFACE.split_last().unwrap();
+        for &byte in prefix {
+            peer.write_all(&[byte]).unwrap();
+            assert_eq!(conn.classify(true).unwrap(), Class::NeedMore);
+        }
+        peer.write_all(&[last, 0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(conn.classify(true).unwrap(), Class::H2);
+        let mut frame = [0; 9];
+        conn.stream.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn fragmented_post_replays_the_consumed_prefix_once() {
+        use std::io::Write;
+        let (mut conn, mut peer) = pending_pair();
+        peer.write_all(b"P").unwrap();
+        assert_eq!(conn.classify(true).unwrap(), Class::NeedMore);
+        peer.write_all(b"OST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx")
+            .unwrap();
+        assert_eq!(conn.classify(true).unwrap(), Class::H1);
+        conn.stream.set_nonblocking(true).unwrap();
+        let mut conn = conn.into_h1(&test_config());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(req) = conn.reader.next_request(&conn.socket, None, None).unwrap() {
+                assert_eq!(req.method.as_str(), "POST");
+                assert_eq!(req.body.collect().unwrap().as_ref(), b"x");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+    }
+
     /// An `EventConn` on a connected loopback pair, plus the peer end so a
     /// test can read what the connection wrote.
     fn conn_pair() -> (EventConn, TcpStream) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let peer = TcpStream::connect(addr).unwrap();
-        let (socket, _) = listener.accept().unwrap();
+        let (pending, peer) = pending_pair();
+        let socket = pending.stream;
         socket.set_nonblocking(true).unwrap();
         let conn = EventConn::new(
             socket,

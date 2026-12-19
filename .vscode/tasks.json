@@ -2,6 +2,22 @@
 	"version": "2.0.0",
 	"tasks": [
 		{
+			"label": "ci: preflight",
+			"dependsOrder": "sequence",
+			"dependsOn": [
+				"ci: fmt",
+				"ci: clippy",
+				"ci: clippy (no default features)",
+				"ci: clippy (stable)",
+				"ci: clippy (stable, no default features)",
+				"ci: benches fmt",
+				"ci: benches all targets (locked)",
+				"ci: fuzz all targets (locked)"
+			],
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
 			"label": "ci: fmt",
 			"type": "shell",
 			"command": "rustup run 1.78.0 cargo fmt --all -- --check",
@@ -12,6 +28,7 @@
 			"label": "ci: clippy",
 			"type": "shell",
 			"command": "rustup run 1.78.0 cargo clippy --locked --all-targets -- -D warnings",
+			"options": { "env": { "RUSTFLAGS": "-D warnings" } },
 			"problemMatcher": [],
 			"group": "test"
 		},
@@ -19,6 +36,23 @@
 			"label": "ci: clippy (no default features)",
 			"type": "shell",
 			"command": "rustup run 1.78.0 cargo clippy --locked --no-default-features --lib -- -D warnings",
+			"options": { "env": { "RUSTFLAGS": "-D warnings" } },
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "ci: clippy (stable)",
+			"type": "shell",
+			"command": "rustup run stable cargo clippy --locked --all-targets -- -D warnings",
+			"options": { "env": { "RUSTFLAGS": "-D warnings" } },
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "ci: clippy (stable, no default features)",
+			"type": "shell",
+			"command": "rustup run stable cargo clippy --locked --no-default-features --lib -- -D warnings",
+			"options": { "env": { "RUSTFLAGS": "-D warnings" } },
 			"problemMatcher": [],
 			"group": "test"
 		},
@@ -37,9 +71,17 @@
 			"group": "test"
 		},
 		{
+			"label": "ci: benches fmt",
+			"type": "shell",
+			"command": "rustup run 1.98.0 cargo fmt --manifest-path benches/Cargo.toml --all -- --check",
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
 			"label": "ci: benches all targets (locked)",
 			"type": "shell",
-			"command": "rustup run 1.98.0 cargo check --manifest-path benches/Cargo.toml --all-targets --locked",
+			"command": "rustup run 1.98.0 cargo clippy --manifest-path benches/Cargo.toml --locked --workspace --all-targets -- -D warnings",
+			"options": { "env": { "RUSTFLAGS": "-D warnings" } },
 			"problemMatcher": [],
 			"group": "test"
 		},
@@ -47,6 +89,7 @@
 			"label": "ci: fuzz all targets (locked)",
 			"type": "shell",
 			"command": "rustup run 1.98.0 cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked",
+			"options": { "env": { "RUSTFLAGS": "-D warnings" } },
 			"problemMatcher": [],
 			"group": "test"
 		},

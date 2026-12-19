@@ -14,7 +14,7 @@ flowchart LR
 ```
 
 - **Accept 线程**只 accept——从不读、从不 peek、从不睡、从不分类，慢客户端永远卡不住 accept 路径。
-- **事件循环**把明文 HTTP 连接挂在 poller 上（Winsock `select` / POSIX `poll`），从前几个字节分类 TLS / h2 / h1，并回收 idle 连接。
+- **事件循环**通过 Winsock `WSAPoll` 或 POSIX `poll` 等待明文 HTTP 连接就绪。HTTP/2 连接前言分段到达时，事件循环读走已匹配的字节，只保存长度。客户端停发后，连接可按 `idle_timeout` 回收，不会因同一段数据反复唤醒。如果后续字节表明请求使用 `POST` 等 HTTP/1 方法，解析器会收到完整且不重复的前缀。
 - **Event worker** 跑一个增量请求解析器，能在上次停下的地方恢复——半截请求被挂回，而不是被握住。
 - **TLS 和 HTTP/2** 走阻塞池，由 `handshake_timeout` / `h2_idle_timeout` / worker 数约束。
 
