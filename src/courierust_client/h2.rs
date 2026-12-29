@@ -272,6 +272,7 @@ struct StreamBody {
 struct DeferredCommand {
     command: H2Cmd,
     deadline: Option<std::time::Instant>,
+    queued_at: Option<Instant>,
 }
 
 impl DeferredCommand {
@@ -295,7 +296,7 @@ struct DeferredQueue {
 }
 
 impl DeferredQueue {
-    fn push(&mut self, entry: DeferredCommand) {
+    fn push(&mut self, mut entry: DeferredCommand, stats: Option<&Stats>) {
         if self.entries.len() >= MAX_DEFERRED {
             entry.reject(Error::h2(
                 ErrorCode::RefusedStream.as_u32(),
@@ -306,7 +307,11 @@ impl DeferredQueue {
         if let Some(deadline) = entry.deadline {
             self.earliest = Some(self.earliest.map_or(deadline, |d| d.min(deadline)));
         }
+        entry.queued_at = stats.map(|_| Instant::now());
         self.entries.push_back(entry);
+        if let Some(stats) = stats {
+            Stats::bump_peak(&stats.h2_deferred_peak, self.entries.len());
+        }
     }
 
     fn expire(&mut self, now: Instant) {
@@ -581,11 +586,12 @@ fn driver(
             let entry = DeferredCommand {
                 command,
                 deadline: deadline_from(timeout),
+                queued_at: None,
             };
             if goaway {
                 entry.reject(Error::canceled("connection received GOAWAY"));
             } else if stream_limit_reached(&conn) {
-                deferred.push(entry);
+                deferred.push(entry, stats);
             } else {
                 open_command(&mut conn, &mut pending, &mut stream_bodies, entry, stats);
             }
@@ -803,6 +809,10 @@ fn open_command(
     }
     if let Some(s) = stats {
         s.h2_streams_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(queued_at) = entry.queued_at {
+            s.h2_deferred_admitted.fetch_add(1, Ordering::Relaxed);
+            Stats::add_duration_us(&s.h2_deferred_wait_us, queued_at.elapsed());
+        }
     }
     let reply = match entry.command {
         H2Cmd::Request {
@@ -1181,6 +1191,7 @@ mod tests {
                         reply,
                     },
                     deadline: deadline_from(timeout),
+                    queued_at: None,
                 },
                 receiver,
             )
@@ -1188,9 +1199,12 @@ mod tests {
         let (waiting, waiting_reply) = make(None);
         let (expired, expired_reply) = make(Some(Duration::ZERO));
         let mut deferred = DeferredQueue::default();
-        deferred.push(waiting);
-        deferred.push(expired);
+        let stats = Stats::default();
+        deferred.push(waiting, Some(&stats));
+        deferred.push(expired, Some(&stats));
         deferred.expire(Instant::now());
+        assert_eq!(stats.snapshot().h2_deferred_peak, 2);
+        assert_eq!(stats.snapshot().h2_deferred_admitted, 0);
         assert_eq!(deferred.entries.len(), 1);
         assert!(matches!(
             waiting_reply.try_recv(),

@@ -58,6 +58,12 @@ pub struct Stats {
     /// connection. Unlike `h2_streams_active_peak`, this is not aggregated
     /// across connections.
     pub h2_streams_per_connection_peak: Arc<AtomicUsize>,
+    /// Highest number of commands waiting on one connection for peer stream slots.
+    pub h2_deferred_peak: Arc<AtomicUsize>,
+    /// Commands admitted after waiting for peer SETTINGS or a stream slot.
+    pub h2_deferred_admitted: Arc<AtomicUsize>,
+    /// Cumulative wait in microseconds for admitted commands in the deferred queue.
+    pub h2_deferred_wait_us: Arc<AtomicUsize>,
     /// Transport `read` calls on h2 connections.
     pub h2_read_syscalls: Arc<AtomicUsize>,
     /// Transport `write` calls on h2 connections.
@@ -89,6 +95,12 @@ pub struct Stats {
     /// Times a send was blocked by a full congestion window. Each
     /// increment is one flow-control round that had to wait for an ACK
     pub h3_credit_stalls: Arc<AtomicUsize>,
+    /// Number of QUIC RTT samples derived from acknowledgements.
+    pub h3_rtt_samples: Arc<AtomicUsize>,
+    /// Sum of QUIC RTT samples in microseconds, including peer ACK delay.
+    pub h3_rtt_sum_us: Arc<AtomicUsize>,
+    /// Packets declared lost by time or packet threshold.
+    pub h3_packets_lost: Arc<AtomicUsize>,
 }
 
 impl Stats {
@@ -119,6 +131,9 @@ impl Stats {
             h2_streams_per_connection_peak: self
                 .h2_streams_per_connection_peak
                 .load(Ordering::Relaxed),
+            h2_deferred_peak: self.h2_deferred_peak.load(Ordering::Relaxed),
+            h2_deferred_admitted: self.h2_deferred_admitted.load(Ordering::Relaxed),
+            h2_deferred_wait_us: self.h2_deferred_wait_us.load(Ordering::Relaxed),
             h2_read_syscalls: self.h2_read_syscalls.load(Ordering::Relaxed),
             h2_write_syscalls: self.h2_write_syscalls.load(Ordering::Relaxed),
             h3_connections: self.h3_connections.load(Ordering::Relaxed),
@@ -134,6 +149,9 @@ impl Stats {
             h3_udp_send_syscalls: self.h3_udp_send_syscalls.load(Ordering::Relaxed),
             h3_ack_deferred: self.h3_ack_deferred.load(Ordering::Relaxed),
             h3_credit_stalls: self.h3_credit_stalls.load(Ordering::Relaxed),
+            h3_rtt_samples: self.h3_rtt_samples.load(Ordering::Relaxed),
+            h3_rtt_sum_us: self.h3_rtt_sum_us.load(Ordering::Relaxed),
+            h3_packets_lost: self.h3_packets_lost.load(Ordering::Relaxed),
         }
     }
 
@@ -147,6 +165,11 @@ impl Stats {
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    pub(crate) fn add_duration_us(target: &AtomicUsize, elapsed: std::time::Duration) {
+        let us = usize::try_from(elapsed.as_micros()).unwrap_or(usize::MAX);
+        let _ = crate::atomic::update_if(target, |current| Some(current.saturating_add(us)));
     }
 
     /// The RMW result includes other connections even if they close before
@@ -249,6 +272,12 @@ pub struct StatsSnapshot {
     /// Highest number of simultaneously open streams on one HTTP/2
     /// connection.
     pub h2_streams_per_connection_peak: usize,
+    /// Highest per-connection stream-admission queue depth.
+    pub h2_deferred_peak: usize,
+    /// Commands admitted after waiting in the HTTP/2 stream-admission queue.
+    pub h2_deferred_admitted: usize,
+    /// Cumulative wait in microseconds for deferred commands that were admitted.
+    pub h2_deferred_wait_us: usize,
     /// Transport `read` calls on h2 connections.
     pub h2_read_syscalls: usize,
     /// Transport `write` calls on h2 connections.
@@ -275,13 +304,19 @@ pub struct StatsSnapshot {
     pub h3_ack_deferred: usize,
     /// HTTP/3 sends blocked by a full congestion window.
     pub h3_credit_stalls: usize,
+    /// Number of QUIC RTT samples derived from acknowledgements.
+    pub h3_rtt_samples: usize,
+    /// Sum of QUIC RTT samples in microseconds, including peer ACK delay.
+    pub h3_rtt_sum_us: usize,
+    /// Number of packets declared lost by QUIC packet recovery.
+    pub h3_packets_lost: usize,
 }
 
 impl StatsSnapshot {
     /// Machine-readable `|`-separated field block for benchmark output.
     pub fn render(&self) -> String {
         format!(
-            "connections_accepted={}|connections_active={}|event_poll_syscalls={}|event_wakeups={}|event_wait_errors={}|event_queue_depth_peak={}|h1_connections={}|h1_read_syscalls={}|h1_write_syscalls={}|h2_connections={}|h2_connections_active={}|h2_streams_total={}|h2_streams_timed_out={}|h2_streams_active={}|h2_streams_active_peak={}|h2_streams_per_connection_peak={}|h2_read_syscalls={}|h2_write_syscalls={}|h3_connections={}|h3_connections_active={}|h3_streams_total={}|h3_streams_active={}|h3_streams_active_peak={}|h3_streams_per_connection_peak={}|h3_queue_depth_peak={}|h3_udp_recv_syscalls={}|h3_udp_send_syscalls={}|h3_ack_deferred={}|h3_credit_stalls={}",
+            "connections_accepted={}|connections_active={}|event_poll_syscalls={}|event_wakeups={}|event_wait_errors={}|event_queue_depth_peak={}|h1_connections={}|h1_read_syscalls={}|h1_write_syscalls={}|h2_connections={}|h2_connections_active={}|h2_streams_total={}|h2_streams_timed_out={}|h2_streams_active={}|h2_streams_active_peak={}|h2_streams_per_connection_peak={}|h2_read_syscalls={}|h2_write_syscalls={}|h3_connections={}|h3_connections_active={}|h3_streams_total={}|h3_streams_active={}|h3_streams_active_peak={}|h3_streams_per_connection_peak={}|h3_queue_depth_peak={}|h3_udp_recv_syscalls={}|h3_udp_send_syscalls={}|h3_ack_deferred={}|h3_credit_stalls={}|h2_deferred_peak={}|h2_deferred_admitted={}|h2_deferred_wait_us={}|h3_rtt_samples={}|h3_rtt_sum_us={}|h3_packets_lost={}",
             self.connections_accepted,
             self.connections_active,
             self.event_poll_syscalls,
@@ -311,6 +346,12 @@ impl StatsSnapshot {
             self.h3_udp_send_syscalls,
             self.h3_ack_deferred,
             self.h3_credit_stalls,
+            self.h2_deferred_peak,
+            self.h2_deferred_admitted,
+            self.h2_deferred_wait_us,
+            self.h3_rtt_samples,
+            self.h3_rtt_sum_us,
+            self.h3_packets_lost,
         )
     }
 }

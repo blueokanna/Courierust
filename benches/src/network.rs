@@ -16,6 +16,9 @@ use courierust_benchmark::metrics::{
 };
 use std::sync::Arc;
 
+#[path = "network/h3.rs"]
+mod h3;
+
 const DEFAULT_PAYLOAD: usize = 1024;
 const DEFAULT_REQUESTS: usize = 1000;
 
@@ -68,10 +71,13 @@ fn server() -> std::io::Result<()> {
     let bind =
         std::env::var("COURIERUST_NETWORK_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let http2 = env_bool("COURIERUST_NETWORK_HTTP2");
+    let http3 = env_bool("COURIERUST_NETWORK_HTTP3");
     let tls = if env_bool("COURIERUST_NETWORK_TLS") {
         Some(ServerTls {
             identity: load_identity(),
-            alpn: if http2 {
+            alpn: if http3 {
+                vec![b"h3".to_vec()]
+            } else if http2 {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
             } else {
                 vec![b"http/1.1".to_vec()]
@@ -89,6 +95,7 @@ fn server() -> std::io::Result<()> {
         &bind,
         ServerConfig {
             http2,
+            http3,
             threads: env_usize("COURIERUST_NETWORK_SERVER_THREADS", 4),
             tls,
             ..Default::default()
@@ -97,7 +104,7 @@ fn server() -> std::io::Result<()> {
     let address = server.local_addr()?;
     println!(
         "NETWORK|role=server|status=ready|bind={address}|protocol={}|tls={}|payload_bytes={}|latency_ms={latency_ms}|throttle_bps={throttle_bps}",
-        if http2 { "h2" } else { "h1" },
+        if http3 { "h3" } else if http2 { "h2" } else { "h1" },
         env_bool("COURIERUST_NETWORK_TLS"),
         body.len(),
     );
@@ -140,6 +147,9 @@ fn client() {
     };
     let protocol =
         std::env::var("COURIERUST_NETWORK_PROTOCOL").unwrap_or_else(|_| "h1".to_string());
+    if protocol == "h3" {
+        return h3::client(&url);
+    }
     let http2 = matches!(protocol.as_str(), "h2c" | "https-h2" | "h2");
     let workers = env_usize("COURIERUST_NETWORK_WORKERS", 1);
     let requests = env_usize("COURIERUST_NETWORK_REQUESTS", DEFAULT_REQUESTS);

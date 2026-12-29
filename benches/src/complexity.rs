@@ -150,11 +150,12 @@ fn counters() -> Counters {
 fn rss_kib() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        // `/proc/self/statm` field 2 is the resident page count; CI
-        // x86_64 runners use 4 KiB pages.
+        // `/proc/self/statm` reports the resident count in host pages.
         let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
         let resident: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-        Some(resident.saturating_mul(4))
+        // SAFETY: This sysconf query has no pointer arguments or side effects.
+        let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        Some(resident.saturating_mul(page_size) / 1024)
     }
     #[cfg(windows)]
     {
@@ -507,7 +508,7 @@ const CODEC_SIZES: [usize; 5] = [64, 1024, 16 * 1024, 256 * 1024, 1024 * 1024];
 
 fn codec_family() {
     println!("\n== family: codec (WebSocket frame layer, no sockets) ==");
-    note("codec|method=median_of_15_samples_per_size|warmup=10_percent|payload=0x5a_repeated");
+    note("codec|method=minimum_of_three_samples_per_size|allocations=first_sample|warmup=10_percent|payload=0x5a_repeated");
     note("codec|fairness=tungstenite_frame_cloned_once_with_a_reused_output_buffer|masked_encode_allocates_a_copy_per_frame_in_tungstenite");
 
     let mut ours_encode = Series::default();
@@ -564,8 +565,17 @@ fn codec_family() {
             writer.sink_mut().bytes.clear();
             writer
                 .write_frame(OpCode::Binary, &payload, true, false)
-                .ok();
+                .unwrap();
         });
+        assert_eq!(
+            ours_masked_sample.allocs_per_op, 0.0,
+            "masked encode at {size} bytes"
+        );
+        assert_eq!(
+            ours_masked_sample.alloc_bytes_per_op, 0.0,
+            "masked encode at {size} bytes"
+        );
+        assert_eq!(writer.sink_mut().bytes, masked_frame(&payload, size));
         print_sample("courierust encode (masked)", &ours_masked_sample);
         ours_masked.push(
             "codec",

@@ -14,6 +14,8 @@ HTTP/2 通过 TLS 传输时必须协商 ALPN `h2`。HTTP/1.1 客户端应设置 
 
 TCP 默认允许 TLS 1.2 和 TLS 1.3。如需强制使用 TLS 1.3，将 `min_version` 和 `max_version` 均设为 `TlsVersion::Tls13`。TCP 协议栈检查 RFC 8446 §4.1.3 规定的降级标记。TCP 握手的 I/O 超时默认为 10 秒，解密后的握手缓冲区上限为 16 MiB。
 
+TLS 1.2 和 TLS 1.3 在发送缓冲区内加密 AES-GCM 载荷，并在认证标签验证成功后于接收缓冲区内解密。AES 轮密钥使用固定大小的存储。在 x86-64 上，运行时根据 CPU 特性为 AES 轮函数选用 AES-NI，为 GHASH 选用 PCLMULQDQ，并提供可移植实现作为回退。
+
 ## 信任锚与证书验证
 
 `RootStore::new()` 创建空信任库。使用 `load_system()`、`add_der`、`add_pem` 或 `add_pem_file` 添加信任锚。空信任库无需堆分配。克隆实例共享证书数据，向共享的信任库添加证书时先复制原有内容，其他副本的信任策略保持不变。

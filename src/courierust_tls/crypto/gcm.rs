@@ -41,29 +41,37 @@ fn gf_mul(a: u128, b: u128) -> u128 {
 /// GHASH over AAD and ciphertext, plus the 64-bit length block.
 fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
     #[cfg(target_arch = "x86_64")]
-    if hardware::available() {
-        return ghash_with(h, aad, ct, hardware::multiply);
+    if let Some(hash) = hardware::hash(h, aad, ct) {
+        return hash;
     }
-    ghash_with(h, aad, ct, gf_mul)
+    ghash_portable(h, aad, ct)
 }
 
-fn ghash_with(h: u128, aad: &[u8], ct: &[u8], multiply: impl Fn(u128, u128) -> u128) -> u128 {
+fn ghash_portable(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
     let mut y = 0u128;
-    let mut block = [0u8; 16];
-    let mut process = |y: &mut u128, data: &[u8]| {
-        for chunk in data.chunks(16) {
-            block.fill(0);
-            block[..chunk.len()].copy_from_slice(chunk);
-            *y ^= u128::from_be_bytes(block);
-            *y = multiply(*y, h);
+    hash_blocks(aad, ct, |block| y = gf_mul(y ^ block, h));
+    y
+}
+
+#[inline]
+fn hash_blocks(aad: &[u8], ct: &[u8], mut process: impl FnMut(u128)) {
+    for data in [aad, ct] {
+        let mut chunks = data.chunks_exact(16);
+        for block in &mut chunks {
+            process(u128::from_be_bytes(
+                block.try_into().expect("complete GHASH block"),
+            ));
         }
-    };
-    process(&mut y, aad);
-    process(&mut y, ct);
+        let tail = chunks.remainder();
+        if !tail.is_empty() {
+            let mut block = [0u8; 16];
+            block[..tail.len()].copy_from_slice(tail);
+            process(u128::from_be_bytes(block));
+        }
+    }
     let la = (aad.len() as u128) * 8;
     let lc = (ct.len() as u128) * 8;
-    y ^= (la << 64) | lc;
-    multiply(y, h)
+    process((la << 64) | lc);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -82,77 +90,151 @@ fn cipher_block(aes: &Aes, v: u128) -> u128 {
     u128::from_be_bytes(block)
 }
 
-/// GCM seal. `key` is 16 or 32 bytes; `iv` is 12 bytes.
-pub fn seal(key: &[u8], iv: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
-    let aes = Aes::new(key)?;
-    let h = cipher_block(&aes, 0);
-    // J0 = IV || 0^31 || 1
-    let mut j0_bytes = [0u8; 16];
-    j0_bytes[..12].copy_from_slice(iv);
-    j0_bytes[15] = 1;
-    let j0 = u128::from_be_bytes(j0_bytes);
-
-    // GCTR keystream from counter = inc32(J0), inc32 twice, ...
-    let mut ct = Vec::with_capacity(plaintext.len() + TAG_LEN);
+/// XOR the input with the same GCTR keystream for sealing and opening.
+/// Only the last, partial block needs a byte-wise path.
+fn gctr(aes: &Aes, j0: u128, data: &mut [u8]) {
     let mut counter = inc32(j0);
-    for chunk in plaintext.chunks(16) {
-        let ks = cipher_block(&aes, counter);
-        let ks_bytes = ks.to_be_bytes();
-        let mut out = [0u8; 16];
-        for (i, b) in chunk.iter().enumerate() {
-            out[i] = b ^ ks_bytes[i];
+    let mut groups = data.chunks_exact_mut(64);
+    for group in &mut groups {
+        let mut keystream = core::array::from_fn(|_| {
+            let block = counter.to_be_bytes();
+            counter = inc32(counter);
+            block
+        });
+        aes.encrypt_four(&mut keystream);
+        for (block, key) in group.chunks_exact_mut(16).zip(keystream) {
+            let block: &mut [u8; 16] = block.try_into().expect("complete GCTR block");
+            *block = (u128::from_be_bytes(*block) ^ u128::from_be_bytes(key)).to_be_bytes();
         }
-        ct.extend_from_slice(&out[..chunk.len()]);
+    }
+    let mut blocks = groups.into_remainder().chunks_exact_mut(16);
+    for block in &mut blocks {
+        let block: &mut [u8; 16] = block.try_into().expect("complete GCTR block");
+        *block = (u128::from_be_bytes(*block) ^ cipher_block(aes, counter)).to_be_bytes();
         counter = inc32(counter);
     }
+    let tail = blocks.into_remainder();
+    if !tail.is_empty() {
+        let key = cipher_block(aes, counter).to_be_bytes();
+        for (byte, mask) in tail.iter_mut().zip(key) {
+            *byte ^= mask;
+        }
+    }
+}
 
-    let y = ghash(h, aad, &ct);
-    let s = cipher_block(&aes, j0);
-    let tag = (s ^ y).to_be_bytes();
+struct Context {
+    aes: Aes,
+    j0: u128,
+}
 
-    let mut sealed = ct;
+impl Context {
+    fn new(key: &[u8], iv: &[u8; 12]) -> Option<Self> {
+        let aes = Aes::new(key)?;
+        let mut counter = [0u8; 16];
+        counter[..12].copy_from_slice(iv);
+        counter[15] = 1;
+        Some(Self {
+            aes,
+            j0: u128::from_be_bytes(counter),
+        })
+    }
+
+    fn tag(&self, aad: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
+        let h = cipher_block(&self.aes, 0);
+        let y = ghash(h, aad, ciphertext);
+        (cipher_block(&self.aes, self.j0) ^ y).to_be_bytes()
+    }
+
+    fn apply(&self, data: &mut [u8]) {
+        gctr(&self.aes, self.j0, data);
+    }
+}
+
+/// GCM seal. `key` is 16 or 32 bytes; `iv` is 12 bytes.
+pub fn seal(key: &[u8], iv: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
+    let cipher = Context::new(key, iv)?;
+    let mut sealed = Vec::with_capacity(plaintext.len().checked_add(TAG_LEN)?);
+    sealed.extend_from_slice(plaintext);
+    cipher.apply(&mut sealed);
+    let tag = cipher.tag(aad, &sealed);
     sealed.extend_from_slice(&tag);
     Some(sealed)
 }
 
 /// GCM open: verify the tag and return the plaintext.
 pub fn open(key: &[u8], iv: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
-    if sealed.len() < TAG_LEN {
+    let (ct, tag) = sealed.split_at(sealed.len().checked_sub(TAG_LEN)?);
+    let cipher = Context::new(key, iv)?;
+    if !super::constant_time_eq(&cipher.tag(aad, ct), tag) {
         return None;
     }
-    let (ct, tag) = sealed.split_at(sealed.len() - TAG_LEN);
-    let aes = Aes::new(key)?;
-    let h = cipher_block(&aes, 0);
-    let mut j0_bytes = [0u8; 16];
-    j0_bytes[..12].copy_from_slice(iv);
-    j0_bytes[15] = 1;
-    let j0 = u128::from_be_bytes(j0_bytes);
+    let mut plaintext = ct.to_vec();
+    cipher.apply(&mut plaintext);
+    Some(plaintext)
+}
 
-    let y = ghash(h, aad, ct);
-    let s = cipher_block(&aes, j0);
-    let expected = (s ^ y).to_be_bytes();
-    if !super::constant_time_eq(&expected, tag) {
+pub(crate) fn seal_in_place(
+    key: &[u8],
+    iv: &[u8; 12],
+    aad: &[u8],
+    plaintext: &mut [u8],
+) -> Option<[u8; TAG_LEN]> {
+    let cipher = Context::new(key, iv)?;
+    cipher.apply(plaintext);
+    Some(cipher.tag(aad, plaintext))
+}
+
+/// Authenticate before overwriting ciphertext with the decrypted payload.
+pub(crate) fn open_in_place(
+    key: &[u8],
+    iv: &[u8; 12],
+    aad: &[u8],
+    sealed: &mut [u8],
+) -> Option<usize> {
+    let (ct, tag) = sealed.split_at_mut(sealed.len().checked_sub(TAG_LEN)?);
+    let cipher = Context::new(key, iv)?;
+    if !super::constant_time_eq(&cipher.tag(aad, ct), tag) {
         return None;
     }
-
-    let mut pt = Vec::with_capacity(ct.len());
-    let mut counter = inc32(j0);
-    for chunk in ct.chunks(16) {
-        let ks = cipher_block(&aes, counter);
-        let ks_bytes = ks.to_be_bytes();
-        let mut out = [0u8; 16];
-        for (i, b) in chunk.iter().enumerate() {
-            out[i] = b ^ ks_bytes[i];
-        }
-        pt.extend_from_slice(&out[..chunk.len()]);
-        counter = inc32(counter);
-    }
-    Some(pt)
+    cipher.apply(ct);
+    Some(ct.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_place_open_keeps_the_input_on_failed_authentication() {
+        let key = [0x42; 16];
+        let iv = [0x24; 12];
+        let mut wire = seal(&key, &iv, b"aad", &[7; 65]).unwrap();
+        let sealed = wire.clone();
+        assert_eq!(open_in_place(&key, &iv, b"other", &mut wire), None);
+        assert_eq!(wire, sealed);
+        assert_eq!(open_in_place(&key, &iv, b"aad", &mut wire), Some(65));
+        assert_eq!(&wire[..65], &[7; 65]);
+    }
+
+    #[test]
+    fn batched_counter_output_matches_single_blocks() {
+        let data = (0..311).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let key = [0xa7; 32];
+        for key_len in [16, 32] {
+            let aes = Aes::new(&key[..key_len]).unwrap();
+            let j0 = 0x123456789abcdefffffffef_u128;
+            let mut actual = data.clone();
+            gctr(&aes, j0, &mut actual);
+            let mut expected = Vec::new();
+            let mut counter = j0;
+            for chunk in data.chunks(16) {
+                counter = inc32(counter);
+                let mask = cipher_block(&aes, counter).to_be_bytes();
+                expected.extend(chunk.iter().zip(mask).map(|(&byte, mask)| byte ^ mask));
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -188,7 +270,7 @@ mod tests {
             for size in [0, 1, 15, 16, 17, 31, 32, 1024, 16_384, 65_536] {
                 let bytes = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
                 let h = 0x66e94bd4ef8a2c3b884cfa59ca342b2eu128;
-                assert_eq!(ghash(h, &aad, &bytes), ghash_with(h, &aad, &bytes, gf_mul));
+                assert_eq!(ghash(h, &aad, &bytes), ghash_portable(h, &aad, &bytes));
             }
         }
     }

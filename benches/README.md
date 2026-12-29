@@ -114,11 +114,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_protocol_study.p
 
 每次运行分别保存六个 suite 的报告，不把进程内重复冒充独立实验。`suite-timing.json` 保留开始时间及包含预热、连接建立和退出的进程总时长；行内 `elapsed_ms` 才是该负载的计时区间。`BENCH_RESPONSE_SWEEP=1` 增加 256 KiB、384 KiB、512 KiB、768 KiB、1 MiB、2 MiB、4 MiB 的 H1/H2 响应，保持同对端和完整字节校验。每组 HTTP 对照结束时关闭对应服务端。
 
-TLS 成本诊断与吞吐矩阵分开执行：设置 `BENCH_TLS_DIAGNOSTICS=1` 后运行 `tls`。它报告 64 KiB 分配复制、四条 16 KiB AES-GCM 加解密，并分别拆分完整握手与记录回显的 socket 读写调用数和墙钟耗时。`outside_socket_us` 包含密码运算、复制、验证、调度及插桩开销，不是 CPU 时间；完整握手的剩余时间还包含 TCP 建连、socket 配置和连接销毁。socket 读取时间也包含等待对端。微基准不能与网络耗时直接相加，插桩结果不能替代未插桩的吞吐结果。
+### TLS 记录层
+
+`BENCH_TLS_DIAGNOSTICS=1` 运行独立的定量诊断。回显、客户端单向发送及客户端单向接收均使用预热后的连接，扫过 1、4、16、32、64、256 KiB，并在 16 KiB 边界增加相邻尺寸。握手、证书和 ALPN 选项沿用 `tls` 完整矩阵。`BENCH_REQUESTS` 指定每轮操作数，`BENCH_REPETITIONS` 指定轮数。
+
+每轮各记录客户端和服务端的线程 CPU 时间、墙钟时间、Rust 分配次数及累计申请字节数。Windows 另报线程周期，短轮次的 CPU 时间可能因系统计量粒度而取零。`socket_read_sizes` 与 `socket_write_sizes` 按 `字节数:次数` 记录实际传输字节。计数界面为 `TcpStream` API。读写墙钟时间包含等待对端，外部原生库的分配不计入 Rust 全局分配器统计。性能对照使用关闭记录诊断的 `tls` 矩阵。
 
 gRPC 的自定义 tonic incoming 流逐连接设置并读取验证 `TCP_NODELAY`。正常比较强制开启；单独运行 `grpc` 时可用 `GRPC_SERVER_NODELAY=0` 做控制实验，不能将这种配置的不对称结果列入公平排名。没有同环境抓包及时间线，不能仅凭约 40 ms 的延迟认定是 delayed ACK。
 
 gRPC 流式用例默认每次 RPC 有四条消息，`bytes` 是单条业务 payload 长度，`requests` 是完成的 RPC 数，不是消息数。TLS 完整握手包含 TCP 连接、socket 设置及握手验证；记录回显在已建立连接上计时，`bytes` 是单方向应用长度。WS 一次请求是一次完整回显。
+
+### HTTP 与 gRPC 诊断
+
+```bash
+COURIERUST_H1_TRACE=1 BENCH_H1_TRACE_CASES=1 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench compare
+BENCH_H2_CAPACITY_SWEEP=1 BENCH_REQUESTS=512 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench compare
+COURIERUST_H2_DATA_TRACE=1 BENCH_GRPC_TRACE=1 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench grpc > grpc-trace.log 2>&1
+python3 scripts/grpc_message_timings.py grpc-trace.log
+```
+
+- HTTP/1.1 阶段诊断固定 reqwest 客户端，覆盖事件驱动与阻塞驱动。常规 `compare` 保留同 Hyper 服务端的 1 KiB 单 worker 和 8 workers 对照。`COMPLEXITY_FAMILY=connections` 测量空闲保活连接内存，`concurrency` 核对正常响应、低速发送和两个驱动的 408 响应。
+- HTTP/2 扫描 1、16、64 KiB，限制 1、2、4 条连接，Hyper 通告 4、8、16、32 条并发流额度，负载使用 4、8、16、32 个工作线程。在途流峰值包含预热。等待队列峰值和已获准请求的累计等待时间取预热后。排队时间从驱动将请求移入待分配队列开始。
+- gRPC 诊断固定 tonic 服务端。脚本按 DATA 帧字节偏移关联每条 1 KiB 请求消息入队、最后一个字节被传输层接收、对端解码和最终状态。线程共享单调时钟。同一批写入中的消息可共享完成时间，写入返回与对端读取也可能因线程调度而交错。
+- WebSocket 复杂度测试在复用缓冲区的掩码编码路径上校验线路字节，并要求预热后的新增分配为零。
+
+### HTTP/3 跨机矩阵
+
+在两台 Linux 自托管运行器上调度 `cross-machine.yml`，设置 `http3_only` 与 `server_host`，并允许客户端访问服务端的 TCP、UDP 18084。客户端经本地 UDP 中继访问远端。QUIC 仍验证测试证书与 `127.0.0.1` 的身份，握手使用同一端口的 UDP。
+
+矩阵使用 1、8、32 个工作线程，分别测量每请求新建连接和单连接复用。中继在两个方向施加指定延迟和随机丢包，逐轮报告收到和丢弃的数据报数量。客户端同时记录 QUIC ACK 推导的 RTT 和判丢数。RTT 含对端 ACK 延迟，判丢数按 QUIC 恢复逻辑统计。失败轮次保留错误和中继计数。跨机与同一客户端运行器上的回环对照使用相同矩阵，分别保存原始记录。
+
+服务端验证客户端的 TLS Finished 后启用 1-RTT 密钥。服务端丢弃提前到达的应用数据包，等待发送端按 QUIC 恢复机制重传。[RFC 9001 §5.7](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.7)
 
 ## 定时复测与持续传输
 

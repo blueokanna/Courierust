@@ -928,8 +928,45 @@ fn compare_h3_clients(
     }
 }
 
+#[path = "compare/h2_capacity.rs"]
+mod h2_capacity;
+
+fn trace_h1_requests(requests: usize, runtime: &tokio::runtime::Handle) {
+    assert_eq!(std::env::var("COURIERUST_H1_TRACE").as_deref(), Ok("1"));
+    for event_driven in [true, false] {
+        let model = if event_driven { "event" } else { "blocking" };
+        for payload in [ONE_KIB, SIXTY_FOUR_KIB] {
+            let server = serve_courierust(
+                ServerConfig {
+                    http2: false,
+                    event_driven,
+                    threads: 4,
+                    ..Default::default()
+                },
+                payload,
+            );
+            eprintln!(
+                "H1_TRACE_CASE|event=start|driver={model}|bytes={}|requests={requests}",
+                payload.bytes
+            );
+            let timing =
+                run_reqwest_client(Protocol::H1, server.address, payload, requests, 1, runtime);
+            assert_eq!(timing.requests, requests);
+            eprintln!(
+                "H1_TRACE_CASE|event=complete|driver={model}|bytes={}|requests={requests}",
+                payload.bytes
+            );
+        }
+    }
+}
+
 fn main() {
     let requests = env_usize("BENCH_REQUESTS", 2_000);
+    match std::env::var("BENCH_H2_CAPACITY_SWEEP").as_deref() {
+        Ok("1") => return h2_capacity::run(requests, comparison_repetitions()),
+        Err(std::env::VarError::NotPresent) | Ok("0") => {}
+        _ => panic!("BENCH_H2_CAPACITY_SWEEP must be 0 or 1"),
+    }
     let large_body_requests = env_usize("BENCH_H2_LARGE_BODY_REQUESTS", requests.min(32));
     let parallel_requests = env_usize("BENCH_PARALLEL_REQUESTS", requests);
     let parallel_workers = env_usize("BENCH_COMPARE_WORKERS", 8);
@@ -940,6 +977,11 @@ fn main() {
         .build()
         .expect("tokio runtime for async reqwest");
     let handle = runtime.handle().clone();
+    match std::env::var("BENCH_H1_TRACE_CASES").as_deref() {
+        Ok("1") => return trace_h1_requests(requests, &handle),
+        Err(std::env::VarError::NotPresent) | Ok("0") => {}
+        _ => panic!("BENCH_H1_TRACE_CASES must be 0 or 1"),
+    }
     println!("courierust comparison suite (loopback, shared-peer matrix)");
     println!(
         "META|suite=compare|requests_per_repetition={requests}|parallel_requests_per_repetition={parallel_requests}|parallel_workers={parallel_workers}|repetitions={repetitions}|max_samples={MAX_SAMPLES}"

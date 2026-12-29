@@ -2,6 +2,7 @@
 name = "courierust_benchmark"
 build = "codegen/build.rs"
 version = "0.1.2"
+rust-version = "1.95"
 edition = "2021"
 publish = false
 license-file = "../LICENSE"
@@ -57,6 +58,9 @@ prost = "0.14.6"
 tonic = "0.14.11"
 tonic-prost = "0.14.11"
 tokio-stream = { version = "0.1", features = ["net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 tonic-prost-build = "0.14.11"

@@ -79,7 +79,7 @@ HTTP/2 优先复用仍有流额度的连接，其中空闲连接优先。全部�
 
 事件循环将尚未接收完整的明文 HTTP/1 请求交回轮询器等待，回收空闲超过 `idle_timeout` 的连接。每个 TCP 监听器在入队前执行 `max_connections` 限制，转交给 TLS、HTTP/2、WebSocket 或隧道后仍保留名额。
 
-事件循环先注销描述符再关闭套接字。等待失败后，事件循环重建等待集合、执行退避，并递增 `Stats::event_wait_errors`。设置 `COURIERUST_H1_TRACE=1` 可通过 `H1SEG` 记录注册、派发、读取、解析、处理器执行、响应构建与写出各阶段的耗时。详见[服务器指南](https://github.com/blueokanna/Courierust/blob/main/src/courierust_server/README_CN.md)。
+事件循环先注销描述符再关闭套接字。等待失败后，事件循环重建等待集合、执行退避，并递增 `Stats::event_wait_errors`。设置 `COURIERUST_H1_TRACE=1` 后，两种 HTTP/1.1 驱动均为写完的处理器响应记录解析、处理器执行及写入耗时。事件驱动路径另行记录就绪任务派发至工作线程接手的等待时间。[服务器指南](https://github.com/blueokanna/Courierust/blob/main/src/courierust_server/README_CN.md)
 
 ## 协议校验与信任配置
 
@@ -451,9 +451,11 @@ flowchart TB
 
 `benches/` 工作区测量吞吐量、延迟和内存分配。各套件分别定义采样方法和报告的百分位数。
 
-- HTTP/1.1 持久连接上的串行请求和并发请求。
-- 多工作线程下的 HTTP/2 多路复用和 RFC 9218 优先级调度。
-- 使用 TLS 1.2 或 TLS 1.3 并协商 ALPN `h2` 的 HTTPS 请求。
+- HTTP/1.1 客户端固定同一个 Hyper 对端，对照 1 和 8 个工作线程下的 P50、P99 与吞吐量。服务端记录空闲连接内存、低速发送期间的正常请求延迟以及请求头超时。
+- HTTP/2 按 Hyper SETTINGS 流额度、载荷、连接上限和工作线程数扫描，记录实际在途流峰值和等待流名额的时间。
+- HTTP/3 经 UDP 中继测量新建和复用的 QUIC 连接，按并发度和网络条件记录实际 RTT 与丢包。同一矩阵可对照本地对端和第二台运行器上的远端对端。
+- TLS 1.2 与 TLS 1.3 固定 rustls 对端，对照完整握手和复用连接回显。记录层诊断另测单向传输、线程 CPU 时间、Rust 分配请求以及每次传输层读写的实际字节数。
+- gRPC 固定 tonic 服务端，以 1 KiB 消息逐条记录客户端流和双向流的入队、DATA 写出、对端读取及最终状态。
 - [WebSocket](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md)（`--bench ws`）测量编解码、回显和单向推送。编解码耗时取 15 个样本的中位数，回显耗时取 3 次运行的中位数。
 - [复杂度](https://github.com/blueokanna/Courierust/blob/main/benches/COMPLEXITY.md)（`--bench complexity`）按输入规模拟合单次操作开销，另行测量空闲连接的内存占用。预热后，`measure` 取 3 次运行中的最短耗时，分配次数和申请字节数取自第 1 次运行。
 - [客户端分配](https://github.com/blueokanna/Courierust/blob/main/benches/src/client_allocations.rs)（`--bench client_allocations`）统计 HTTP/1 调用线程从 `Client::execute` 到收集响应体的内存分配。计数前已构造请求。每组预热 3 次，随后采集 9 次，按分配次数、累计申请字节数和单次申请至少 1 MiB 的次数依次排序，输出居中的整条记录。`realloc` 按新申请大小计数。重试组首次尝试即成功。申请字节数是累计值，峰值存活内存需单独测量。
@@ -489,7 +491,7 @@ cargo fuzz run --fuzz-dir fuzz h2_frame -- -max_total_time=20
 | `interop` HTTP/3 | Courierust 客户端在同一条连接上向 Quinn/h3 服务端发送 GET 和 64 KiB POST。另有 Courierust 双端回环用例，覆盖连接池复用、双向 256 KiB 传输及并发流。 |
 | `compare` HTTP/3 | Quinn/h3 和 Courierust 客户端各自复用一条连接，请求同一 Courierust 服务端。每次校验响应状态码和 1 KiB、64 KiB 正文的全部字节。交换失败时记录 `not_available` 及原因。 |
 | `tls-interop.yml` | `scripts/tls_interop.sh` 使用 OpenSSL、curl、nginx 及 rustls 与 hyper 的组合验证 TLS 互操作。rustls 对端报告实际协商的 TLS 版本与 ALPN。 |
-| `cross-machine.yml` | 两台自托管运行器使用同一 `network` 二进制程序进行跨机与回环测量。硬件、调度和网络条件均可能影响结果。 |
+| `cross-machine.yml` | 自托管运行器基于同一提交构建。HTTP/3 扫描多组并发、时延和丢包配置，分别测量新建和复用的 QUIC 连接，并记录实测 QUIC RTT 和中继丢包数。 |
 
 若客户端在 `supported_groups` 中列出 X25519，首次 ClientHello 却未提供相应的密钥份额，QUIC 服务端会通过 TLS 1.3 HelloRetryRequest 请求补发一次。以下命令为 `compare` 增加仅启用 X25519 的 Quinn 诊断，结果写入 `DIAGNOSTIC|case=quinn_h3_x25519`，与默认配置的计时和错误分开记录。
 

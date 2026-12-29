@@ -45,7 +45,7 @@ TCP 事件循环使用 Winsock `WSAPoll` 或 POSIX `poll`。新连接、工作�
 
 设置 `ServerConfig::stats` 可记录连接、流和唤醒次数。`connections_accepted` 包括因达到上限而拒绝的 TCP 连接和已接纳的 QUIC 连接。`connections_active` 统计已接纳且尚未释放的连接。多个监听器可共用 `Stats` 汇总计数，各自独立执行连接上限。
 
-启动前设置 `COURIERUST_H1_TRACE=1` 可将 `H1SEG` 记录写入标准错误流。事件驱动路径以微秒为单位记录注册耗时（`accept_us`）、工作线程接手耗时（`fresh_wait_us`、`handoff_us`）以及每批请求的派发、解析、处理器执行、序列化和写入耗时。`reqs` 表示该批次的请求数。
+启动前设置 `COURIERUST_H1_TRACE=1` 后，每个写完的处理器响应均产生一条 `H1SEG` 记录。各项耗时以纳秒计，覆盖收到或取得缓冲中的请求数据至解析完成、进入处理器、处理器执行、响应构建及最终写入。流式响应的 `write_ns` 包含等待生产者及套接字的时间。事件驱动报告进入处理器之前最后一次派发的 `worker_queue_ns`，阻塞驱动在该字段输出 `na`。
 
 ## 后台服务
 

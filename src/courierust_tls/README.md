@@ -14,6 +14,8 @@ HTTP/2 over TLS requires ALPN `h2`. For HTTP/1.1 clients, set `http2 = false` an
 
 The TCP version range defaults to TLS 1.2 through 1.3. To require TLS 1.3, set both `min_version` and `max_version` to `TlsVersion::Tls13`. The TCP stack checks the downgrade markers in RFC 8446 §4.1.3. The default TCP handshake I/O timeout is 10 seconds. The decrypted handshake buffer is limited to 16 MiB.
 
+TLS 1.2 and TLS 1.3 encrypt AES-GCM payloads in the outgoing record buffer and decrypt them in the incoming buffer after tag verification. AES round keys use fixed-size storage. On x86-64, runtime feature detection selects AES-NI for AES rounds and PCLMULQDQ for GHASH, with portable fallbacks.
+
 ## Trust anchors and verification
 
 `RootStore::new()` starts empty. Use `load_system()`, `add_der`, `add_pem` or `add_pem_file` to configure trust. An empty store requires no heap allocation. A clone shares the certificate data. Adding an anchor to a shared store copies its contents before modifying them, preserving the trust policy of every other copy.

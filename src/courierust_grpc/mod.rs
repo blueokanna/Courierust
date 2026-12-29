@@ -314,7 +314,12 @@ impl GrpcClient {
     ) -> Result<MessageStream> {
         // Frame each raw message and stream the frames as the request
         // body (h2 DATA frames, so the peer receives them incrementally).
-        let body = frame_stream(reqs, self.max_message_size, self.compress)?;
+        let body = frame_stream(
+            reqs,
+            self.max_message_size,
+            self.compress,
+            self.client.config().max_body,
+        )?;
         let request = self.build_request(method, &HeaderMap::new(), body)?;
         let url = crate::courierust_http::uri::Url::parse(&format!(
             "{}{}",
@@ -595,17 +600,21 @@ fn read_frame_header(buf: &[u8], max: usize) -> Result<(bool, usize)> {
 /// Wrap a payload in a gRPC frame (uncompressed).
 pub fn frame_message(payload: &[u8], compressed: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 5);
-    out.push(if compressed { 1 } else { 0 });
+    append_frame(&mut out, payload, compressed);
+    out
+}
+
+fn append_frame(out: &mut Vec<u8>, payload: &[u8], compressed: bool) {
+    out.push(u8::from(compressed));
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
-    out
 }
 
 /// Frame a raw outbound message, gzip-compressing it first when
 /// requested. Enforces the message-size cap on the *uncompressed* size
 /// (compression must not be used to smuggle oversized messages).
 fn frame_outbound(msg: Bytes, compress: bool, max_message_size: usize) -> Result<Vec<u8>> {
-    if msg.len() > max_message_size {
+    if msg.len() > max_message_size.min(u32::MAX as usize) {
         return Err(Error::overflow("gRPC message too large"));
     }
     if compress {
@@ -621,16 +630,45 @@ fn frame_stream(
     raw: std::sync::mpsc::Receiver<Result<Bytes>>,
     max_message_size: usize,
     compress: bool,
+    max_buffered: usize,
 ) -> Result<Body> {
+    use std::sync::mpsc::TryRecvError;
+
+    const PREFETCH_BYTES: usize = 16 * 1024;
+    const PREFETCH_MESSAGES: usize = 32;
+    let limit = max_buffered.min(PREFETCH_BYTES);
+    let mut prefix = Vec::new();
+    let mut next = None;
+
+    // A finite burst already queued by the caller can ride in the normal
+    // H2 request. Keep a small bound and never wait for a live producer.
+    if !compress {
+        for _ in 0..PREFETCH_MESSAGES {
+            match raw.try_recv() {
+                Ok(Ok(msg))
+                    if msg.len() <= max_message_size
+                        && msg.len().saturating_add(5) <= limit - prefix.len() =>
+                {
+                    append_frame(&mut prefix, &msg, false);
+                }
+                Ok(message) => {
+                    next = Some(message);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(Body::from(prefix)),
+            }
+        }
+    }
     let (tx, body) = crate::courierust_body::channel();
+    if !prefix.is_empty() {
+        tx.send(Bytes::from(prefix))?;
+    }
     std::thread::Builder::new()
         .name("courierust-grpc-frame".into())
         .spawn(move || {
-            while let Ok(msg) = raw.recv() {
-                let frame = match msg {
-                    Ok(m) => frame_outbound(m, compress, max_message_size),
-                    Err(e) => Err(e),
-                };
+            while let Ok(msg) = next.take().map_or_else(|| raw.recv(), Ok) {
+                let frame = msg.and_then(|m| frame_outbound(m, compress, max_message_size));
                 let failed = frame.is_err();
                 if tx.send_result(frame.map(Bytes::from)).is_err() || failed {
                     break;
@@ -1208,6 +1246,39 @@ fn status_metadata(code: u32, message: &str) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_prefetch_preserves_order_and_live_producer_progress() {
+        let (send, raw) = std::sync::mpsc::channel();
+        send.send(Ok(Bytes::from_static(b"one"))).unwrap();
+        send.send(Ok(Bytes::from_static(b"two"))).unwrap();
+        drop(send);
+        let Body::Bytes(bytes) = frame_stream(raw, 1024, false, 1024).unwrap() else {
+            panic!("completed small upload should be buffered");
+        };
+        assert_eq!(bytes.as_ref(), b"\0\0\0\0\x03one\0\0\0\0\x03two");
+
+        let (send, raw) = std::sync::mpsc::channel();
+        send.send(Ok(Bytes::from_static(b"one"))).unwrap();
+        let Body::Stream(stream) = frame_stream(raw, 1024, false, 1024).unwrap() else {
+            panic!("a live producer must be streamed");
+        };
+        let wait = Duration::from_secs(3);
+        assert_eq!(
+            stream.recv_timeout(wait).unwrap().unwrap().as_ref(),
+            b"\0\0\0\0\x03one"
+        );
+        send.send(Ok(Bytes::from_static(b"two"))).unwrap();
+        assert_eq!(
+            stream.recv_timeout(wait).unwrap().unwrap().as_ref(),
+            b"\0\0\0\0\x03two"
+        );
+        drop(send);
+        assert!(matches!(
+            stream.recv_timeout(wait),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 
     #[test]
     fn buffered_identity_requests_share_storage_and_outlive_the_body() {

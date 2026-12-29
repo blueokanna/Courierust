@@ -800,14 +800,15 @@ impl QuicServer {
         self.transcript = Some(transcript);
         self.key_schedule = Some(ks);
         let ks = self.key_schedule_ref()?;
+        // RFC 9001 §5.7: install 1-RTT keys only after verifying the peer's
+        // Finished. Reordered application packets can then be retransmitted.
         let flight = QuicTlsFlight {
             initial: sh,
             handshake: [ee, cert, cv, fin].concat(),
             handshake_write: Some(packet_keys(ks.suite(), ks.server_handshake())?),
             handshake_read: Some(packet_keys(ks.suite(), ks.client_handshake())?),
-            application_write: Some(packet_keys(ks.suite(), ks.server_application_secret())?),
-            application_read: Some(packet_keys(ks.suite(), ks.client_application_secret())?),
             peer_transport: Some(client_transport),
+            ..Default::default()
         };
         if flight.initial.is_empty() || flight.handshake.is_empty() {
             return Err(TlsError::Internal("empty QUIC server TLS flight".into()));
@@ -1016,6 +1017,8 @@ mod tests {
         let second = hello(Some(&public), 2);
         let flight = server.on_client_hello(&second).unwrap();
         assert!(!server.retry_pending());
+        assert!(flight.application_read.is_none());
+        assert!(flight.application_write.is_none());
         let sh = parse_server_hello(&flight.initial[4..]).unwrap();
         let shared = x25519::x25519(&private, &sh.key_share);
         let mut transcript = Transcript::new(sh.suite.hash());
@@ -1026,10 +1029,12 @@ mod tests {
         let ks = KeySchedule::handshake(sh.suite, &shared, &transcript.current_hash());
         transcript.update(&flight.handshake);
         let verify = finished_verify_data(&ks, ks.client_handshake(), &transcript.current_hash());
-        server
+        let keys = server
             .on_client_finished(&encode_hs(HS_FINISHED, &verify))
             .unwrap();
         assert!(server.complete);
+        assert!(keys.application_read.is_some());
+        assert!(keys.application_write.is_some());
         assert!(server.on_client_hello(&second).is_err());
     }
 

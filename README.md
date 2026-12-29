@@ -79,7 +79,7 @@ The accept thread and workers queue control messages and signal a loopback socke
 
 The event loop parks incomplete cleartext HTTP/1 requests and reaps connections idle for `idle_timeout`. Each TCP listener applies `max_connections` before queueing and retains the slot through TLS, HTTP/2, WebSocket and tunnel handoffs.
 
-The loop unregisters descriptors before closing them. On wait failure it rebuilds the wait set, backs off and increments `Stats::event_wait_errors`. Set `COURIERUST_H1_TRACE=1` to record registration, dispatch, reads, parsing, handler execution, response construction and writes in `H1SEG` records. See the [server guide](https://github.com/blueokanna/Courierust/blob/main/src/courierust_server/README.md).
+The loop unregisters descriptors before closing them. On wait failure it rebuilds the wait set, backs off and increments `Stats::event_wait_errors`. With `COURIERUST_H1_TRACE=1`, both HTTP/1.1 drivers log completed handler responses with parsing, handler and write intervals. The event driver also measures the wait from readiness dispatch to worker pickup. [Server guide](https://github.com/blueokanna/Courierust/blob/main/src/courierust_server/README.md)
 
 ## Protocol validation and trust
 
@@ -453,9 +453,11 @@ flowchart TB
 
 The `benches/` workspace measures throughput, latency and allocations. Each suite defines its sampling method and reported percentiles.
 
-- HTTP/1.1 persistent connections with sequential and concurrent requests.
-- HTTP/2 multiplexing with multiple workers and RFC 9218 priorities.
-- HTTPS over TLS 1.2 and TLS 1.3 with ALPN `h2`.
+- HTTP/1.1 client P50, P99 and throughput against the same Hyper peer with one and eight workers. The server probes cover idle connection memory, latency under slow senders and the header deadline.
+- HTTP/2 multiplexing and admission under different Hyper SETTINGS limits, payloads, connection caps and worker counts. The sweep records actual open-stream peaks and time spent waiting for stream slots.
+- HTTP/3 fresh and reused QUIC connections through a UDP relay, with measured RTT and drop counts for each concurrency and network profile. The same matrix runs against a local peer or a remote peer on a second runner.
+- TLS 1.2 and TLS 1.3 complete handshakes and established-connection echo against rustls. The separate record diagnostics include one-way transfers, thread CPU time, Rust allocation requests and actual bytes per transport read or write.
+- gRPC client-streaming and bidirectional timelines for 1 KiB messages against tonic, from enqueue through DATA writes and peer reads to final status.
 - [WebSocket](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md) (`--bench ws`) measures codecs, echo and one-way push. Codec timing uses the median of 15 samples. Echo uses the median of three runs.
 - [Complexity](https://github.com/blueokanna/Courierust/blob/main/benches/COMPLEXITY.md) (`--bench complexity`) fits per-operation costs across input sizes and measures idle connection memory separately. After warmup, `measure` reports the shortest of three timings and takes allocation counts and requested bytes from the first run.
 - [Client allocations](https://github.com/blueokanna/Courierust/blob/main/benches/src/client_allocations.rs) (`--bench client_allocations`) measures the HTTP/1 caller thread from `Client::execute` through body collection. Requests are built before counting. Each case runs three warmups and reports the middle of nine records ordered by allocation count, requested bytes and allocations of at least 1 MiB. Reallocations count their new size. The retry case succeeds on its first attempt. Requested bytes are cumulative. Peak live memory requires a separate measurement.
@@ -491,7 +493,7 @@ For HTTP/2, Courierust limits connections available for admission, including ope
 | `interop` HTTP/3 | A Courierust client sends a GET and a 64 KiB POST over one connection to a Quinn/h3 server. Separate Courierust loopback cases check pooled reuse, 256 KiB transfers in both directions and concurrent streams. |
 | `compare` HTTP/3 | Quinn/h3 and Courierust clients each reuse a connection to the same Courierust server. Requests validate the status and every byte of 1 KiB and 64 KiB responses. A failed exchange produces `not_available` and the reason. |
 | `tls-interop.yml` | `scripts/tls_interop.sh` checks TLS against OpenSSL, curl, nginx and rustls with hyper. The rustls peer reports the negotiated TLS version and ALPN. |
-| `cross-machine.yml` | Two self-hosted runners use the same `network` binary for cross-host and loopback measurements. Hardware, scheduling and network conditions can all affect the results. |
+| `cross-machine.yml` | Self-hosted runners build from the same revision. The HTTP/3 matrix measures fresh and reused QUIC connections at several concurrency, delay and loss settings and reports observed QUIC RTT and relay drops. |
 
 When a client lists X25519 in `supported_groups` but omits its key share, the QUIC server requests it once using TLS 1.3 HelloRetryRequest. The following command adds an X25519-only Quinn diagnostic to `compare`. Its result appears under `DIAGNOSTIC|case=quinn_h3_x25519` separately from the default provider's timing and errors.
 

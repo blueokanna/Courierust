@@ -232,6 +232,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "prost",
  "protoc-bin-vendored",
  "quinn",

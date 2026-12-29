@@ -4,6 +4,7 @@
 use courierust::courierust_bytes::Bytes;
 use courierust::courierust_client::{Client, ClientConfig};
 use courierust::courierust_grpc::{self as grpc, GrpcClient, GrpcClientConfig, GrpcServer};
+use courierust::courierust_h2::trace::timestamp_ns;
 use courierust::courierust_server::ServerConfig;
 use courierust_benchmark::metrics::{
     measure_comparison, setting, CaseFilter, Comparison, Measurement, MAX_SAMPLES,
@@ -68,6 +69,24 @@ type Replies = Pin<Box<dyn Stream<Item = Result<Payload, Status>> + Send>>;
 #[derive(Default)]
 struct TonicEcho;
 
+fn trace_enabled() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| match std::env::var("BENCH_GRPC_TRACE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => panic!("BENCH_GRPC_TRACE must be 0 or 1"),
+    })
+}
+
+fn trace_message(event: &str, sequence: u32, bytes: usize) {
+    if trace_enabled() {
+        eprintln!(
+            "GRPC_MESSAGE|event={event}|sequence={sequence}|bytes={bytes}|ns={}",
+            timestamp_ns()
+        );
+    }
+}
+
 #[tonic::async_trait]
 impl Echo for TonicEcho {
     async fn unary(&self, request: Request<Payload>) -> Result<Response<Payload>, Status> {
@@ -100,6 +119,7 @@ impl Echo for TonicEcho {
         let mut stream = request.into_inner();
         let mut last = None;
         while let Some(message) = stream.message().await? {
+            trace_message("peer_read", message.sequence, message.data.len());
             last = Some(message);
         }
         last.map(Response::new)
@@ -110,7 +130,13 @@ impl Echo for TonicEcho {
         &self,
         request: Request<tonic::Streaming<Payload>>,
     ) -> Result<Response<Replies>, Status> {
-        Ok(Response::new(Box::pin(request.into_inner())))
+        let stream = request.into_inner().map(|result| {
+            if let Ok(message) = &result {
+                trace_message("peer_read", message.sequence, message.data.len());
+            }
+            result
+        });
+        Ok(Response::new(Box::pin(stream)))
     }
 }
 
@@ -215,21 +241,24 @@ fn courierust_rpc(client: &GrpcClient, shape: &str, message: &Payload) {
     } else {
         let (sender, receiver) = std::sync::mpsc::channel();
         for sequence in 0..stream_workload().messages {
-            sender
-                .send(Ok(Bytes::from(
-                    Payload {
-                        data: message.data.clone(),
-                        sequence,
-                    }
-                    .encode_to_vec(),
-                )))
-                .unwrap();
+            let encoded = Payload {
+                data: message.data.clone(),
+                sequence,
+            }
+            .encode_to_vec();
+            trace_message("enqueue", sequence, encoded.len() + 5);
+            sender.send(Ok(Bytes::from(encoded))).unwrap();
         }
         drop(sender);
         if shape == "ClientStream" {
             let response = client
                 .client_stream(&method, receiver)
                 .expect("client-streaming final status");
+            trace_message(
+                "response_read",
+                stream_workload().messages - 1,
+                response.len(),
+            );
             verify(
                 Payload::decode(&*response).unwrap(),
                 message,
@@ -247,6 +276,7 @@ fn courierust_rpc(client: &GrpcClient, shape: &str, message: &Payload) {
             .next_message()
             .unwrap()
             .expect("missing gRPC message");
+        trace_message("response_read", sequence, bytes.len());
         verify(Payload::decode(&*bytes).unwrap(), message, sequence);
     }
     let extra = stream.next_message().expect("final gRPC status");
@@ -387,6 +417,32 @@ fn main() {
             .await
             .unwrap();
     });
+    if trace_enabled() {
+        assert_eq!(
+            std::env::var("COURIERUST_H2_DATA_TRACE").as_deref(),
+            Ok("1")
+        );
+        let client = courierust_client(tonic_address);
+        let message = payload(1024, 0);
+        courierust_rpc(&client, "Unary", &message);
+        for shape in ["ClientStream", "Bidi"] {
+            for round in 1..=repetitions {
+                eprintln!(
+                    "GRPC_CALL|event=start|case={shape}|round={round}|messages={messages}|ns={}",
+                    timestamp_ns()
+                );
+                courierust_rpc(&client, shape, &message);
+                eprintln!(
+                    "GRPC_CALL|event=final_status|case={shape}|round={round}|status=ok|ns={}",
+                    timestamp_ns()
+                );
+            }
+        }
+        drop(client);
+        stop.send(()).unwrap();
+        runtime.block_on(tonic_server).unwrap();
+        return;
+    }
     let server = GrpcServer::bind_streaming_with_config(
         "127.0.0.1:0",
         CourierustEcho,

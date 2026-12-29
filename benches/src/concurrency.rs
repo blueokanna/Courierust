@@ -39,7 +39,8 @@ fn handler(_req: Request<Body>) -> Response<Body> {
     resp
 }
 
-fn read_full_response(stream: &mut TcpStream) -> std::io::Result<()> {
+fn read_response(stream: &mut TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid probe response");
     let mut buf = Vec::with_capacity(256);
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -54,8 +55,16 @@ fn read_full_response(stream: &mut TcpStream) -> std::io::Result<()> {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
+        if buf.len() > 8192 {
+            return Err(invalid());
+        }
     };
     let header = String::from_utf8_lossy(&buf[..header_end]);
+    let status = header
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)?;
     let content_length = header
         .lines()
         .find_map(|line| {
@@ -64,7 +73,8 @@ fn read_full_response(stream: &mut TcpStream) -> std::io::Result<()> {
                 .then(|| value.trim().parse::<usize>().ok())
                 .flatten()
         })
-        .unwrap_or(0);
+        .filter(|&length| length <= 8192)
+        .ok_or_else(invalid)?;
     while buf.len() < header_end + content_length {
         let n = stream.read(&mut tmp)?;
         if n == 0 {
@@ -74,6 +84,20 @@ fn read_full_response(stream: &mut TcpStream) -> std::io::Result<()> {
             ));
         }
         buf.extend_from_slice(&tmp[..n]);
+    }
+    if buf.len() != header_end + content_length {
+        return Err(invalid());
+    }
+    Ok((status, buf.split_off(header_end)))
+}
+
+fn read_full_response(stream: &mut TcpStream) -> std::io::Result<()> {
+    let (status, body) = read_response(stream)?;
+    if status != 200 || body != b"ok" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "probe expected 200 and the complete body",
+        ));
     }
     Ok(())
 }
@@ -129,12 +153,12 @@ fn run_idle_case(model: &'static str, idle: usize) {
     )
     .expect("bind concurrency server");
     let addr = server.local_addr().expect("concurrency server address");
-    let _handle = server
+    let handle = server
         .serve_background(handler)
         .expect("start concurrency server");
     let herd = open_partial_herd(addr, idle);
     let result = probe(addr);
-    match result {
+    match &result {
         Ok(elapsed) => println!(
             "CONCURRENCY|case=idle_partial_herd|model={model}|platform={}|status=probe_ok|event_enabled={event_driven}|connections={idle}|worker_threads=2|probe_us={:.2}",
             std::env::consts::OS,
@@ -147,6 +171,11 @@ fn run_idle_case(model: &'static str, idle: usize) {
         ),
     }
     drop(herd);
+    handle.stop();
+    handle.join().expect("join concurrency server");
+    if event_driven {
+        assert!(result.is_ok(), "event-driven probe blocked: {result:?}");
+    }
 }
 
 /// The complete request header a slow connection trickles byte-by-byte.
@@ -175,7 +204,7 @@ fn run_slow_sender_case(count: usize) {
     )
     .expect("bind slow sender server");
     let addr = server.local_addr().expect("slow sender server address");
-    let _handle = server
+    let server = server
         .serve_background(handler)
         .expect("start slow sender server");
 
@@ -228,6 +257,41 @@ fn run_slow_sender_case(count: usize) {
         byte_delay.as_micros(),
         started.elapsed().as_secs_f64() * 1000.0,
     );
+    server.stop();
+    server.join().expect("join slow sender server");
+    assert_eq!(completed, count);
+    assert_eq!(probe_status, "probe_ok");
+}
+
+fn run_header_timeout_case(event_driven: bool) {
+    let header_timeout = Duration::from_millis(400);
+    let server = Server::bind_with_config(
+        "127.0.0.1:0",
+        ServerConfig {
+            http2: false,
+            event_driven,
+            threads: 2,
+            event_workers: 2,
+            request_header_timeout: Some(header_timeout),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let address = server.local_addr().unwrap();
+    let handle = server.serve_background(handler).unwrap();
+    let started = Instant::now();
+    let mut slow = open_partial_herd(address, 1).pop().unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let normal = probe(address).expect("normal request during the header deadline probe");
+    let (status, body) = read_response(&mut slow).expect("header timeout response");
+    assert_eq!(status, 408);
+    assert!(!body.is_empty());
+    let model = if event_driven { "event" } else { "pool" };
+    println!("CONCURRENCY|case=header_timeout|model={model}|status=ok|http_status={status}|configured_timeout_ms={}|elapsed_ms={:.2}|probe_us={:.2}",
+        header_timeout.as_millis(), started.elapsed().as_secs_f64() * 1000.0, normal.as_secs_f64() * 1e6);
+    drop(slow);
+    handle.stop();
+    handle.join().unwrap();
 }
 
 fn main() {
@@ -235,5 +299,7 @@ fn main() {
     run_idle_case("event", idle);
     run_idle_case("pool", idle);
     run_slow_sender_case(env_usize("COURIERUST_SLOW_CONNS", SLOW_CONNS));
+    run_header_timeout_case(true);
+    run_header_timeout_case(false);
     println!("CONCURRENCY|suite=complete");
 }

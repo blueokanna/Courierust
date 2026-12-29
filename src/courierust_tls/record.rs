@@ -25,6 +25,69 @@ pub(crate) const MAX_PLAINTEXT: usize = 16_384;
 /// Maximum TLS 1.3 ciphertext length, including the authentication tag.
 pub(crate) const MAX_RECORD_PAYLOAD: usize = 16_384 + 256;
 
+#[derive(Clone, Copy)]
+pub(super) enum RecordCipher {
+    Gcm,
+    ChaCha20Poly1305,
+}
+
+impl RecordCipher {
+    pub(super) fn seal(
+        self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        wire: &mut Vec<u8>,
+        start: usize,
+    ) -> Option<()> {
+        use super::crypto::{chacha20poly1305, gcm};
+        match self {
+            Self::Gcm => {
+                let tag = gcm::seal_in_place(key, nonce, aad, &mut wire[start..])?;
+                wire.extend_from_slice(&tag);
+            }
+            Self::ChaCha20Poly1305 => {
+                let sealed =
+                    chacha20poly1305::seal(key.try_into().ok()?, nonce, aad, &wire[start..]);
+                wire.truncate(start);
+                wire.extend_from_slice(&sealed);
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn open(
+        self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        aad: &[u8],
+        mut wire: Vec<u8>,
+        start: usize,
+    ) -> Option<Vec<u8>> {
+        use super::crypto::{chacha20poly1305, gcm};
+        match self {
+            Self::Gcm => {
+                let len = gcm::open_in_place(key, nonce, aad, &mut wire[start..])?;
+                if start != 0 {
+                    wire.copy_within(start..start + len, 0);
+                }
+                wire.truncate(len);
+                Some(wire)
+            }
+            Self::ChaCha20Poly1305 => {
+                chacha20poly1305::open(key.try_into().ok()?, nonce, aad, &wire[start..])
+            }
+        }
+    }
+}
+
+fn cipher(suite: CipherSuite) -> RecordCipher {
+    match suite {
+        CipherSuite::TlsAes128GcmSha256 | CipherSuite::TlsAes256GcmSha384 => RecordCipher::Gcm,
+        CipherSuite::TlsChaCha20Poly1305Sha256 => RecordCipher::ChaCha20Poly1305,
+    }
+}
+
 /// Tracks the 64-bit sequence number for one read or write direction.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Sequence {
@@ -68,18 +131,10 @@ pub(crate) fn seal_record(
     if plaintext.len() > MAX_PLAINTEXT {
         return Err(TlsError::Protocol("record too large".into()));
     }
-    // RFC 8446 §5.2: TLSInnerPlaintext = content || type || zeros.
-    // The content type trails the content and any padding is all-zero
-    // bytes after it. We send no padding: inner = content || type.
-    let mut inner = Vec::with_capacity(plaintext.len() + 1);
-    inner.extend_from_slice(plaintext);
-    inner.push(content_type);
 
     let nonce = build_nonce(&keys.iv, seq);
-    // AAD = outer type (23) || legacy_record_version (0x0303) || length.
-    // Length is the full encrypted_record size (ciphertext + tag).
     let tag_len = 16usize;
-    let ct_len = inner.len() + tag_len;
+    let ct_len = plaintext.len() + 1 + tag_len;
     if ct_len > u16::MAX as usize {
         return Err(TlsError::Protocol("record too large".into()));
     }
@@ -90,12 +145,19 @@ pub(crate) fn seal_record(
         (ct_len >> 8) as u8,
         ct_len as u8,
     ];
-    let encrypted = suite
-        .seal(&keys.key[..suite.key_len()], &nonce, &header, &inner)
-        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))?;
-    let mut out = Vec::with_capacity(5 + encrypted.len());
+    let mut out = Vec::with_capacity(header.len() + ct_len);
     out.extend_from_slice(&header);
-    out.extend_from_slice(&encrypted);
+    out.extend_from_slice(plaintext);
+    out.push(content_type);
+    cipher(suite)
+        .seal(
+            &keys.key[..suite.key_len()],
+            &nonce,
+            &header,
+            &mut out,
+            header.len(),
+        )
+        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))?;
     Ok(out)
 }
 
@@ -107,7 +169,7 @@ pub(crate) fn open_record(
     keys: &TrafficKeys,
     seq: u64,
     header: &[u8; 5],
-    encrypted: &[u8],
+    encrypted: Vec<u8>,
 ) -> Result<(u8, Vec<u8>), TlsError> {
     if header[0] != CONTENT_APPLICATION_DATA {
         return Err(TlsError::Protocol("unexpected record type".into()));
@@ -122,8 +184,8 @@ pub(crate) fn open_record(
         return Err(TlsError::Protocol("bad record length".into()));
     }
     let nonce = build_nonce(&keys.iv, seq);
-    let mut inner = suite
-        .open(&keys.key[..suite.key_len()], &nonce, header, encrypted)
+    let mut inner = cipher(suite)
+        .open(&keys.key[..suite.key_len()], &nonce, header, encrypted, 0)
         .ok_or(TlsError::Alert {
             level: 2,        // fatal
             description: 20, // bad_record_mac
@@ -137,19 +199,14 @@ pub(crate) fn open_record(
     if inner.is_empty() {
         return Err(TlsError::Protocol("record too short".into()));
     }
-    // RFC 8446 §5.2: TLSInnerPlaintext = content || type || zeros.
-    // The content type is the last non-zero byte: padding (if any) is a
-    // run of zero bytes that trails the type. Scan backward from the end
-    // for the first non-zero byte; everything after it is padding and is
-    // zero by construction of the scan.
+
     let mut n = inner.len();
     let content_type;
     loop {
         if n == 0 {
-            // The record contained only zero bytes: no content type.
             return Err(TlsError::Alert {
                 level: 2,
-                description: 10, // unexpected_message
+                description: 10,
             });
         }
         n -= 1;
@@ -164,12 +221,9 @@ pub(crate) fn open_record(
     ) {
         return Err(TlsError::Alert {
             level: 2,
-            description: 10, // unexpected_message
+            description: 10,
         });
     }
-    // Reuse the decrypted buffer: truncate away the type/padding bytes
-    // instead of copying the plaintext a second time (saves one
-    // allocation + memcpy per record on the hot path).
     inner.truncate(n);
     Ok((content_type, inner))
 }
@@ -227,7 +281,7 @@ mod tests {
                     &inner,
                 )
                 .unwrap();
-            let result = open_record(suite, &keys, 0, &header, &ciphertext);
+            let result = open_record(suite, &keys, 0, &header, ciphertext);
             if accepted {
                 assert_eq!(result.unwrap().1, vec![1; content]);
             } else {
@@ -259,7 +313,7 @@ mod tests {
                     seal_record(suite, &keys, seq, CONTENT_HANDSHAKE, plaintext).expect("seal");
                 let mut header = [0u8; 5];
                 header.copy_from_slice(&rec[..5]);
-                let encrypted = &rec[5..];
+                let encrypted = rec[5..].to_vec();
                 let (ct, out) = open_record(suite, &keys, seq, &header, encrypted).expect("open");
                 assert_eq!(ct, CONTENT_HANDSHAKE);
                 assert_eq!(out, plaintext);
@@ -280,9 +334,9 @@ mod tests {
         // Tampered ciphertext must fail authentication.
         let mut bad = rec[5..].to_vec();
         bad[0] ^= 1;
-        assert!(open_record(suite, &keys, 0, &header, &bad).is_err());
+        assert!(open_record(suite, &keys, 0, &header, bad).is_err());
         // Wrong sequence number must fail.
-        assert!(open_record(suite, &keys, 1, &header, &rec[5..]).is_err());
+        assert!(open_record(suite, &keys, 1, &header, rec[5..].to_vec()).is_err());
     }
 
     #[test]
@@ -297,7 +351,7 @@ mod tests {
         let mut header = [0u8; 5];
         header.copy_from_slice(&rec[..5]);
         header[4] ^= 1;
-        assert!(open_record(suite, &keys, 0, &header, &rec[5..]).is_err());
+        assert!(open_record(suite, &keys, 0, &header, rec[5..].to_vec()).is_err());
     }
 
     #[test]
@@ -326,6 +380,6 @@ mod tests {
         let enc = suite
             .seal(&keys.key[..suite.key_len()], &iv, &header, &inner)
             .unwrap();
-        assert!(open_record(suite, &keys, 0, &header, &enc).is_err());
+        assert!(open_record(suite, &keys, 0, &header, enc).is_err());
     }
 }

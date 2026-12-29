@@ -25,8 +25,12 @@ on:
   workflow_dispatch:
     inputs:
       server_host:
-        description: 'IP of the courierust-server self-hosted runner (benchmark ports 18080/18081 must be open to it)'
+        description: 'Address of the courierust-server runner'
         required: false
+      http3_only:
+        description: 'Run the HTTP/3 delay, loss, and concurrency matrix on UDP 18084'
+        type: boolean
+        default: false
       requests:
         description: 'Requests per case'
         required: false
@@ -47,6 +51,7 @@ env:
 jobs:
   loopback-baseline:
     name: Loopback baseline (hosted)
+    if: ${{ !inputs.http3_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -139,7 +144,7 @@ jobs:
 
   cross-server:
     name: Cross-machine server (self-hosted)
-    if: github.event_name == 'workflow_dispatch' && inputs.server_host != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.server_host != '' && !inputs.http3_only
     runs-on: [self-hosted, courierust-server]
     timeout-minutes: 30
     steps:
@@ -190,7 +195,7 @@ jobs:
 
   cross-client:
     name: Cross-machine client (self-hosted)
-    if: github.event_name == 'workflow_dispatch' && inputs.server_host != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.server_host != '' && !inputs.http3_only
     runs-on: [self-hosted, courierust-client]
     timeout-minutes: 30
     steps:
@@ -254,6 +259,94 @@ jobs:
             COURIERUST_NETWORK_TAG=throttled-1mbit-40ms \
             "$NET"
 
+  h3-server:
+    name: HTTP/3 server (self-hosted)
+    if: inputs.http3_only && inputs.server_host != ''
+    runs-on: [self-hosted, linux, courierust-server]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build network benchmark
+        run: cargo bench --manifest-path benches/Cargo.toml --locked --bench network --no-run
+      - name: Serve verified QUIC
+        shell: bash
+        env:
+          COURIERUST_NETWORK_PAYLOAD: ${{ inputs.payload }}
+          COURIERUST_NETWORK_ROLE: server
+          COURIERUST_NETWORK_BIND: 0.0.0.0:18084
+          COURIERUST_NETWORK_TLS: '1'
+          COURIERUST_NETWORK_HTTP3: '1'
+          COURIERUST_H3_RETRY: '1'
+        run: |
+          set -euo pipefail
+          source scripts/find_bench_bin.sh
+          net=$(find_bench_bin "$PWD/benches/target/release" network)
+          export COURIERUST_NETWORK_CERT_DER="$PWD/tests/certs/server_cert.der"
+          export COURIERUST_NETWORK_KEY_DER="$PWD/tests/certs/server_key.der"
+          status=0
+          timeout 15m "$net" > h3-server.log 2>&1 || status=$?
+          cat h3-server.log
+          test "$status" -eq 124
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h3-remote-server
+          path: h3-server.log
+
+  h3-client:
+    name: HTTP/3 matrix (self-hosted)
+    if: inputs.http3_only && inputs.server_host != ''
+    runs-on: [self-hosted, linux, courierust-client]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Build network benchmark
+        id: build
+        run: cargo bench --manifest-path benches/Cargo.toml --locked --bench network --no-run
+      - name: Measure the remote H3 endpoint
+        shell: bash
+        env:
+          SERVER_HOST: ${{ inputs.server_host }}
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+          source scripts/find_bench_bin.sh
+          net=$(find_bench_bin "$PWD/benches/target/release" network)
+          for attempt in $(seq 1 120); do
+            if (exec 3<>"/dev/tcp/$SERVER_HOST/18084") 2>/dev/null; then
+              break
+            fi
+            if [[ "$attempt" -eq 120 ]]; then
+              echo 'The remote server did not bind port 18084' >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          python3 scripts/h3_network_matrix.py "$net" "$SERVER_HOST" tests/certs/server_cert.der \
+            --payload "$PAYLOAD" --requests 64 --repetitions 3 2>&1 | tee h3-network.log
+      - name: Measure the loopback H3 endpoint
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+          source scripts/find_bench_bin.sh
+          net=$(find_bench_bin "$PWD/benches/target/release" network)
+          python3 scripts/h3_network_matrix.py "$net" 127.0.0.1 tests/certs/server_cert.der \
+            --local-key tests/certs/server_key.der --server-log h3-loopback-server.log \
+            --payload "$PAYLOAD" --requests 64 --repetitions 3 2>&1 | tee h3-loopback.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h3-remote-client
+          path: |
+            h3-network.log
+            h3-loopback.log
+            h3-loopback-server.log
+
   publish-summary:
     name: Publish cross-machine summary
     needs: [loopback-baseline, cross-client]
@@ -262,15 +355,14 @@ jobs:
     # cross-machine leg is skipped, and a summary that still talked about
     # "the rps/p99 gap between them" would be reporting a measurement nobody
     # took.
-    if: always()
+    if: ${{ always() && !inputs.http3_only }}
     runs-on: ubuntu-latest
     steps:
       - name: Note
         run: |
           if [[ "${{ needs.loopback-baseline.result }}" == "success" && "${{ needs.cross-client.result }}" == "success" ]]; then
-            echo "The loopback and cross-machine NETWORK rows above are the same-binary," \
-                 "same-settings comparison. Any rps/p99 gap between them is the cost of the" \
-                 "real network path, not the protocol stack." >> "$GITHUB_STEP_SUMMARY"
+            echo "Loopback and cross-machine NETWORK rows use the same source and workload settings." \
+                 "Latency and throughput also reflect the two runner environments." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No cross-machine comparison in this run (loopback-baseline:" \
                  "${{ needs.loopback-baseline.result }}, cross-client:" \

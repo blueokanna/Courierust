@@ -22,6 +22,65 @@ use std::time::Instant;
 pub(crate) const LINGER_BUDGET: usize = 64 * 1024;
 pub(crate) const LINGER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
 
+pub(super) fn trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("COURIERUST_H1_TRACE").is_some())
+}
+
+pub(super) struct ResponseTiming {
+    read: Instant,
+    parsed: Instant,
+    handler_start: Instant,
+    handler_end: Instant,
+    head_ready: Instant,
+    queue: Option<std::time::Duration>,
+    pub(super) streaming: bool,
+}
+
+impl ResponseTiming {
+    pub(super) fn start(
+        request: Option<(Instant, Instant)>,
+        queue: Option<std::time::Duration>,
+    ) -> Option<Self> {
+        request.map(|(read, parsed)| {
+            let now = Instant::now();
+            Self {
+                read,
+                parsed,
+                handler_start: now,
+                handler_end: now,
+                head_ready: now,
+                queue,
+                streaming: false,
+            }
+        })
+    }
+
+    pub(super) fn handled(&mut self) {
+        self.handler_end = Instant::now();
+    }
+
+    pub(super) fn built(&mut self, streaming: bool) {
+        self.head_ready = Instant::now();
+        self.streaming = streaming;
+    }
+
+    pub(super) fn written(&self, driver: &str, peer: std::net::SocketAddr) {
+        let done = Instant::now();
+        let queue = self.queue.map(|d| d.as_nanos());
+        let queue = queue.map_or_else(|| "na".into(), |n| n.to_string());
+        eprintln!(
+            "H1SEG|event=response_written|driver={driver}|peer={peer}|worker_queue_ns={queue}|read_to_parse_ns={}|parse_to_handler_ns={}|handler_ns={}|build_ns={}|write_ns={}|read_to_written_ns={}",
+            self.parsed.duration_since(self.read).as_nanos(),
+            self.handler_start.duration_since(self.parsed).as_nanos(),
+            self.handler_end.duration_since(self.handler_start).as_nanos(),
+            self.head_ready.duration_since(self.handler_end).as_nanos(),
+            done.duration_since(self.head_ready).as_nanos(),
+            done.duration_since(self.read).as_nanos(),
+        );
+    }
+}
+
 /// Serve HTTP/1.1 requests on `stream` until the connection closes.
 pub(crate) fn serve(
     stream: &Arc<ConnStream>,
@@ -31,8 +90,7 @@ pub(crate) fn serve(
     let mut reader = BufReader::new(stream.clone(), 16 * 1024);
     let mut writer = BufWriter::new(stream.clone(), 16 * 1024);
     let mut scratch = Scratch::new();
-    // Fixed for the connection's lifetime, so a handler that asks for it
-    // does not cost a syscall per request.
+    let trace = trace_enabled();
     let connection_info = crate::courierust_server::ConnectionInfo {
         peer: stream.peer_addr(),
         secure: stream.is_tls(),
@@ -43,9 +101,21 @@ pub(crate) fn serve(
             .and_then(|timeout| Instant::now().checked_add(timeout));
         let mut before_header_read = || set_header_read_deadline(stream, header_deadline);
 
-        // Request line.
         let line = scratch.line();
-        match reader.read_until_into_with(b'\n', 16 * 1024, line, &mut before_header_read) {
+        let mut first_read = None;
+        let line_result = (|| {
+            if trace {
+                if reader.buffered() == 0 {
+                    before_header_read()?;
+                }
+                if reader.fill_buf()?.is_empty() {
+                    return Err(Error::eof());
+                }
+                first_read = Some(Instant::now());
+            }
+            reader.read_until_into_with(b'\n', 16 * 1024, line, &mut before_header_read)
+        })();
+        match line_result {
             Err(Error {
                 kind: crate::courierust_error::ErrorKind::UnexpectedEof,
                 ..
@@ -60,10 +130,6 @@ pub(crate) fn serve(
         let rl = match courierust_h1::parse_request_line(line) {
             Ok(rl) => rl,
             Err(e) => {
-                // A malformed request gets an answer, not a silent
-                // disconnect: a client (or a proxy in front) that sends a
-                // bad request should learn that, and a silent close is
-                // indistinguishable from a network failure.
                 refuse(&mut writer, stream, &e)?;
                 return Err(e);
             }
@@ -87,16 +153,11 @@ pub(crate) fn serve(
             }
             Err(e) => return Err(e),
         };
-        // The application budget replaces the header budget, and it is a
-        // deadline too: a read that expires with a body in flight must
-        // reach `refusal_status` as `Timeout` on every platform, so the
-        // peer gets the same answer it would get on Windows.
         stream.set_deadline(config.read_timeout)?;
 
         let mut early = courierust_h1::host_header_error(rl.version, &headers)
             .map(|reason| error_response(400, reason));
         let refuses_early = early.is_some();
-
         let upgrade =
             config.http2 && !connection_info.secure && early.is_none() && is_h2c_upgrade(&headers);
         let body = if early.is_some() {
@@ -141,16 +202,12 @@ pub(crate) fn serve(
             headers,
             body,
         };
+        let parsed = first_read.map(|read| (read, Instant::now()));
 
         if early.is_none()
             && config.websocket.enabled
             && crate::courierust_ws::is_websocket_upgrade(&req.headers)
         {
-            // `None` = the server's own policy picks the subprotocol;
-            // `Some(None)` = advertise none, which is what a proxy says when
-            // the upstream agreed on none. A bare `Accept` must not be read
-            // as the latter, or it would erase a subprotocol this server did
-            // negotiate.
             let accepted = match handler.websocket(&req) {
                 ws::WsUpgradeReply::Pass => None,
                 ws::WsUpgradeReply::Refuse(resp) => {
@@ -228,9 +285,17 @@ pub(crate) fn serve(
         }
 
         let is_head = req.method == crate::courierust_http::method::Method::HEAD;
+        let mut timing = None;
         let resp = match early {
             Some(resp) => resp,
-            None => handler.handle_connected(&connection_info, req),
+            None => {
+                timing = ResponseTiming::start(parsed, None);
+                let response = handler.handle_connected(&connection_info, req);
+                if let Some(timing) = &mut timing {
+                    timing.handled();
+                }
+                response
+            }
         };
 
         if upgrade {
@@ -251,6 +316,9 @@ pub(crate) fn serve(
 
         let head = scratch.body();
         let keep_alive = response_wire_head(&resp, request_close, head)?;
+        if let Some(timing) = &mut timing {
+            timing.built(!is_head && resp.body.is_stream());
+        }
         writer.write_all(head)?;
         match resp.body {
             _ if is_head => {}
@@ -266,6 +334,9 @@ pub(crate) fn serve(
             }
         }
         writer.flush()?;
+        if let Some(timing) = timing {
+            timing.written("blocking", connection_info.peer);
+        }
         if refuses_early {
             stream.linger_close(LINGER_BUDGET, LINGER_DEADLINE);
         }
@@ -288,10 +359,6 @@ fn set_header_read_deadline(stream: &ConnStream, deadline: Option<Instant>) -> R
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| Error::timeout("request header timeout"))?;
-    // A *deadline*, not a poll: the expiry is the outcome this phase
-    // exists to produce (the peer is owed a `408`). Only a deadline makes
-    // POSIX report it as `Timeout`; a poll timeout is `WouldBlock` there —
-    // "nothing yet" — and the caller would close without answering.
     stream.set_deadline(Some(remaining))
 }
 
@@ -329,44 +396,48 @@ pub(crate) fn response_wire_head(
         && courierust_h1::keep_alive_requested(resp.version, &resp.headers)
         && resp.version != Version::HTTP_10;
 
-    let mut out_headers = HeaderMap::with_capacity(resp.headers.len() + 3);
-    for (n, v) in resp.headers.iter() {
-        if courierust_h1::is_hop_by_hop(n.as_str()) {
-            continue;
+    let length = match &resp.body {
+        Body::Bytes(bytes) => Some(bytes.len()),
+        Body::Empty
+            if !(resp.status.is_informational()
+                || resp.status == StatusCode::NO_CONTENT
+                || resp.status == StatusCode::NOT_MODIFIED) =>
+        {
+            Some(0)
         }
-        out_headers.append(n.clone(), v.clone());
-    }
-    let body_len = match &resp.body {
-        Body::Bytes(b) => Some(b.len()),
         _ => None,
-    };
-    if resp.body.is_stream() {
-        out_headers.insert(
-            HeaderName::from_lowercase("transfer-encoding"),
-            HeaderValue::from_static("chunked"),
-        );
-    } else if let Some(n) = body_len {
-        let cl = courierust_h1::IToA::new(n);
-        out_headers.insert(
-            HeaderName::from_lowercase("content-length"),
-            HeaderValue::from_bytes(cl.as_slice())?,
-        );
-    } else if !(resp.status.is_informational()
-        || resp.status == StatusCode::NO_CONTENT
-        || resp.status == StatusCode::NOT_MODIFIED)
-    {
-        // Empty body: pin `Content-Length: 0` so the framing is
-        // unambiguous for the peer.
-        out_headers.insert(
-            HeaderName::from_lowercase("content-length"),
-            HeaderValue::from_static("0"),
-        );
     }
-    out_headers.insert(
-        HeaderName::from_lowercase("connection"),
-        HeaderValue::from_static(if keep_alive { "keep-alive" } else { "close" }),
-    );
-    courierust_h1::write_response_head(out, resp.status, Version::HTTP_11, &out_headers)?;
+    .map(courierust_h1::IToA::new);
+    let streaming = resp.body.is_stream();
+    let fields = resp.headers.iter().filter_map(|(name, value)| {
+        let name = name.as_str();
+        if courierust_h1::is_hop_by_hop(name)
+            || (name == "content-length" && (length.is_some() || streaming))
+        {
+            return None;
+        }
+        Some((name, value.as_bytes()))
+    });
+    let framing = if streaming {
+        Some(("transfer-encoding", b"chunked".as_slice()))
+    } else {
+        length
+            .as_ref()
+            .map(|len| ("content-length", len.as_slice()))
+    };
+    let connection = if keep_alive {
+        b"keep-alive".as_slice()
+    } else {
+        b"close".as_slice()
+    };
+    courierust_h1::write_response_fields(
+        out,
+        resp.status,
+        Version::HTTP_11,
+        fields
+            .chain(framing)
+            .chain(core::iter::once(("connection", connection))),
+    )?;
     Ok(keep_alive)
 }
 
@@ -400,9 +471,6 @@ pub(crate) fn error_response(status: u16, message: &str) -> Response<Body> {
 pub(crate) fn refusal_status(e: &Error) -> Option<u16> {
     use crate::courierust_error::ErrorKind;
     match e.kind {
-        // A request that did not arrive in time gets the RFC 9110 status
-        // instead of a silent close; the event driver's header deadline
-        // and the blocking driver's read deadline both land here.
         ErrorKind::Timeout => Some(408),
         ErrorKind::Protocol => Some(400),
         ErrorKind::Overflow => {
@@ -539,6 +607,27 @@ fn stream_response(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn response_writer_keeps_field_order_and_one_framing_mode() {
+        let (_sender, stream) = crate::courierust_body::channel();
+        let mut response = Response::<Body>::with_status(StatusCode::OK).with_body(stream);
+        for (name, value) in [
+            ("set-cookie", "a=1"),
+            ("content-length", "50"),
+            ("set-cookie", "b=2"),
+            ("transfer-encoding", "gzip"),
+            ("connection", "close"),
+        ] {
+            response.headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        let mut wire = Vec::new();
+        assert!(!response_wire_head(&response, false, &mut wire).unwrap());
+        assert_eq!(wire, b"HTTP/1.1 200 OK\r\nset-cookie: a=1\r\nset-cookie: b=2\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+    }
 
     #[test]
     fn upgrade_combines_connection_tokens_and_requires_exactly_one_settings_field() {

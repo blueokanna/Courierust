@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/benchmark.yml'
       - 'scripts/generate_benchmark_report.sh'
+      - 'scripts/grpc_message_timings.py'
+      - 'scripts/h3_network_matrix.py'
       - 'src/**'
       - 'benches/**'
       - 'fuzz/**'
@@ -15,6 +17,8 @@ on:
     paths:
       - '.github/workflows/benchmark.yml'
       - 'scripts/generate_benchmark_report.sh'
+      - 'scripts/grpc_message_timings.py'
+      - 'scripts/h3_network_matrix.py'
       - 'src/**'
       - 'benches/**'
       - 'fuzz/**'
@@ -107,6 +111,29 @@ jobs:
             cargo bench --manifest-path benches/Cargo.toml --locked --bench grpc
           run_suite tls_compare tls.log \
             cargo bench --manifest-path benches/Cargo.toml --locked --bench tls
+          run_suite tls_records tls-records.log \
+            env BENCH_TLS_DIAGNOSTICS=1 BENCH_REQUESTS=64 BENCH_REPETITIONS=2 \
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench tls
+          run_suite h1_trace h1-trace.log \
+            env COURIERUST_H1_TRACE=1 BENCH_H1_TRACE_CASES=1 BENCH_REQUESTS=16 \
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench compare
+          run_suite h2_capacity h2-capacity.log \
+            env BENCH_H2_CAPACITY_SWEEP=1 BENCH_REQUESTS=128 BENCH_REPETITIONS=2 \
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench compare
+          run_suite grpc_trace grpc-trace.log \
+            env COURIERUST_H2_DATA_TRACE=1 BENCH_GRPC_TRACE=1 BENCH_REPETITIONS=2 \
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench grpc
+          run_suite grpc_timings grpc-timings.log \
+            python3 scripts/grpc_message_timings.py grpc-trace.log
+          h3_network_smoke() {
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench network --no-run || return
+            source scripts/find_bench_bin.sh || return
+            local net
+            net=$(find_bench_bin "$PWD/benches/target/release" network) || return
+            python3 scripts/h3_network_matrix.py "$net" 127.0.0.1 tests/certs/server_cert.der \
+              --local-key tests/certs/server_key.der --requests 4 --repetitions 1 --smoke
+          }
+          run_suite h3_network_smoke h3-network.log h3_network_smoke
           run_suite complexity complexity.log \
             cargo bench --manifest-path benches/Cargo.toml --locked --bench complexity
 
@@ -166,6 +193,12 @@ jobs:
           BENCHMARK_WS_EXIT: ${{ steps.benchmarks.outputs.ws_exit }}
           BENCHMARK_GRPC_EXIT: ${{ steps.benchmarks.outputs.grpc_exit }}
           BENCHMARK_TLS_COMPARE_EXIT: ${{ steps.benchmarks.outputs.tls_compare_exit }}
+          BENCHMARK_TLS_RECORDS_EXIT: ${{ steps.benchmarks.outputs.tls_records_exit }}
+          BENCHMARK_H1_TRACE_EXIT: ${{ steps.benchmarks.outputs.h1_trace_exit }}
+          BENCHMARK_H2_CAPACITY_EXIT: ${{ steps.benchmarks.outputs.h2_capacity_exit }}
+          BENCHMARK_GRPC_TRACE_EXIT: ${{ steps.benchmarks.outputs.grpc_trace_exit }}
+          BENCHMARK_GRPC_TIMINGS_EXIT: ${{ steps.benchmarks.outputs.grpc_timings_exit }}
+          BENCHMARK_H3_NETWORK_SMOKE_EXIT: ${{ steps.benchmarks.outputs.h3_network_smoke_exit }}
           BENCHMARK_COMPLEXITY_EXIT: ${{ steps.benchmarks.outputs.complexity_exit }}
           BENCHMARK_NETWORK_EXIT: ${{ steps.benchmarks.outputs.network_exit }}
           BENCHMARK_FUZZ_EXIT: ${{ steps.fuzz.outputs.fuzz_exit }}
@@ -205,9 +238,16 @@ jobs:
             network.log
             fuzz.log
             h3.log
+            h3-network.log
+            h3-network-server.log
             ws.log
             grpc.log
+            grpc-trace.log
+            grpc-timings.log
             tls.log
+            tls-records.log
+            h1-trace.log
+            h2-capacity.log
             benchmark-environment.log
             benchmark-dependencies.json
             complexity.log

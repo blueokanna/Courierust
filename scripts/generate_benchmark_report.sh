@@ -632,6 +632,12 @@ complexity_memory=$(extract_lines '^MEMORY\|' "$complexity_log")
     printf -- '- gRPC comparison exit code: %s\n' "${BENCHMARK_GRPC_EXIT:-not-recorded}"
     printf -- '- TLS comparison exit code: %s\n' "${BENCHMARK_TLS_COMPARE_EXIT:-not-recorded}"
     printf -- '- WebSocket comparison exit code: %s\n' "${BENCHMARK_WS_EXIT:-not-recorded}"
+    printf -- '- TLS record diagnostics (`tls-records.log`) exit status `%s`.\n' "${BENCHMARK_TLS_RECORDS_EXIT:-not-recorded}"
+    printf -- '- HTTP/1.1 request trace (`h1-trace.log`) exit status `%s`.\n' "${BENCHMARK_H1_TRACE_EXIT:-not-recorded}"
+    printf -- '- HTTP/2 capacity sweep (`h2-capacity.log`) exit status `%s`.\n' "${BENCHMARK_H2_CAPACITY_EXIT:-not-recorded}"
+    printf -- '- gRPC trace (`grpc-trace.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_TRACE_EXIT:-not-recorded}"
+    printf -- '- gRPC message timings (`grpc-timings.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_TIMINGS_EXIT:-not-recorded}"
+    printf -- '- HTTP/3 loopback smoke test (`h3-network.log`) exit status `%s`.\n' "${BENCHMARK_H3_NETWORK_SMOKE_EXIT:-not-recorded}"
     if [[ -n "${GITHUB_SERVER_URL:-}" && -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_RUN_ID:-}" ]]; then
         printf -- '- Workflow run: [%s](%s/%s/actions/runs/%s)\n' "$run_id" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
     else

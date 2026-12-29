@@ -292,7 +292,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
             return Ok((record::CONTENT_CHANGE_CIPHER_SPEC, body));
         }
         let seq = self.read_seq.next()?;
-        tls12::open_record(suite, keys, seq, &header, &body)
+        tls12::open_record(suite, keys, seq, &header, body)
     }
 
     /// Read one unencrypted record and return (type, payload).
@@ -418,7 +418,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
                 continue;
             }
             let seq = self.read_seq.next()?;
-            let (ct, payload) = open_record(suite, keys, seq, &header, &encrypted)?;
+            let (ct, payload) = open_record(suite, keys, seq, &header, encrypted)?;
             if ct == CONTENT_HANDSHAKE {
                 if plain.len() > MAX_HANDSHAKE_BUFFER - payload.len() {
                     return Err(TlsError::Protocol(
@@ -796,7 +796,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
                         .ok_or_else(|| TlsError::Internal("missing TLS 1.2 suite".into()))?;
                     let seq = self.io.read_seq.next()?;
                     let (ct, payload) =
-                        tls12::open_record(suite12, &self.read_keys, seq, &header, &encrypted)?;
+                        tls12::open_record(suite12, &self.read_keys, seq, &header, encrypted)?;
                     match ct {
                         record::CONTENT_APPLICATION_DATA if payload.is_empty() => continue,
                         record::CONTENT_APPLICATION_DATA => return Ok(payload),
@@ -850,7 +850,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
             }
             let seq = self.io.read_seq.next()?;
             let (ct, payload) =
-                record::open_record(self.suite, &self.read_keys, seq, &header, &encrypted)?;
+                record::open_record(self.suite, &self.read_keys, seq, &header, encrypted)?;
             return Ok((ct, payload));
         }
     }

@@ -65,29 +65,17 @@ const BODY_POLL_MAX_MS: u64 = 16;
 /// race, so it can be coarse.
 const BODY_POLL_WAKE_MS: u64 = 25;
 
-/// Cached `COURIERUST_H1_TRACE` presence. The per-request segment timing
-/// reads it at connection construction and per segment, so it is cached
-/// once per process instead of per request.
-fn h1_trace() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("COURIERUST_H1_TRACE").is_some())
+struct ReadyBatch {
+    ids: Vec<usize>,
+    queued_at: Option<Instant>,
 }
 
-/// Start a timed segment when tracing is enabled; `None` otherwise.
-#[inline]
-fn seg_start(enabled: bool) -> Option<Instant> {
-    if enabled {
-        Some(Instant::now())
-    } else {
-        None
-    }
-}
-
-/// Fold an elapsed segment into `acc` (µs). No-op when tracing is off.
-#[inline]
-fn seg_end(acc: &mut u64, start: Option<Instant>) {
-    if let Some(start) = start {
-        *acc = acc.saturating_add(start.elapsed().as_micros() as u64);
+impl ReadyBatch {
+    fn new(ids: Vec<usize>) -> Self {
+        Self {
+            ids,
+            queued_at: super::h1::trace_enabled().then(Instant::now),
+        }
     }
 }
 
@@ -213,8 +201,6 @@ impl PendingConn {
         if n == 0 {
             return Ok(Class::Closed);
         }
-        // The listener's TLS policy applies before any HTTP parser runs.
-        // In particular, a cleartext HTTP/2 preface cannot select h2c on HTTPS.
         if config.tls.is_some() {
             return Ok(if buf[0] == 0x16 {
                 Class::Tls
@@ -225,8 +211,6 @@ impl PendingConn {
         if !config.http2 || !expected.starts_with(&buf[..n]) {
             return Ok(Class::H1);
         }
-        // This is the only reader. Drain just the verified prefix so a
-        // level-triggered poll cannot keep reporting the same bytes.
         let consumed = self.stream.read(&mut buf[..n])?;
         if consumed == 0 {
             return Ok(Class::Closed);
@@ -343,13 +327,10 @@ impl IncrRequest {
         }
     }
 
-    /// Read whatever is currently available from `socket` (non-blocking)
-    /// into the buffer. Returns `Ok(true)` if any bytes were appended
-    /// (the caller should keep parsing), `Ok(false)` if the socket would
-    /// block with nothing new to parse.
+    /// Read one batch before returning to the parser. For a complete small
+    /// request this lets the handler run immediately after the successful read.
     fn fill(&mut self, socket: &TcpStream, reads: Option<&AtomicUsize>) -> Result<bool> {
         let mut tmp = [0u8; 8192];
-        let mut got = false;
         loop {
             if let Some(reads) = reads {
                 reads.fetch_add(1, Ordering::Relaxed);
@@ -358,20 +339,17 @@ impl IncrRequest {
             match std::io::Read::read(&mut r, &mut tmp) {
                 Ok(0) => return Err(Error::eof()),
                 Ok(n) => {
-                    got = true;
                     self.buf.extend_from_slice(&tmp[..n]);
                     if self.trace && self.first_read_at.is_none() {
                         self.first_read_at = Some(Instant::now());
                     }
+                    return Ok(true);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(got),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(Error::io(e.to_string())),
             }
-            if self.buf.len() - self.pos >= 8192 {
-                break;
-            }
         }
-        Ok(got)
     }
 
     /// Try to read one complete line (up to and including `delim`). The
@@ -432,6 +410,9 @@ impl IncrRequest {
         reads: Option<&AtomicUsize>,
         header_timeout: Option<Duration>,
     ) -> Result<Option<Request<Body>>> {
+        if self.trace && self.first_read_at.is_none() && self.pos < self.buf.len() {
+            self.first_read_at = Some(Instant::now());
+        }
         loop {
             if matches!(self.phase, Phase::RequestLine | Phase::Headers)
                 && self.header_started_at.is_none()
@@ -746,28 +727,7 @@ struct EventConn {
     reads: Option<Arc<AtomicUsize>>,
     /// Transport write-call counter (h1 syscall evidence), when attached.
     writes: Option<Arc<AtomicUsize>>,
-    // Per-request segment timing (`COURIERUST_H1_TRACE`); all zero and
-    // unused when tracing is off, so the steady-state hot path pays no
-    // `Instant::now()` calls.
-    trace: bool,
-    parse_us: u64,
-    handler_us: u64,
-    build_us: u64,
-    write_us: u64,
-    /// Worker pickup → first byte read (the worker side of the dispatch
-    /// handoff, separate from parse so a slow first read is not blamed
-    /// on the parser).
-    dispatch_us: u64,
-    trace_requests: u64,
-    /// When this connection was last parked on the reactor, for the
-    /// worker → reactor → worker handoff measurement.
-    parked_at: Option<Instant>,
-    /// When this connection was created (classified as h1), for the
-    /// first-request dispatch-wait measurement.
-    registered_at: Option<Instant>,
-    /// When the worker picked this connection up, for the
-    /// pickup → first-read split.
-    pickup_at: Option<Instant>,
+    timing: Option<Box<super::h1::ResponseTiming>>,
 }
 
 impl EventConn {
@@ -785,7 +745,7 @@ impl EventConn {
             ),
             None => (None, None),
         };
-        let trace = h1_trace();
+        let trace = super::h1::trace_enabled();
         let peer = socket
             .peer_addr()
             .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -803,16 +763,7 @@ impl EventConn {
             keep_alive: true,
             reads,
             writes,
-            trace,
-            parse_us: 0,
-            handler_us: 0,
-            build_us: 0,
-            write_us: 0,
-            dispatch_us: 0,
-            trace_requests: 0,
-            parked_at: None,
-            registered_at: trace.then(Instant::now),
-            pickup_at: None,
+            timing: None,
         }
     }
 
@@ -873,18 +824,24 @@ impl EventConn {
     /// Process the connection one step (non-blocking). Serves as many
     /// pipelined requests as are fully buffered, then returns how to
     /// continue.
-    fn step(&mut self, handler: &dyn Handler, config: &ServerConfig) -> Result<StepOutcome> {
-        let trace = self.trace;
+    fn step(
+        &mut self,
+        handler: &dyn Handler,
+        config: &ServerConfig,
+        queue: Option<Duration>,
+    ) -> Result<StepOutcome> {
         loop {
             if self.out_pos < self.out.len() {
                 let outcome = self.write_more()?;
-                if !matches!(outcome, StepOutcome::Idle) {
-                    return Ok(outcome);
+                match outcome {
+                    StepOutcome::Idle => {}
+                    StepOutcome::Close if self.stream_rx.is_some() => {}
+                    other => return Ok(other),
                 }
             }
             if self.stream_rx.is_some() {
                 let outcome = self.pump_body(config)?;
-                if !matches!(outcome, StepOutcome::Idle) {
+                if !matches!(outcome, StepOutcome::Idle) || self.stream_rx.is_some() {
                     return Ok(outcome);
                 }
             }
@@ -908,7 +865,6 @@ impl EventConn {
                     secure: config.tls.is_some(),
                 })));
             }
-            let parse = seg_start(trace);
             let request = match self.reader.next_request(
                 &self.socket,
                 self.reads.as_deref(),
@@ -935,25 +891,11 @@ impl EventConn {
             };
             match request {
                 Some(req) => {
-                    if trace {
-                        if let Some(first_read) = self.reader.first_read_at.take() {
-                            let done = Instant::now();
-                            if let Some(pickup) = self.pickup_at.take() {
-                                if first_read >= pickup {
-                                    self.dispatch_us = self.dispatch_us.saturating_add(
-                                        first_read.duration_since(pickup).as_micros() as u64,
-                                    );
-                                }
-                            }
-                            self.parse_us = self
-                                .parse_us
-                                .saturating_add(done.duration_since(first_read).as_micros() as u64);
-                        } else {
-                            seg_end(&mut self.parse_us, parse);
-                        }
-                    } else {
-                        seg_end(&mut self.parse_us, parse);
-                    }
+                    let parsed = self
+                        .reader
+                        .first_read_at
+                        .take()
+                        .map(|read| (read, Instant::now()));
                     let request_close =
                         !courierust_h1::keep_alive_requested(req.version, &req.headers);
                     let is_head = req.method == crate::courierust_http::method::Method::HEAD;
@@ -982,8 +924,6 @@ impl EventConn {
                     match self.websocket_decision(handler, &req, config)? {
                         WsDecision::Pass => {}
                         WsDecision::Respond(resp) => {
-                            let handle = seg_start(trace);
-                            seg_end(&mut self.handler_us, handle);
                             self.out.clear();
                             let (keep_alive, stream) =
                                 build_response(resp, request_close, is_head, &mut self.out)?;
@@ -1017,8 +957,6 @@ impl EventConn {
                     match handler.tunnel(&req) {
                         crate::courierust_server::TunnelReply::Pass => {}
                         crate::courierust_server::TunnelReply::Refuse(resp) => {
-                            let handle = seg_start(trace);
-                            seg_end(&mut self.handler_us, handle);
                             self.out.clear();
                             let (keep_alive, stream) =
                                 build_response(resp, request_close, is_head, &mut self.out)?;
@@ -1033,8 +971,6 @@ impl EventConn {
                             }
                         }
                         crate::courierust_server::TunnelReply::Accept(plan) => {
-                            let handle = seg_start(trace);
-                            seg_end(&mut self.handler_us, handle);
                             self.out.clear();
                             courierust_h1::write_response_head(
                                 &mut self.out,
@@ -1050,27 +986,26 @@ impl EventConn {
                         }
                     }
 
-                    let handle = seg_start(trace);
                     let connection_info = crate::courierust_server::ConnectionInfo {
                         peer: self.peer,
                         secure: false,
                     };
+                    let mut timing = super::h1::ResponseTiming::start(parsed, queue);
                     let resp = handler.handle_connected(&connection_info, req);
-                    seg_end(&mut self.handler_us, handle);
+                    if let Some(timing) = &mut timing {
+                        timing.handled();
+                    }
                     self.out.clear();
-                    let build = seg_start(trace);
                     let (keep_alive, stream) =
                         build_response(resp, request_close, is_head, &mut self.out)?;
-                    seg_end(&mut self.build_us, build);
+                    if let Some(mut timing) = timing {
+                        timing.built(stream.is_some());
+                        self.timing = Some(Box::new(timing));
+                    }
                     self.out_pos = 0;
                     self.set_stream(stream);
                     self.keep_alive = keep_alive;
-                    let write = seg_start(trace);
                     let outcome = self.write_more()?;
-                    seg_end(&mut self.write_us, write);
-                    if trace {
-                        self.trace_requests = self.trace_requests.saturating_add(1);
-                    }
                     match outcome {
                         StepOutcome::Idle => {
                             continue;
@@ -1079,13 +1014,7 @@ impl EventConn {
                         other => return Ok(other),
                     }
                 }
-                None => {
-                    seg_end(&mut self.parse_us, parse);
-                    if trace {
-                        self.reader.first_read_at = None;
-                    }
-                    return Ok(StepOutcome::Idle);
-                }
+                None => return Ok(StepOutcome::Idle),
             }
         }
     }
@@ -1147,6 +1076,9 @@ impl EventConn {
                     self.out.clear();
                     self.out_pos = 0;
                     self.out.extend_from_slice(courierust_h1::CHUNKED_END);
+                    if let Some(timing) = &mut self.timing {
+                        timing.streaming = false;
+                    }
                     return self.write_more();
                 }
             }
@@ -1171,6 +1103,9 @@ impl EventConn {
         }
         self.out.clear();
         self.out_pos = 0;
+        if self.timing.as_ref().is_some_and(|timing| !timing.streaming) {
+            self.timing.take().unwrap().written("event", self.peer);
+        }
         if self.keep_alive {
             Ok(StepOutcome::Idle)
         } else {
@@ -1290,7 +1225,7 @@ pub(crate) fn serve_event(
     stop: crate::courierust_server::ServerStop,
 ) -> std::io::Result<()> {
     let (msg_tx, msg_rx) = channel::<EventMsg>();
-    let (ready_tx, ready_rx): (Sender<Vec<usize>>, Receiver<Vec<usize>>) = channel();
+    let (ready_tx, ready_rx) = channel::<ReadyBatch>();
     let ready_rx = Arc::new(std::sync::Mutex::new(ready_rx));
     let registries = Registries::new();
     let (wake_reader, wake_writer) = wakeup_pair()?;
@@ -1405,12 +1340,12 @@ fn h1_body_next_deadline(registries: &Registries) -> Option<Instant> {
 /// Nothing is looked up first: the worker that receives the id resolves
 /// it, so a wake that arrives after its connection closed costs one
 /// lookup instead of risking a registration of a recycled descriptor.
-fn wake_connection(id: usize, poller: &mut Poller, ready_tx: &Sender<Vec<usize>>) {
+fn wake_connection(id: usize, poller: &mut Poller, ready_tx: &Sender<ReadyBatch>) {
     if id == WAKE_ID {
         return;
     }
     poller.unregister(id);
-    let _ = ready_tx.send(vec![id]);
+    let _ = ready_tx.send(ReadyBatch::new(vec![id]));
 }
 
 /// The earliest keepalive/close deadline across the live WebSocket
@@ -1469,7 +1404,7 @@ fn handle_msg(
     msg: EventMsg,
     reactor: Reactor<'_>,
     registries: &Registries,
-    ready_tx: &Sender<Vec<usize>>,
+    ready_tx: &Sender<ReadyBatch>,
 ) {
     let Reactor {
         poller,
@@ -1491,7 +1426,6 @@ fn handle_msg(
             if stream.set_nonblocking(true).is_err() {
                 return;
             }
-            // A wrapping id must never displace a still-live connection.
             let std::collections::hash_map::Entry::Vacant(slot) = activity.entry(id) else {
                 return;
             };
@@ -1532,7 +1466,7 @@ fn handle_msg(
 /// wake pipe and *one* context — a signature that grows a parameter per
 /// feature is how a loop stops being readable.
 struct LoopContext {
-    ready_tx: Sender<Vec<usize>>,
+    ready_tx: Sender<ReadyBatch>,
     handler: Arc<dyn Handler>,
     config: Arc<ServerConfig>,
     pool: Arc<crate::courierust_pool::ThreadPool>,
@@ -1801,7 +1735,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
         }
         if !to_dispatch.is_empty() {
             for chunk in to_dispatch.chunks(DISPATCH_BATCH) {
-                let _ = ready_tx.send(chunk.to_vec());
+                let _ = ready_tx.send(ReadyBatch::new(chunk.to_vec()));
             }
         }
         if let Some(t) = idle_timeout {
@@ -1815,7 +1749,6 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                         return true;
                     }
                     poller.unregister(id);
-                    // An in-flight worker still owns the socket and will re-register it.
                     pending.remove(&id).is_none()
                         && crate::lock(&registries.h1).remove(&id).is_none()
                         && crate::lock(&registries.ws).remove(&id).is_none()
@@ -1897,32 +1830,6 @@ fn write_and_linger(socket: &std::net::TcpStream, bytes: &[u8]) {
     }
 }
 
-/// Emit and reset the per-request trace accumulators of one connection.
-/// Called on every dispatch pickup (reporting the previous batch) and on
-/// close (reporting the final batch, which would otherwise never be
-/// printed — a single-request connection would lose its only row).
-fn emit_trace(conn: &mut EventConn, id: usize, handoff_us: u64, fresh_wait_us: u64) {
-    if conn.trace && conn.trace_requests > 0 {
-        eprintln!(
-            "H1SEG|id={id}|reqs={}|fresh_wait_us={fresh_wait_us}|handoff_us={handoff_us}|dispatch_us={}|parse_us={}|handler_us={}|build_us={}|write_us={}",
-            conn.trace_requests,
-            conn.dispatch_us,
-            conn.parse_us,
-            conn.handler_us,
-            conn.build_us,
-            conn.write_us,
-        );
-    }
-    if conn.trace {
-        conn.trace_requests = 0;
-        conn.dispatch_us = 0;
-        conn.parse_us = 0;
-        conn.handler_us = 0;
-        conn.build_us = 0;
-        conn.write_us = 0;
-    }
-}
-
 fn drive_websocket(
     id: usize,
     mut conn: super::ws::WsEventConn,
@@ -1952,7 +1859,7 @@ fn drive_websocket(
 /// wake byte, so the event loop re-registers it without waiting for a
 /// poll tick.
 fn event_worker(
-    ready_rx: Arc<std::sync::Mutex<Receiver<Vec<usize>>>>,
+    ready_rx: Arc<std::sync::Mutex<Receiver<ReadyBatch>>>,
     registries: Registries,
     handler: &dyn Handler,
     config: &ServerConfig,
@@ -1960,11 +1867,12 @@ fn event_worker(
     wake_writer: &Arc<TcpStream>,
 ) {
     loop {
-        let ids = match crate::lock(&ready_rx).recv() {
-            Ok(ids) => ids,
+        let batch = match crate::lock(&ready_rx).recv() {
+            Ok(batch) => batch,
             Err(_) => return,
         };
-        for id in ids {
+        for id in batch.ids {
+            let queue = batch.queued_at.map(|at| at.elapsed());
             let ws_conn = crate::lock(&registries.ws).remove(&id);
             if let Some((ws_conn, permit)) = ws_conn {
                 let _ = msg_tx.send(drive_websocket(id, ws_conn, permit, &registries));
@@ -1985,26 +1893,8 @@ fn event_worker(
                 })
             });
 
-            let (handoff_us, fresh_wait_us) = if conn.trace {
-                let pickup_at = Instant::now();
-                let handoff = conn
-                    .parked_at
-                    .take()
-                    .map(|at| at.elapsed().as_micros() as u64)
-                    .unwrap_or(0);
-                let fresh = conn
-                    .registered_at
-                    .take()
-                    .map(|at| pickup_at.duration_since(at).as_micros() as u64)
-                    .unwrap_or(0);
-                conn.pickup_at = Some(pickup_at);
-                (handoff, fresh)
-            } else {
-                (0, 0)
-            };
-            emit_trace(&mut conn, id, handoff_us, fresh_wait_us);
             let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                conn.step(handler, config)
+                conn.step(handler, config, queue)
             }));
             let outcome = match step {
                 Ok(Ok(o)) => o,
@@ -2018,15 +1908,11 @@ fn event_worker(
                 StepOutcome::Idle | StepOutcome::NeedWrite => {
                     let fd = fd_of(&conn.socket);
                     let want_write = matches!(outcome, StepOutcome::NeedWrite);
-                    if conn.trace {
-                        conn.parked_at = Some(Instant::now());
-                    }
                     crate::lock(&registries.h1).insert(id, (conn, permit));
                     let _ = msg_tx.send(EventMsg::Register { id, fd, want_write });
                     wake_nudge(wake_writer);
                 }
                 StepOutcome::Close => {
-                    emit_trace(&mut conn, id, 0, 0);
                     let _ = msg_tx.send(EventMsg::Unregister {
                         id,
                         socket: conn.socket,
@@ -2035,7 +1921,6 @@ fn event_worker(
                     wake_nudge(wake_writer);
                 }
                 StepOutcome::Tunnel(job) => {
-                    emit_trace(&mut conn, id, 0, 0);
                     let TunnelJob {
                         plan,
                         socket,
@@ -2129,7 +2014,7 @@ fn accept_loop(
         };
         let id = next_id;
         next_id = next_id.wrapping_add(1).max(1);
-        let accepted_at = if h1_trace() {
+        let accepted_at = if super::h1::trace_enabled() {
             Some(Instant::now())
         } else {
             None

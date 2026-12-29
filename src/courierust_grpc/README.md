@@ -21,6 +21,8 @@ The gRPC client and server use Courierust HTTP/2, length-prefixed messages and `
 
 The server buffers the complete request before invoking the service. Client-streaming and bidirectional requests must therefore be finite. Responses can be read incrementally. Internal message channels are unbounded, so applications should limit pending messages and concurrent calls.
 
+The client checks a bounded prefix of uncompressed request messages without waiting. If that check reaches the end of the producer, the framed messages go into one HTTP/2 request body without starting a relay thread. A producer that remains open continues to stream messages incrementally.
+
 Unary calls consume the final status and reject extra response messages. Read streaming responses through the final status to detect errors or deadlines reported in trailers.
 
 ## Usage

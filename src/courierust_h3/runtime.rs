@@ -2575,10 +2575,6 @@ impl ServerConnection {
                                 packet_keys_from_flight(flight.handshake_read)?,
                                 packet_keys_from_flight(flight.handshake_write)?,
                             );
-                            self.transport.set_application_keys(
-                                packet_keys_from_flight(flight.application_read)?,
-                                packet_keys_from_flight(flight.application_write)?,
-                            );
                             self.pending_handshake = flight.handshake;
                             self.tls_ready = true;
                             self.flush_pending_crypto(socket)?;
@@ -2663,9 +2659,6 @@ impl ServerConnection {
                             if wire_len != data.len() as u64 {
                                 return Err(protocol("QUIC STREAM length does not match payload"));
                             }
-                        }
-                        if !self.handshake_complete {
-                            return Err(protocol("HTTP/3 stream before TLS handshake completion"));
                         }
                         self.receive_stream(stream_id, offset.unwrap_or(0), &data, fin)?;
                     }
@@ -4732,6 +4725,10 @@ impl QuicTransport {
 
     fn on_acknowledgement(&mut self, bytes: usize, sample: Option<Duration>, level: LevelIndex) {
         if let Some(sample) = sample {
+            if let Some(stats) = &self.stats {
+                stats.h3_rtt_samples.fetch_add(1, Ordering::Relaxed);
+                Stats::add_duration_us(&stats.h3_rtt_sum_us, sample);
+            }
             self.latest_rtt = Some(sample);
             if self.smoothed_rtt.is_none() {
                 self.smoothed_rtt = Some(sample);
@@ -4807,8 +4804,7 @@ impl QuicTransport {
     /// Declare ack-eliciting packets in `level` lost once they are older
     /// than the time threshold or `kPacketThreshold` packets behind the
     /// highest acknowledged packet (RFC 9002 §6.1.1). Returns the number
-    /// of packets declared lost; the caller halves the congestion window
-    /// once per invocation.
+    /// of packets declared lost and shrinks the congestion window once per batch.
     fn detect_lost_packets(&mut self, level: LevelIndex, now: Instant) -> usize {
         let threshold = self.loss_detection_threshold();
         let rtt = self
@@ -4833,13 +4829,16 @@ impl QuicTransport {
             }
         }
         if lost != 0 {
-            self.on_loss();
+            self.on_loss(lost);
         }
         lost
     }
 
     /// RFC 9002 §5.1 congestion window reaction to loss.
-    fn on_loss(&mut self) {
+    fn on_loss(&mut self, lost: usize) {
+        if let Some(stats) = &self.stats {
+            stats.h3_packets_lost.fetch_add(lost, Ordering::Relaxed);
+        }
         self.congestion_window = (self.congestion_window / 2).max(2400);
         self.slow_start_threshold = self.congestion_window;
     }
@@ -5198,7 +5197,7 @@ impl QuicTransport {
         let lost_threshold = self.loss_detection_threshold();
         let pto = self.pto_timeout();
         let mut resend = Vec::new();
-        let mut lost = false;
+        let mut lost = 0;
         let mut probe_armed = false;
 
         for level in [INITIAL, HANDSHAKE, APPLICATION] {
@@ -5208,7 +5207,7 @@ impl QuicTransport {
             for (&pn, packet) in &mut space.sent {
                 if !packet.pending_resend && now.duration_since(packet.sent_at) >= lost_threshold {
                     packet.schedule_resend(&mut space.bytes_in_flight);
-                    lost = true;
+                    lost += 1;
                 }
                 if packet.pending_resend {
                     resend.push((level, pn));
@@ -5225,12 +5224,13 @@ impl QuicTransport {
                 }
             }
         }
-        if lost {
-            self.on_loss();
+        if lost != 0 {
+            self.on_loss(lost);
         }
-        if h3_packet_trace() && (lost || probe_armed) {
+        if h3_packet_trace() && (lost != 0 || probe_armed) {
             eprintln!(
-                "H3TRACE|client|retransmit lost={lost} probe={probe_armed} cwnd={} unacked={}",
+                "H3TRACE|{}|retransmit lost={lost} probe={probe_armed} cwnd={} unacked={}",
+                h3_role(self.server),
                 self.congestion_window,
                 self.unacknowledged_bytes()
             );
@@ -6481,8 +6481,14 @@ mod tests {
     /// cwnd and spawns the retransmit storm behind the H3 64 KiB tail.
     #[test]
     fn packet_threshold_loss_requires_reorder_window() {
-        let mut conn =
-            QuicTransport::client(vec![0x11; 8], vec![0x22; 8], vec![0x33; 8], None).unwrap();
+        let stats = Stats::new();
+        let mut conn = QuicTransport::client(
+            vec![0x11; 8],
+            vec![0x22; 8],
+            vec![0x33; 8],
+            Some(stats.clone()),
+        )
+        .unwrap();
         conn.smoothed_rtt = Some(Duration::from_millis(10));
         conn.latest_rtt = Some(Duration::from_millis(10));
         let reorder_window = Duration::from_micros(1250);
@@ -6523,6 +6529,8 @@ mod tests {
         assert!(conn.spaces[APPLICATION].sent[&96].pending_resend);
         conn.congestion_window = 12_000;
         conn.retransmit(&socket).unwrap();
+        assert_eq!(stats.snapshot().h3_packets_lost, 1);
+        let threshold = conn.loss_detection_threshold();
         let space = &mut conn.spaces[APPLICATION];
         assert_eq!(space.sent.len(), 1);
         let (&pn, packet) = space.sent.first_key_value().unwrap();
@@ -6531,6 +6539,12 @@ mod tests {
         assert!(matches!(packet.frames.as_slice(), [QFrame::Ping]));
         assert_eq!(space.bytes_in_flight, packet.size);
         assert!(space.bytes_in_flight > 0);
+        space.sent.get_mut(&pn).unwrap().sent_at = Instant::now() - threshold;
+        conn.retransmit(&socket).unwrap();
+        assert_eq!(stats.snapshot().h3_packets_lost, 2);
+        let space = &mut conn.spaces[APPLICATION];
+        let (&pn, packet) = space.sent.first_key_value().unwrap();
+        assert_eq!(packet.retransmits, 2);
         acknowledge(space, pn, &[(0, 0)]).unwrap();
         assert_eq!(conn.unacknowledged_bytes(), 0);
     }

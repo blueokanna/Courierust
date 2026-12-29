@@ -8,11 +8,11 @@ use courierust_benchmark::metrics::{
 };
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[path = "tls/diagnostics.rs"]
+mod diagnostics;
 
 const CERT: &[u8] = include_bytes!("../certs/h3_server.der");
 const KEY: &[u8] = include_bytes!("../certs/h3_server_key.der");
@@ -21,65 +21,35 @@ const ALPN: &[u8] = b"courierust-benchmark";
 
 trait Transport: Read + Write + Send {}
 impl<T: Read + Write + Send> Transport for T {}
-#[derive(Default)]
-struct IoCost {
-    reads: AtomicU64,
-    writes: AtomicU64,
-    read_ns: AtomicU64,
-    write_ns: AtomicU64,
-}
 
 // Instrument only the separate diagnostic run, not comparison rows.
-struct Socket(TcpStream, Option<Arc<IoCost>>);
+struct Socket(TcpStream, bool);
 impl Read for Socket {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        let started = self.1.as_ref().map(|_| Instant::now());
-        let result = self.0.read(bytes);
-        if let (Some(cost), Some(started)) = (&self.1, started) {
-            cost.read_ns
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            cost.reads.fetch_add(1, Ordering::Relaxed);
-        }
-        result
+        diagnostics::observe(self.1, diagnostics::Io::Read, || self.0.read(bytes))
     }
 
     fn read_vectored(&mut self, buffers: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize> {
-        let started = self.1.as_ref().map(|_| Instant::now());
-        let result = self.0.read_vectored(buffers);
-        if let (Some(cost), Some(started)) = (&self.1, started) {
-            cost.read_ns
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            cost.reads.fetch_add(1, Ordering::Relaxed);
-        }
-        result
+        diagnostics::observe(self.1, diagnostics::Io::Read, || {
+            self.0.read_vectored(buffers)
+        })
     }
 }
 impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let started = self.1.as_ref().map(|_| Instant::now());
-        let result = self.0.write(bytes);
-        if let (Some(cost), Some(started)) = (&self.1, started) {
-            cost.write_ns
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            cost.writes.fetch_add(1, Ordering::Relaxed);
-        }
-        result
+        diagnostics::observe(self.1, diagnostics::Io::Write, || self.0.write(bytes))
     }
 
-    // Preserve rustls's ability to send several TLS records in one syscall.
-    // Write's default implementation would silently measure only one slice.
     fn write_vectored(&mut self, buffers: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-        let started = self.1.as_ref().map(|_| Instant::now());
-        let result = self.0.write_vectored(buffers);
-        if let (Some(cost), Some(started)) = (&self.1, started) {
-            cost.write_ns
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            cost.writes.fetch_add(1, Ordering::Relaxed);
-        }
-        result
+        diagnostics::observe(self.1, diagnostics::Io::Write, || {
+            self.0.write_vectored(buffers)
+        })
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        diagnostics::observe(self.1, diagnostics::Io::Flush, || {
+            self.0.flush().map(|()| 0)
+        })?;
+        Ok(())
     }
 }
 impl courierust::courierust_io::Read for Socket {
@@ -201,16 +171,16 @@ fn connect(
     ours: bool,
     own: &tls::TlsConnector,
     foreign: &Arc<rustls::ClientConfig>,
-    cost: Option<Arc<IoCost>>,
+    instrumented: bool,
 ) -> Box<dyn Transport> {
     let socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
     configure(&socket);
-    let mut socket = Socket(socket, cost);
+    let mut socket = Socket(socket, instrumented);
     if ours {
         let stream = own
             .connect(
                 "localhost",
-                Socket(socket.0.try_clone().unwrap(), socket.1.clone()),
+                Socket(socket.0.try_clone().unwrap(), socket.1),
                 socket,
             )
             .unwrap();
@@ -260,7 +230,7 @@ impl Drop for Peer {
     }
 }
 
-fn peer(version: Version, ours: bool) -> Peer {
+fn server_configs(version: Version) -> (Arc<tls::TlsAcceptor>, Arc<rustls::ServerConfig>) {
     let own = Arc::new(tls::TlsAcceptor::new(tls::ServerConfig {
         identity: tls::Identity::from_der(vec![CERT.to_vec()], KEY.to_vec()).unwrap(),
         alpn: vec![ALPN.to_vec()],
@@ -279,31 +249,62 @@ fn peer(version: Version, ours: bool) -> Peer {
         .unwrap();
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.send_tls13_tickets = 1;
-    let foreign = Arc::new(config);
+    (own, Arc::new(config))
+}
+
+fn accept(
+    socket: TcpStream,
+    version: Version,
+    ours: bool,
+    own: &tls::TlsAcceptor,
+    foreign: Arc<rustls::ServerConfig>,
+    instrumented: bool,
+) -> Box<dyn Transport> {
+    configure(&socket);
+    if ours {
+        let stream = own
+            .accept(
+                Socket(socket.try_clone().unwrap(), instrumented),
+                Socket(socket, instrumented),
+            )
+            .unwrap();
+        assert_eq!(stream.version(), version.own);
+        assert_eq!(stream.cipher_suite(), version.suite);
+        assert_eq!(stream.alpn(), Some(ALPN));
+        assert!(!stream.resumed());
+        Box::new(Own(stream))
+    } else {
+        let mut socket = Socket(socket, instrumented);
+        let mut connection = rustls::ServerConnection::new(foreign).unwrap();
+        while connection.is_handshaking() {
+            connection.complete_io(&mut socket).unwrap();
+        }
+        assert_eq!(connection.protocol_version(), Some(version.foreign.version));
+        assert_eq!(
+            u16::from(connection.negotiated_cipher_suite().unwrap().suite()),
+            version.suite
+        );
+        assert_eq!(connection.alpn_protocol(), Some(ALPN));
+        assert_eq!(
+            connection.handshake_kind(),
+            Some(rustls::HandshakeKind::Full)
+        );
+        Box::new(rustls::StreamOwned::new(connection, socket))
+    }
+}
+
+fn peer(version: Version, ours: bool) -> Peer {
+    let (own, foreign) = server_configs(version);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (mut listener, stop) = CancellableListener::new(listener).unwrap();
     let thread = std::thread::spawn(move || {
         let mut sessions: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        while let Some(mut socket) = listener.accept().unwrap() {
-            configure(&socket);
+        while let Some(socket) = listener.accept().unwrap() {
             let own = own.clone();
             let foreign = foreign.clone();
             sessions.push(std::thread::spawn(move || {
-                let mut stream: Box<dyn Transport> = if ours {
-                    Box::new(Own(own
-                        .accept(
-                            Socket(socket.try_clone().unwrap(), None),
-                            Socket(socket, None),
-                        )
-                        .unwrap()))
-                } else {
-                    let mut connection = rustls::ServerConnection::new(foreign).unwrap();
-                    while connection.is_handshaking() {
-                        connection.complete_io(&mut socket).unwrap();
-                    }
-                    Box::new(rustls::StreamOwned::new(connection, socket))
-                };
+                let mut stream = accept(socket, version, ours, &own, foreign, false);
                 let mut length = [0; 4];
                 while stream.read_exact(&mut length).is_ok() {
                     let length = u32::from_be_bytes(length) as usize;
@@ -334,136 +335,20 @@ fn peer(version: Version, ours: bool) -> Peer {
     }
 }
 
-fn diagnose(version: Version, requests: usize) {
-    let peer = peer(version, false);
-    let own = version.own_client();
-    let foreign = version.foreign_client();
-    let payload = (0..65_536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
-    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(&payload);
-    for ours in [true, false] {
-        for _ in 0..8 {
-            drop(connect(peer.address, version, ours, &own, &foreign, None));
-        }
-        let handshake_cost = Arc::new(IoCost::default());
-        let started = Instant::now();
-        for _ in 0..requests {
-            drop(connect(
-                peer.address,
-                version,
-                ours,
-                &own,
-                &foreign,
-                Some(handshake_cost.clone()),
-            ));
-        }
-        report_io_cost(
-            version,
-            ours,
-            requests,
-            "full_handshake",
-            0,
-            &handshake_cost,
-            started.elapsed(),
-        );
-
-        let cost = Arc::new(IoCost::default());
-        let mut stream = connect(
-            peer.address,
-            version,
-            ours,
-            &own,
-            &foreign,
-            Some(cost.clone()),
-        );
-        let mut reply = vec![0; payload.len()];
-        let mut operation = || {
-            stream.write_all(&frame).unwrap();
-            stream.flush().unwrap();
-            stream.read_exact(&mut reply).unwrap();
-            assert_eq!(reply, payload);
-        };
-        for _ in 0..8 {
-            operation();
-        }
-        for counter in [&cost.reads, &cost.writes, &cost.read_ns, &cost.write_ns] {
-            counter.store(0, Ordering::Relaxed);
-        }
-        let started = Instant::now();
-        for _ in 0..requests {
-            operation();
-        }
-        report_io_cost(
-            version,
-            ours,
-            requests,
-            "record_echo",
-            65_536,
-            &cost,
-            started.elapsed(),
-        );
-    }
-}
-
-fn report_io_cost(
-    version: Version,
-    ours: bool,
-    requests: usize,
-    case: &str,
-    bytes: usize,
-    cost: &IoCost,
-    elapsed: Duration,
-) {
-    let total_ns = elapsed.as_nanos();
-    let read_ns = cost.read_ns.load(Ordering::Relaxed);
-    let write_ns = cost.write_ns.load(Ordering::Relaxed);
-    let per_call = |ns: u128| ns as f64 / requests as f64 / 1000.0;
-
-    println!("TLS_COST|protocol={}|case={case}|client={}|server=rustls-aws-lc|bytes={bytes}|requests={requests}|wall_us={:.3}|socket_read_us={:.3}|socket_write_us={:.3}|outside_socket_us={:.3}|read_calls={}|write_calls={}|scope=client_after_warmup|instrumented=true",
-        version.label, if ours { "courierust" } else { "rustls-aws-lc" },
-        per_call(total_ns), per_call(read_ns.into()), per_call(write_ns.into()),
-        per_call(total_ns.saturating_sub(u128::from(read_ns) + u128::from(write_ns))),
-        cost.reads.load(Ordering::Relaxed), cost.writes.load(Ordering::Relaxed));
-}
-
-fn crypto_cost(requests: usize) {
-    use std::hint::black_box;
-    use tls::crypto::gcm;
-    let payload = vec![0xa7; 65_536];
-    let started = Instant::now();
-    for _ in 0..requests {
-        black_box(black_box(&payload).to_vec());
-    }
-    println!(
-        "TLS_COST|layer=allocate_copy_drop|bytes=65536|requests={requests}|us={:.3}",
-        started.elapsed().as_secs_f64() * 1e6 / requests as f64
-    );
-    let started = Instant::now();
-    let key = [0x37; 16];
-    let mut sequence = 0u64;
-    for _ in 0..requests {
-        for chunk in payload.chunks(16_384) {
-            let mut nonce = [0; 12];
-            nonce[4..].copy_from_slice(&sequence.to_be_bytes());
-            sequence += 1;
-            let sealed = gcm::seal(black_box(&key), &nonce, b"aad12", black_box(chunk)).unwrap();
-            assert_eq!(gcm::open(&key, &nonce, b"aad12", &sealed).unwrap(), chunk);
-        }
-    }
-    println!("TLS_COST|layer=aes128gcm_seal_open|bytes=65536|records=4|requests={requests}|us={:.3}|includes=key_setup_allocation_validation|network=none", started.elapsed().as_secs_f64() * 1e6 / requests as f64);
-    #[cfg(target_arch = "x86_64")]
-    println!(
-        "META|pclmulqdq={}|aesni={}",
-        std::is_x86_feature_detected!("pclmulqdq"),
-        std::is_x86_feature_detected!("aes")
-    );
-}
-
 fn main() {
     let requests = setting("BENCH_REQUESTS", 100);
-    let measurement = Measurement::from_env(requests);
     let repetitions = setting("BENCH_REPETITIONS", 4);
     let warmup = setting("BENCH_WARMUP", 4);
+    let diagnostics = match std::env::var("BENCH_TLS_DIAGNOSTICS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => panic!("BENCH_TLS_DIAGNOSTICS must be 0 or 1"),
+    };
+    if diagnostics {
+        diagnostics::run(requests, repetitions, warmup);
+        return;
+    }
+    let measurement = Measurement::from_env(requests);
     let filter = CaseFilter::from_env(
         &["full_handshake", "record_echo"],
         &[0, 1024, 64 * 1024],
@@ -478,33 +363,8 @@ fn main() {
         }),
         "TLS filters select no valid case/payload combination"
     );
-    let diagnostics = match std::env::var("BENCH_TLS_DIAGNOSTICS").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("0") => false,
-        Ok("1") => true,
-        _ => panic!("BENCH_TLS_DIAGNOSTICS must be 0 or 1"),
-    };
-    if diagnostics {
-        crypto_cost(requests);
-    }
     println!("META|suite=tls|layer=tls_over_tcp|alpn=courierust-benchmark|verify=true|resumption=disabled|certificate=bench_h3_p256|courierust_clienthello=chrome_profile_with_pinned_crypto|rustls_provider=aws_lc_rs|nodelay=true|timeout_s=5|connections=1|load=closed_loop|validation=negotiated_parameters_and_full_payload|order=alternating");
-    for version in [
-        Version {
-            own: tls::TlsVersion::Tls12,
-            foreign: &rustls::version::TLS12,
-            suite: 0xc02b,
-            label: "tls1.2-aes128gcm-p256",
-        },
-        Version {
-            own: tls::TlsVersion::Tls13,
-            foreign: &rustls::version::TLS13,
-            suite: 0x1301,
-            label: "tls1.3-aes128gcm-x25519",
-        },
-    ] {
-        if diagnostics {
-            diagnose(version, requests);
-            continue;
-        }
+    for version in VERSIONS {
         let own_client = version.own_client();
         let foreign_client = version.foreign_client();
         let mut peers = [false, true];
@@ -540,7 +400,7 @@ fn main() {
                                 ours,
                                 &own_client,
                                 &foreign_client,
-                                None,
+                                false,
                             )
                         };
                         let operation: Box<dyn FnMut()> = if size == 0 {
@@ -590,3 +450,18 @@ fn main() {
         }
     }
 }
+
+const VERSIONS: [Version; 2] = [
+    Version {
+        own: tls::TlsVersion::Tls12,
+        foreign: &rustls::version::TLS12,
+        suite: 0xc02b,
+        label: "tls1.2-aes128gcm-p256",
+    },
+    Version {
+        own: tls::TlsVersion::Tls13,
+        foreign: &rustls::version::TLS13,
+        suite: 0x1301,
+        label: "tls1.3-aes128gcm-x25519",
+    },
+];

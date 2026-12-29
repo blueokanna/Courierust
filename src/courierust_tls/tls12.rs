@@ -31,7 +31,8 @@ use super::crypto::hash::{Digest, Sha256};
 use super::crypto::hmac::hmac;
 use super::key_schedule::{SuiteHash, TrafficKeys};
 use super::record::{
-    CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
+    RecordCipher, CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC,
+    CONTENT_HANDSHAKE,
 };
 use super::{TlsError, TlsResult};
 use alloc::string::String;
@@ -179,40 +180,14 @@ impl Tls12Suite {
         }
     }
 
-    /// Encrypt `plaintext` with `key`, `nonce` and `aad`; returns the
-    /// ciphertext plus the 16-byte authentication tag.
-    fn seal(self, key: &[u8], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
+    fn record_cipher(self) -> RecordCipher {
         match self {
             Tls12Suite::EcdheRsaAes128GcmSha256
             | Tls12Suite::EcdheRsaAes256GcmSha384
             | Tls12Suite::EcdheEcdsaAes128GcmSha256
-            | Tls12Suite::EcdheEcdsaAes256GcmSha384 => {
-                super::crypto::gcm::seal(key, nonce, aad, plaintext)
-            }
+            | Tls12Suite::EcdheEcdsaAes256GcmSha384 => RecordCipher::Gcm,
             Tls12Suite::EcdheRsaChaCha20Poly1305Sha256
-            | Tls12Suite::EcdheEcdsaChaCha20Poly1305Sha256 => {
-                let k: [u8; 32] = key.try_into().ok()?;
-                Some(super::crypto::chacha20poly1305::seal(
-                    &k, nonce, aad, plaintext,
-                ))
-            }
-        }
-    }
-
-    /// Decrypt and authenticate `sealed` (ciphertext + tag).
-    fn open(self, key: &[u8], nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
-        match self {
-            Tls12Suite::EcdheRsaAes128GcmSha256
-            | Tls12Suite::EcdheRsaAes256GcmSha384
-            | Tls12Suite::EcdheEcdsaAes128GcmSha256
-            | Tls12Suite::EcdheEcdsaAes256GcmSha384 => {
-                super::crypto::gcm::open(key, nonce, aad, sealed)
-            }
-            Tls12Suite::EcdheRsaChaCha20Poly1305Sha256
-            | Tls12Suite::EcdheEcdsaChaCha20Poly1305Sha256 => {
-                let k: [u8; 32] = key.try_into().ok()?;
-                super::crypto::chacha20poly1305::open(&k, nonce, aad, sealed)
-            }
+            | Tls12Suite::EcdheEcdsaChaCha20Poly1305Sha256 => RecordCipher::ChaCha20Poly1305,
         }
     }
 }
@@ -361,8 +336,7 @@ impl Tls12Transcript {
 /// Seal one TLS 1.2 AEAD record. The nonce is the 4-byte fixed IV
 /// followed by a fresh 8-byte explicit nonce that is transmitted in the
 /// record; the additional data is
-/// `seq(8) || type(1) || version(2) || length(2)` where `length` covers
-/// the explicit nonce, ciphertext and tag (RFC 5246 §6.2.3.3).
+/// `seq(8) || type(1) || version(2) || plaintext_length(2)`.
 pub(crate) fn seal_record(
     suite: Tls12Suite,
     keys: &Tls12Keys,
@@ -388,23 +362,18 @@ pub(crate) fn seal_record(
     if record_len > u16::MAX as usize {
         return Err(TlsError::Protocol("record too large".into()));
     }
-    let mut aad = Vec::with_capacity(13);
-    aad.extend_from_slice(&seq.to_be_bytes());
-    aad.push(content_type);
-    aad.extend_from_slice(&VERSION_12);
-    aad.extend_from_slice(&(plaintext.len() as u16).to_be_bytes());
-
-    let key = &keys.key[..suite.key_len()];
-    let encrypted = suite
-        .seal(key, &nonce, &aad, plaintext)
-        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))?;
-
+    let aad = record_aad(seq, content_type, VERSION_12, plaintext.len());
     let mut out = Vec::with_capacity(5 + record_len);
     out.push(content_type);
     out.extend_from_slice(&VERSION_12);
     out.extend_from_slice(&(record_len as u16).to_be_bytes());
     out.extend_from_slice(&explicit_nonce);
-    out.extend_from_slice(&encrypted);
+    let start = out.len();
+    out.extend_from_slice(plaintext);
+    suite
+        .record_cipher()
+        .seal(&keys.key[..suite.key_len()], &nonce, &aad, &mut out, start)
+        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))?;
     Ok(out)
 }
 
@@ -417,7 +386,7 @@ pub(crate) fn open_record(
     keys: &Tls12Keys,
     seq: u64,
     header: &[u8; 5],
-    body: &[u8],
+    body: Vec<u8>,
 ) -> TlsResult<(u8, Vec<u8>)> {
     let content_type = header[0];
     if !matches!(
@@ -435,22 +404,32 @@ pub(crate) fn open_record(
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&keys.iv[..4]);
     nonce[4..].copy_from_slice(&body[..8]);
-    let mut aad = Vec::with_capacity(13);
-    aad.extend_from_slice(&seq.to_be_bytes());
-    aad.push(content_type);
-    aad.extend_from_slice(&header[1..3]);
     let wire_len = ((header[3] as usize) << 8) | header[4] as usize;
-    let plaintext_len = wire_len.saturating_sub(8 + 16);
-    aad.extend_from_slice(&(plaintext_len as u16).to_be_bytes());
+    let aad = record_aad(
+        seq,
+        content_type,
+        [header[1], header[2]],
+        wire_len.saturating_sub(8 + 16),
+    );
 
     let key = &keys.key[..suite.key_len()];
     let plaintext = suite
-        .open(key, &nonce, &aad, &body[8..])
+        .record_cipher()
+        .open(key, &nonce, &aad, body, 8)
         .ok_or(TlsError::Alert {
             level: 2,
             description: 20,
         })?;
     Ok((content_type, plaintext))
+}
+
+fn record_aad(seq: u64, content_type: u8, version: [u8; 2], len: usize) -> [u8; 13] {
+    let mut aad = [0; 13];
+    aad[..8].copy_from_slice(&seq.to_be_bytes());
+    aad[8] = content_type;
+    aad[9..11].copy_from_slice(&version);
+    aad[11..].copy_from_slice(&(len as u16).to_be_bytes());
+    aad
 }
 
 // ---------------------------------------------------------------------
@@ -1740,7 +1719,7 @@ mod tests {
                     .expect("seal");
                 let mut header = [0u8; 5];
                 header.copy_from_slice(&rec[..5]);
-                let body = &rec[5..];
+                let body = rec[5..].to_vec();
                 let (ct, out) = open_record(*suite, &keys, seq, &header, body).expect("open");
                 assert_eq!(ct, CONTENT_APPLICATION_DATA);
                 assert_eq!(out, plaintext);
@@ -1764,8 +1743,8 @@ mod tests {
         header.copy_from_slice(&rec[..5]);
         let mut bad = rec[5..].to_vec();
         bad[9] ^= 1; // flip a ciphertext byte
-        assert!(open_record(suite, &keys, 0, &header, &bad).is_err());
-        assert!(open_record(suite, &keys, 1, &header, &rec[5..]).is_err());
+        assert!(open_record(suite, &keys, 0, &header, bad).is_err());
+        assert!(open_record(suite, &keys, 1, &header, rec[5..].to_vec()).is_err());
     }
 
     #[test]

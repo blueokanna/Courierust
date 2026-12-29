@@ -252,6 +252,8 @@ pub struct Connection<R, W> {
     /// Set when the last flush was refused, so a connection whose staging
     /// buffer is empty still pushes the bytes an inner layer retained.
     flush_pending: bool,
+    #[cfg(feature = "std")]
+    data_writes: Option<Box<super::trace::DataWrites>>,
     pending_frames: VecDeque<Frame>,
 
     // Inbound header block reassembly
@@ -326,6 +328,8 @@ impl<R: Read, W: Write> Connection<R, W> {
             peer_settings_received: false,
             out: BytesMut::new(),
             flush_pending: false,
+            #[cfg(feature = "std")]
+            data_writes: super::trace::DataWrites::new(is_client),
             pending_frames: VecDeque::new(),
             pending_headers: None,
             frame: FrameReader::default(),
@@ -611,17 +615,11 @@ impl<R: Read, W: Write> Connection<R, W> {
         if self.goaway_sent || self.closed {
             return Err(Error::canceled("connection closing"));
         }
-        // Everything that can fail is checked *before* the HPACK encoder
-        // runs. Encoding inserts into the dynamic table, so a block that
-        // is abandoned afterwards leaves the peer's table one step behind
-        // ours and every later block it decodes fails with
-        // COMPRESSION_ERROR — the caller would see one failed request and
-        // the connection would be dead for everyone.
+
         if !self.streams.contains(&stream_id) {
             return Err(Error::protocol("send_headers: unknown stream"));
         }
-        // RFC 9113 §6.5.2 sizes a field list by its *uncompressed* fields
-        // (name + value + 32 bytes each).
+
         let peer_limit = self.peer.max_header_list_size as usize;
         if peer_limit != 0 {
             let list_size: usize = fields
@@ -668,7 +666,6 @@ impl<R: Read, W: Write> Connection<R, W> {
             self.close_stream(stream_id);
         }
 
-        // Split the block into HEADERS + CONTINUATION frames.
         if block.len() <= max {
             self.pending_frames.push_back(Frame::Headers {
                 stream_id,
@@ -938,8 +935,6 @@ impl<R: Read, W: Write> Connection<R, W> {
         };
         let released = n.min(s.recv_unreleased as usize) as i64;
         s.recv_unreleased -= released;
-        // Window deficit includes both outstanding application bytes and
-        // consumed bytes waiting for a batched WINDOW_UPDATE.
         let increment =
             i64::from(self.local.initial_window_size) - s.recv_window - s.recv_unreleased;
         if !s.recv_ended
@@ -1034,6 +1029,13 @@ impl<R: Read, W: Write> Connection<R, W> {
         }
         let staged = core::mem::take(&mut self.out);
         let before = self.writer.written();
+        #[cfg(feature = "std")]
+        if let Some(trace) = &mut self.data_writes {
+            trace.stage(
+                before.saturating_add(self.writer.buffered() as u64),
+                &staged,
+            );
+        }
         let outcome = if staged.is_empty() {
             self.writer.flush()
         } else {
@@ -1042,6 +1044,10 @@ impl<R: Read, W: Write> Connection<R, W> {
                 .and_then(|()| self.writer.flush())
         };
         let progress = self.writer.written() > before;
+        #[cfg(feature = "std")]
+        if let Some(trace) = &mut self.data_writes {
+            trace.accepted(self.writer.written());
+        }
         self.out = staged;
         self.out.clear();
         match outcome {
@@ -1570,10 +1576,6 @@ impl<R: Read, W: Write> Connection<R, W> {
                     self.pending_priority
                         .insert(prioritized_stream_id, priority);
                 } else {
-                    // The cap is a memory guard, not a policy: once the hint
-                    // table is full a *new* priority is worth more than a
-                    // stale one, so the table is reset rather than the update
-                    // dropped.
                     self.pending_priority.clear();
                     self.pending_priority
                         .insert(prioritized_stream_id, priority);
@@ -1621,11 +1623,6 @@ impl<R: Read, W: Write> Connection<R, W> {
                 return self.conn_error(ErrorCode::ProtocolError, "response on unknown stream");
             }
             if self.goaway_sent && sid > self.streams.last_peer_id() {
-                // RFC 9113 §6.8/§8.7: our GOAWAY promised that streams
-                // above the id it carried were not processed, which is what
-                // lets the client safely retry them on another connection.
-                // Running one anyway would execute a non-idempotent request
-                // twice.
                 self.stream_error(sid, ErrorCode::RefusedStream, "stream opened after GOAWAY");
                 return Ok(());
             }
@@ -1757,9 +1754,6 @@ impl<R: Read, W: Write> Connection<R, W> {
             return Ok(());
         }
         let status_expects_body = !(100..=199).contains(&status) && status != 204 && status != 304;
-        // Pop the pending priority before the state block: the stream is
-        // borrowed mutably inside it. The removal used to sit after the
-        // state check, whose only exit closes the connection anyway.
         let pending_priority = self.pending_priority.remove(&sid);
         let priority;
         {
@@ -1855,11 +1849,6 @@ impl<R: Read, W: Write> Connection<R, W> {
         let mut saw_authority = false;
 
         for f in fields.iter() {
-            // RFC 9113 §8.2.1: NUL, LF or CR anywhere in a field value
-            // makes the message malformed — a stream error under
-            // §8.1.1, never a connection error. A value that is invalid
-            // only to a *byte class* (a control character such as 0x01)
-            // is caught by the same check.
             if !is_valid_field_value(f.value.as_bytes()) {
                 self.reject_malformed(
                     stream_id,
@@ -2055,8 +2044,6 @@ impl<R: Read, W: Write> Connection<R, W> {
         }
         if !self.streams.contains(&stream_id) {
             if self.recently_closed.iter().any(|&c| c == stream_id) {
-                // DATA already in flight when we sent CANCEL still consumed
-                // the peer's connection window (RFC 9113 §5.1).
                 self.conn_recv_window.consume(len);
                 self.release_connection_credit(len);
                 self.pending_frames.push_back(Frame::RstStream {
@@ -2067,8 +2054,6 @@ impl<R: Read, W: Write> Connection<R, W> {
             }
             return self.conn_error(ErrorCode::ProtocolError, "DATA on unknown stream");
         }
-        // RFC 9113 §6.1: padding is flow controlled too, so the window
-        // is spent on `data.len() + padding` while only `data` is body.
         self.conn_recv_window.consume(len);
         let bodyless = self
             .streams
@@ -2089,10 +2074,6 @@ impl<R: Read, W: Write> Connection<R, W> {
         {
             let s = self.stream_mut(stream_id)?;
             if !s.can_recv() {
-                // The peer sent DATA after its own END_STREAM (or after we
-                // reset it): a stream error, and the stream really has to
-                // close — leaving the record alive would let the
-                // application queue a response on a stream we just reset.
                 self.release_connection_credit(len);
                 self.stream_error(
                     stream_id,
@@ -2145,9 +2126,6 @@ impl<R: Read, W: Write> Connection<R, W> {
         if self.config.auto_release_credit {
             self.release_data(stream_id, len as usize);
         } else if padding != 0 || stream_blocked || self.conn_recv_window.available() == 0 {
-            // Padding never reaches the application. If the last available
-            // byte was just received, flush any earlier partial credit batch
-            // even when the application has no further reads scheduled.
             self.release_data(stream_id, padding);
         }
         if end_stream {
@@ -2169,13 +2147,6 @@ impl<R: Read, W: Write> Connection<R, W> {
         if let Err(e) = new_settings.apply(&entries) {
             return self.conn_error(ErrorCode::ProtocolError, &e.to_string());
         }
-        // RFC 9113 §6.5.2: a server MUST NOT *explicitly* set
-        // SETTINGS_ENABLE_PUSH to 1 — "if a server does include a value, it
-        // MUST be 0" — and a client MUST treat receipt of one as a
-        // connection error of type PROTOCOL_ERROR. The peer's *effective*
-        // value is 1 either way (that is the protocol default, and the
-        // merged settings start there), so the check has to look at what
-        // the frame actually carried.
         if self.config.client
             && entries
                 .iter()
@@ -2200,14 +2171,6 @@ impl<R: Read, W: Write> Connection<R, W> {
         let delta = new_settings.initial_window_size as i64 - self.peer.initial_window_size as i64;
         if delta != 0 {
             let ids: Vec<u32> = self.streams.iter().map(|s| s.id).collect();
-            // RFC 9113 §6.5.2: a change that would push *any* window past
-            // the maximum is a connection error of type FLOW_CONTROL_ERROR.
-            // The old `next < i64::MIN` test could never be true (the
-            // window never goes negative by more than its own value), so a
-            // peer could first raise a stream window to the 2^31-1 limit
-            // with WINDOW_UPDATE and then raise INITIAL_WINDOW_SIZE to add
-            // it a second time, after which every send exceeds what the
-            // peer thinks our window is.
             for id in &ids {
                 let window = self.streams.get(id).map(|s| s.send_window).unwrap_or(0);
                 if window.saturating_add(delta) > MAX_FLOW_WINDOW {
@@ -2261,12 +2224,6 @@ impl<R: Read, W: Write> Connection<R, W> {
             let s = match self.streams.get_mut(&stream_id) {
                 Some(s) => s,
                 None => {
-                    // RFC 9113 §5.1: WINDOW_UPDATE on an *idle* stream is a
-                    // connection error, on a closed one it is ignored. A
-                    // stream that was allocated (ours) or accepted (the
-                    // peer's) already existed, so only an id beyond that
-                    // range can be idle; the recently-closed ring covers
-                    // the rest.
                     let ever_opened = if self.config.client {
                         stream_id < self.streams.peek_client_id()
                     } else {
@@ -2773,8 +2730,7 @@ mod tests {
             .unwrap();
         conn.send_headers(sid, &request_prefix(), false).unwrap();
         conn.flush().unwrap();
-        // A single long-lived stream repeatedly consumes and replenishes
-        // credit, as a long upload or slow consumer does on the wire.
+
         for _ in 0..1000 {
             conn.conn_send_window = FlowWindow::new(65_535, MAX_FLOW_WINDOW);
             conn.streams.get_mut(&sid).unwrap().send_window = 65_535;
@@ -2900,8 +2856,6 @@ mod tests {
         );
         small_upload(&mut stalled);
         for _ in 0..4 {
-            // Refusals are absorbed: no error, no closed session, and no
-            // progress to report — the driver's idle logic stays honest.
             assert!(!stalled
                 .poll_available(64)
                 .expect("backpressure is not a connection error"));

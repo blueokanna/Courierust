@@ -47,7 +47,8 @@ fn xtime(b: u8) -> u8 {
 /// An AES key schedule for either AES-128 or AES-256.
 pub struct Aes {
     /// Round keys as 16-byte blocks.
-    round_keys: alloc::vec::Vec<[u8; 16]>,
+    round_keys: [[u8; 16]; 15],
+    rounds: usize,
     /// Whether the CPU can run the rounds in hardware. Probed once per
     /// key (std caches the CPUID result).
     #[cfg(target_arch = "x86_64")]
@@ -62,14 +63,12 @@ impl Aes {
             32 => 8,
             _ => return None,
         };
-        let nr = nk + 6; // 10 for 128, 14 for 256
-        let mut w: alloc::vec::Vec<[u8; 4]> = alloc::vec::Vec::with_capacity(nk * (nr + 1));
-        for i in 0..nk {
-            let mut word = [0u8; 4];
-            word.copy_from_slice(&key[i * 4..i * 4 + 4]);
-            w.push(word);
+        let nr = nk + 6;
+        let mut w = [[0u8; 4]; 60];
+        for (word, key_bytes) in w[..nk].iter_mut().zip(key.chunks_exact(4)) {
+            word.copy_from_slice(key_bytes);
         }
-        for i in nk..nk * (nr + 1) {
+        for i in nk..4 * (nr + 1) {
             let mut temp = w[i - 1];
             if i % nk == 0 {
                 temp = [
@@ -78,7 +77,7 @@ impl Aes {
                     SBOX[temp[3] as usize],
                     SBOX[temp[0] as usize],
                 ];
-                temp[0] ^= RCON[(i / nk - 1) % RCON.len()];
+                temp[0] ^= RCON[i / nk - 1];
             } else if nk > 6 && i % nk == 4 {
                 temp = [
                     SBOX[temp[0] as usize],
@@ -88,23 +87,22 @@ impl Aes {
                 ];
             }
             let prev = w[i - nk];
-            w.push([
+            w[i] = [
                 prev[0] ^ temp[0],
                 prev[1] ^ temp[1],
                 prev[2] ^ temp[2],
                 prev[3] ^ temp[3],
-            ]);
+            ];
         }
-        let mut round_keys = alloc::vec::Vec::with_capacity(nr + 1);
-        for r in 0..=nr {
-            let mut block = [0u8; 16];
-            for j in 0..4 {
-                block[j * 4..j * 4 + 4].copy_from_slice(&w[r * 4 + j]);
+        let mut round_keys = [[0u8; 16]; 15];
+        for (block, words) in round_keys[..=nr].iter_mut().zip(w.chunks_exact(4)) {
+            for (bytes, word) in block.chunks_exact_mut(4).zip(words) {
+                bytes.copy_from_slice(word);
             }
-            round_keys.push(block);
         }
         Some(Self {
             round_keys,
+            rounds: nr,
             #[cfg(target_arch = "x86_64")]
             hw: hardware::available(),
         })
@@ -117,7 +115,20 @@ impl Aes {
             self.encrypt_block_hardware(block);
             return;
         }
-        encrypt_block_software(&self.round_keys, block);
+        encrypt_block_software(self.keys(), block);
+    }
+
+    /// Encrypt four independent counter blocks with the same round keys.
+    #[allow(unsafe_code)]
+    pub(super) fn encrypt_four(&self, blocks: &mut [[u8; 16]; 4]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.hw {
+            unsafe { hardware::encrypt_four(self.keys(), blocks) };
+            return;
+        }
+        for block in blocks {
+            encrypt_block_software(self.keys(), block);
+        }
     }
 
     /// The AES-NI path. Kept in its own method so the crate's
@@ -126,14 +137,16 @@ impl Aes {
     #[cfg(target_arch = "x86_64")]
     #[allow(unsafe_code)]
     fn encrypt_block_hardware(&self, block: &mut [u8; 16]) {
-        // SAFETY: `self.hw` is only ever set from
-        // `is_x86_feature_detected!("aes")`.
-        unsafe { hardware::encrypt_block(&self.round_keys, block) };
+        unsafe { hardware::encrypt_block(self.keys(), block) };
     }
 
     /// Number of rounds (10 for AES-128, 14 for AES-256).
     pub fn rounds(&self) -> usize {
-        self.round_keys.len() - 1
+        self.rounds
+    }
+
+    fn keys(&self) -> &[[u8; 16]] {
+        &self.round_keys[..=self.rounds]
     }
 }
 
@@ -163,9 +176,6 @@ fn encrypt_block_software(round_keys: &[[u8; 16]], block: &mut [u8; 16]) {
 /// AES-NI: the same rounds, executed by the CPU (see the module docs).
 #[cfg(target_arch = "x86_64")]
 mod hardware {
-    // Scoped to this module: the intrinsics are the only unsafe code in
-    // the file, and the `#[target_feature]` contract is checked by
-    // `available()` before every call.
     #![allow(unsafe_code)]
 
     use core::arch::x86_64::{
@@ -195,6 +205,25 @@ mod hardware {
         }
         state = _mm_aesenclast_si128(state, load(&round_keys[round_keys.len() - 1]));
         _mm_storeu_si128(block.as_mut_ptr().cast::<__m128i>(), state);
+    }
+
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn encrypt_four(round_keys: &[[u8; 16]], blocks: &mut [[u8; 16]; 4]) {
+        let load = |bytes: &[u8; 16]| _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>());
+        let (first, rest) = round_keys.split_first().expect("AES key schedule");
+        let (last, middle) = rest.split_last().expect("AES key schedule");
+        let first = load(first);
+        let mut states = blocks
+            .each_ref()
+            .map(|block| _mm_xor_si128(load(block), first));
+        for key in middle {
+            let key = load(key);
+            states = states.map(|state| _mm_aesenc_si128(state, key));
+        }
+        let last = load(last);
+        for (block, state) in blocks.iter_mut().zip(states) {
+            _mm_storeu_si128(block.as_mut_ptr().cast(), _mm_aesenclast_si128(state, last));
+        }
     }
 }
 
@@ -244,7 +273,6 @@ mod tests {
 
     #[test]
     fn aes128_fips197_vector() {
-        // FIPS 197 Appendix C.1: AES-128 encrypt.
         let key = [
             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
             0x0e, 0x0f,
@@ -365,7 +393,7 @@ mod tests {
                     *b = next();
                 }
                 let mut software = block;
-                encrypt_block_software(&aes.round_keys, &mut software);
+                encrypt_block_software(aes.keys(), &mut software);
                 let mut selected = block;
                 aes.encrypt_block(&mut selected);
                 assert_eq!(

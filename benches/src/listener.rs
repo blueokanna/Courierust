@@ -31,6 +31,21 @@ impl Peer {
     where
         F: Fn(&str, bytes::Bytes) -> bytes::Bytes + Clone + Send + Sync + 'static,
     {
+        Self::hyper_peer(http2, None, respond)
+    }
+
+    /// Use a real HTTP/2 SETTINGS limit on all connections to a Hyper peer.
+    pub fn hyper_with_stream_limit<F>(max_streams: u32, respond: F) -> Self
+    where
+        F: Fn(&str, bytes::Bytes) -> bytes::Bytes + Clone + Send + Sync + 'static,
+    {
+        Self::hyper_peer(true, Some(max_streams), respond)
+    }
+
+    fn hyper_peer<F>(http2: bool, max_streams: Option<u32>, respond: F) -> Self
+    where
+        F: Fn(&str, bytes::Bytes) -> bytes::Bytes + Clone + Send + Sync + 'static,
+    {
         use http_body_util::{BodyExt, Full};
         use hyper::body::Incoming;
         use hyper::service::service_fn;
@@ -66,11 +81,14 @@ impl Peer {
                         }
                     });
                     let builder = Builder::new(TokioExecutor::new());
-                    let builder = if http2 {
+                    let mut builder = if http2 {
                         builder.http2_only()
                     } else {
                         builder.http1_only()
                     };
+                    if let Some(limit) = max_streams {
+                        builder.http2().max_concurrent_streams(limit);
+                    }
                     tokio::spawn(async move {
                         let _ = builder
                             .serve_connection(TokioIo::new(stream), service)

@@ -45,7 +45,7 @@ Use `courierust_body::channel()` for a streaming response whose producer can wak
 
 Attach `ServerConfig::stats` to observe connections, streams and wakeups. `connections_accepted` includes TCP accepts rejected by the limit and admitted QUIC connections. `connections_active` counts admitted connections until release. Sharing a `Stats` instance aggregates counts while each listener enforces its own limit.
 
-Set `COURIERUST_H1_TRACE=1` before startup for `H1SEG` lines on standard error. The event path reports registration (`accept_us`), worker pickup (`fresh_wait_us`, `handoff_us`), and per-batch dispatch, parsing, handler, serialization and write times in microseconds. `reqs` gives the number of requests in the batch.
+Set `COURIERUST_H1_TRACE=1` before startup to log one `H1SEG` record for each completed handler response. Intervals in nanoseconds cover the first read or buffered input through parsing, entry into the handler, handler execution, response construction and the final write. For a streaming response, `write_ns` includes waits for the producer and socket. The event driver reports `worker_queue_ns` for the dispatch that reached the handler. The blocking driver reports `na` for that field.
 
 ## Background server
 

@@ -525,6 +525,20 @@ pub fn write_response_head(
     version: Version,
     headers: &HeaderMap,
 ) -> Result<()> {
+    write_response_fields(
+        out,
+        status,
+        version,
+        headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())),
+    )
+}
+
+pub(crate) fn write_response_fields<'a>(
+    out: &mut Vec<u8>,
+    status: StatusCode,
+    version: Version,
+    fields: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<()> {
     out.extend_from_slice(version.wire_str().as_bytes());
     out.push(b' ');
     let code = IToA::new(status.as_u16() as usize);
@@ -534,7 +548,7 @@ pub fn write_response_head(
         out.extend_from_slice(reason.as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    write_headers(out, headers)
+    write_fields(out, fields)
 }
 
 /// Serialize header fields (validated) into `out`.

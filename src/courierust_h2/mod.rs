@@ -14,3 +14,7 @@ pub mod frame;
 pub mod priority;
 pub mod settings;
 pub mod stream;
+
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub mod trace;
