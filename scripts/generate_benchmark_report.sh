@@ -409,12 +409,12 @@ write_tlsinterop_table() {
     local role peer tls proto status detail
 
     if [[ -z "$lines" ]]; then
-        printf '| _No TLS interop evidence captured_ | | | | | |\n'
+        printf 'No TLS interop evidence captured.\n'
         return
     fi
 
-    printf '| Direction | Peer | TLS | Protocol | Status | Detail |\n'
-    printf '| --- | --- | --- | --- | --- | --- |\n'
+    printf '| Courierust role | Peer | TLS | Protocol | Cipher constraint | Status | Detail |\n'
+    printf '| --- | --- | --- | --- | --- | --- | --- |\n'
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         # Only run rows carry a status; binary/suite markers are skipped.
@@ -440,7 +440,7 @@ write_tlsinterop_table() {
                 fi
             fi
         fi
-        printf '| %s | %s | %s | %s | %s | %s |\n' "$role" "$peer" "$tls" "$proto" "$status" "$detail"
+        printf '| %s | %s | %s | %s | %s | %s | %s |\n' "$role" "$peer" "$tls" "$proto" "$(result_field "$line" cipher)" "$status" "$detail"
     done <<< "$lines"
 }
 
@@ -576,7 +576,72 @@ write_protocol_comparison() {
     ' "$file"
 }
 
+write_unary_phases() {
+    local file=$1
+    if [[ ! -s "$file" ]]; then
+        printf 'No unary phase samples were captured.\n'
+        return
+    fi
+    awk -F '\\|' '
+        /^GRPC_UNARY_PHASE\|/ {
+            if (!rows++) {
+                print "| Client | Server | Payload (B) | Repeat | Phase | Calls | Warmup | P50 (µs) | P99 (µs) | Mean (µs) | Status |"
+                print "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |"
+            }
+            delete fields
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                fields[kv[1]] = kv[2]
+            }
+            printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", fields["client"], fields["server"], fields["bytes"], fields["repetition"], fields["phase"], fields["requests"], fields["warmup"], fields["p50_us"], fields["p99_us"], fields["mean_us"], fields["status"]
+        }
+        END { if (!rows) print "No unary phase samples were captured." }
+    ' "$file"
+}
+
+write_unary_trace() {
+    local file=$1
+    if [[ ! -s "$file" || ${BENCHMARK_GRPC_UNARY_TIMINGS_EXIT:-0} != 0 || ${BENCHMARK_GRPC_UNARY_TRACE_EXIT:-0} != 0 ]]; then
+        printf 'The unary trace is missing or a check failed. See the raw logs.\n'
+        return
+    fi
+    awk -F '\\|' '
+        function observe(size, name, value, key) {
+            key = size SUBSEP name
+            if (!(key in low) || value < low[key]) low[key] = value
+            if (!(key in high) || value > high[key]) high[key] = value
+        }
+        function span(size, name, key) {
+            key = size SUBSEP name
+            return low[key] == high[key] ? low[key] : low[key] "–" high[key]
+        }
+        /^GRPC_UNARY_TIMING\|/ {
+            delete fields
+            for (i = 2; i <= NF; i++) {
+                split($i, kv, "=")
+                fields[kv[1]] = kv[2] + 0
+            }
+            size = fields["bytes"]
+            if (!calls[size]++) order[++sizes] = size
+            for (name in fields) observe(size, name, fields[name])
+            if (fields["updates_between_writes"]) updates[size]++
+        }
+        END {
+            if (!sizes) { print "No unary trace rows were captured."; exit }
+            print "| Payload (B) | Framed (B) | Calls | Request DATA | Response DATA | Write batches | Calls with updates between writes | Allocations | Requested (B) |"
+            print "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            for (i = 1; i <= sizes; i++) {
+                s = order[i]
+                printf "| %d | %s | %d | %s | %s | %s | %d | %s | %s |\n", s, span(s,"framed"), calls[s], span(s,"request_frames"), span(s,"response_frames"), span(s,"write_batches"), updates[s]+0, span(s,"body_alloc_calls"), span(s,"body_requested_bytes")
+            }
+        }
+    ' "$file"
+}
+
 grpc_log=${BENCHMARK_GRPC_LOG:-grpc.log}
+grpc_unary_log=${BENCHMARK_GRPC_UNARY_LOG:-grpc-unary.log}
+grpc_unary_phases_log=${BENCHMARK_GRPC_UNARY_PHASES_LOG:-grpc-unary-phases.log}
+grpc_unary_timings_log=${BENCHMARK_GRPC_UNARY_TIMINGS_LOG:-grpc-unary-timings.log}
 tls_compare_log=${BENCHMARK_TLS_COMPARE_LOG:-tls.log}
 ws_log=${BENCHMARK_WS_LOG:-ws.log}
 environment_log=${BENCHMARK_ENVIRONMENT_LOG:-benchmark-environment.log}
@@ -637,6 +702,10 @@ complexity_memory=$(extract_lines '^MEMORY\|' "$complexity_log")
     printf -- '- HTTP/2 capacity sweep (`h2-capacity.log`) exit status `%s`.\n' "${BENCHMARK_H2_CAPACITY_EXIT:-not-recorded}"
     printf -- '- gRPC trace (`grpc-trace.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_TRACE_EXIT:-not-recorded}"
     printf -- '- gRPC message timings (`grpc-timings.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_TIMINGS_EXIT:-not-recorded}"
+    printf -- '- gRPC unary boundary scan (`grpc-unary.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_UNARY_EXIT:-not-recorded}"
+    printf -- '- gRPC unary handler timestamps (`grpc-unary-phases.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_UNARY_PHASES_EXIT:-not-recorded}"
+    printf -- '- gRPC unary trace (`grpc-unary-trace.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_UNARY_TRACE_EXIT:-not-recorded}"
+    printf -- '- gRPC unary frame and timing checks (`grpc-unary-timings.log`) exit status `%s`.\n' "${BENCHMARK_GRPC_UNARY_TIMINGS_EXIT:-not-recorded}"
     printf -- '- HTTP/3 loopback smoke test (`h3-network.log`) exit status `%s`.\n' "${BENCHMARK_H3_NETWORK_SMOKE_EXIT:-not-recorded}"
     if [[ -n "${GITHUB_SERVER_URL:-}" && -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_RUN_ID:-}" ]]; then
         printf -- '- Workflow run: [%s](%s/%s/actions/runs/%s)\n' "$run_id" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
@@ -663,7 +732,7 @@ complexity_memory=$(extract_lines '^MEMORY\|' "$complexity_log")
     printf '%s\n' '- Change one implementation at a time: compare clients against the same server, or servers with the same client. Keep protocol, payload, concurrency and security policy fixed. Do not compute ratios across protocols.'
     printf '%s\n' '- Pool limits have different meanings: reqwest pool_max_idle_per_host caps idle connections; Courierust max_connections_per_host caps active connections. Equal numeric limits do not make concurrent connection policies equivalent. Runtime and pool costs are included; this report does not attribute them without profiling.'
     printf '%s\n' '- Large H3 tail ratios warrant repeat measurements and profiling. Reactor scheduling, packet queues, congestion control and runner load are possible causes; a single run cannot identify the cause or establish a general H3-versus-H2 ranking.'
-    printf '%s\n' '- The H1 server is built for event-driven protection (incomplete headers, idle keep-alive, slow senders); hyper is a mature async architecture. A short-request microbenchmark cannot dismiss the scheduling value — the concurrency/slow-connection rows measure production usability and resource isolation.'
+    printf '%s\n' '- For HTTP/1.1 server latency, pair `layer=server` rows with reqwest fixed. For client latency, pair `layer=client` rows with Hyper fixed. Check idle heap, slow senders and header timeouts separately.'
     printf '%s\n' '- H3 connection reuse plus cross-implementation interop (quinn+h3 → Courierust server) is stronger evidence than Courierust-to-Courierust.'
 
     printf '\n%s\n\n' '## Throughput'
@@ -674,6 +743,29 @@ complexity_memory=$(extract_lines '^MEMORY\|' "$complexity_log")
     write_compare_table "$compare_results"
     printf '\n%s\n\n' '## gRPC: Courierust / tonic'
     write_protocol_comparison "$grpc_log"
+    if [[ -n ${BENCHMARK_GRPC_UNARY_EXIT:-} || -s "$grpc_unary_log" ]]; then
+        printf '\n%s\n\n' '### Unary payload boundaries against tonic'
+        printf '%s\n\n' 'These timings exclude tracing. A 65,536-byte payload occupies 65,545 DATA bytes after framing. The separate `grpc-unary-timings.log` artifact counts completed write batches, inbound window updates and caller allocations during message assembly.'
+        if [[ ${BENCHMARK_GRPC_UNARY_EXIT:-0} == 0 ]]; then
+            write_protocol_comparison "$grpc_unary_log"
+        else
+            printf 'The unary scan failed. See the raw logs for partial results.\n'
+        fi
+    fi
+    if [[ -n ${BENCHMARK_GRPC_UNARY_PHASES_EXIT:-} || -s "$grpc_unary_phases_log" ]]; then
+        printf '\n%s\n\n' '### Unary calls split at the tonic handler'
+        printf '%s\n\n' 'This separate run timestamps each call after tonic decodes the request. `to_handler` includes client preparation and request delivery. `from_handler` includes the reply, client decoding and validation. Both phases include scheduling. Read the measured `total` percentile directly because phase percentiles cannot be added.'
+        if [[ ${BENCHMARK_GRPC_UNARY_PHASES_EXIT:-0} == 0 ]]; then
+            write_unary_phases "$grpc_unary_phases_log"
+        else
+            printf 'The handler timing run failed. See the raw logs for partial results.\n'
+        fi
+    fi
+    if [[ -n ${BENCHMARK_GRPC_UNARY_TIMINGS_EXIT:-} || -s "$grpc_unary_timings_log" ]]; then
+        printf '\n%s\n\n' '### Courierust unary frames and response assembly'
+        printf '%s\n\n' 'Ranges show the minimum and maximum per call in a separate trace. Allocation counts cover the caller thread while assembling the first response message. They exclude protobuf decoding and the HTTP/2 driver. A window update between completed writes alone does not establish a stall.'
+        write_unary_trace "$grpc_unary_timings_log"
+    fi
     printf '\n%s\n\n' '## TLS: Courierust / rustls (aws-lc-rs)'
     write_protocol_comparison "$tls_compare_log"
     printf '\n%s\n\n' '## WebSocket: Courierust / tungstenite / tokio-tungstenite'

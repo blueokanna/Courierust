@@ -138,7 +138,12 @@ foreach ($suite in $suites) {
     $process.StartInfo.EnvironmentVariables['WS_BENCH_SECTION'] = 'compare'
     $process.StartInfo.EnvironmentVariables['GRPC_SERVER_NODELAY'] = '1'
     $process.StartInfo.EnvironmentVariables['BENCH_TLS_DIAGNOSTICS'] = '0'
-    foreach ($variable in @('H3_SWEEP', 'H3_SWEEP_CHILD', 'H3_SCENARIOS')) {
+    # Keep diagnostic modes out of the normal comparison matrix, including
+    # when a previous trace left its environment variables in this shell.
+    foreach ($variable in @('H3_SWEEP', 'H3_SWEEP_CHILD', 'H3_SCENARIOS',
+            'BENCH_H1_ONLY', 'BENCH_H1_TRACE_CASES', 'COURIERUST_H1_TRACE',
+            'BENCH_H2_CAPACITY_SWEEP', 'COURIERUST_H2_DATA_TRACE',
+            'BENCH_GRPC_UNARY_SCAN', 'BENCH_GRPC_UNARY_PHASES', 'BENCH_GRPC_TRACE')) {
         $process.StartInfo.EnvironmentVariables.Remove($variable)
     }
     Write-Output "Running $suite ..."

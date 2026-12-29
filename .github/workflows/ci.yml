@@ -188,6 +188,8 @@ jobs:
         run: cargo clippy --manifest-path benches/Cargo.toml --locked --workspace --all-targets -- -D warnings
       - name: Benchmark measurement regressions
         run: cargo test --manifest-path benches/Cargo.toml --locked --lib
+      - name: Check gRPC trace validation
+        run: python3 scripts/test_grpc_message_timings.py
       - name: Benchmark aggregation regressions
         shell: pwsh
         run: ./scripts/test_protocol_summary.ps1

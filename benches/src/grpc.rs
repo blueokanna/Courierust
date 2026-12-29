@@ -11,9 +11,13 @@ use courierust_benchmark::metrics::{
 };
 use prost::Message;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
 use tonic::{Request, Response, Status};
+
+mod thread_allocations;
 
 mod wire {
     tonic::include_proto!("courierust.benchmark");
@@ -66,8 +70,11 @@ impl grpc::codec::DecodeMessage for Payload {
 
 type Replies = Pin<Box<dyn Stream<Item = Result<Payload, Status>> + Send>>;
 
-#[derive(Default)]
-struct TonicEcho;
+struct TonicEcho {
+    // Only enabled for sequential diagnostics. Both clients call this same
+    // handler, after the server has decoded the complete request.
+    receipt: Option<Arc<AtomicU64>>,
+}
 
 fn trace_enabled() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -90,7 +97,11 @@ fn trace_message(event: &str, sequence: u32, bytes: usize) {
 #[tonic::async_trait]
 impl Echo for TonicEcho {
     async fn unary(&self, request: Request<Payload>) -> Result<Response<Payload>, Status> {
+        if let Some(receipt) = &self.receipt {
+            receipt.store(timestamp_ns() as u64, Ordering::Release);
+        }
         let message = request.into_inner();
+        trace_message("unary_received", message.sequence, message.data.len());
         if message.sequence == u32::MAX {
             return Err(Status::invalid_argument("rejected"));
         }
@@ -374,6 +385,75 @@ fn courierust_client(address: std::net::SocketAddr) -> GrpcClient {
     .unwrap()
 }
 
+// Payload.sequence is zero and is omitted by prost. Include the field tag,
+// varint length and five-byte gRPC envelope when straddling H2 boundaries.
+const UNARY_SIZES: &[usize] = &[
+    1024, 16_376, 16_377, 32_759, 49_143, 65_526, 65_527, 65_536, 98_304,
+];
+
+fn trace_unary(client: &GrpcClient, size: usize, repetitions: usize) {
+    let method = format!("{PREFIX}Unary");
+    let message = payload(size, 0);
+    courierust_rpc(client, "Unary", &message);
+    for round in 1..=repetitions {
+        let start = timestamp_ns();
+        let body = Bytes::from(message.encode_to_vec());
+        let framed = body.len() + 5;
+        let encoded = timestamp_ns();
+        let mut stream = client.call_stream(&method, body).expect("unary head");
+        let head = timestamp_ns();
+        let (raw, body_alloc) =
+            thread_allocations::measure(|| stream.next_message().unwrap().expect("unary response"));
+        let received = timestamp_ns();
+        assert!(stream.next_message().expect("final gRPC status").is_none());
+        let status = timestamp_ns();
+        let decoded = Payload::decode(&*raw).unwrap();
+        let end = timestamp_ns();
+        verify(decoded, &message, 0);
+        eprintln!("GRPC_UNARY|bytes={size}|framed={framed}|round={round}|start_ns={start}|encoded_ns={encoded}|head_ns={head}|received_ns={received}|status_ns={status}|decoded_ns={end}|body_alloc_calls={}|body_requested_bytes={}", body_alloc.calls, body_alloc.requested_bytes);
+    }
+}
+
+/// Split the ordinary validated RPC at one shared peer timestamp. Keep all
+/// logging outside the measured calls and never add marginal percentiles.
+fn unary_phases(
+    receipt: &AtomicU64,
+    case: Comparison<'_>,
+    requests: usize,
+    mut operation: impl FnMut(),
+) {
+    use courierust_benchmark::metrics::Timing;
+
+    assert!((1..=MAX_SAMPLES).contains(&requests));
+    for _ in 0..case.warmup {
+        operation();
+    }
+    let mut samples = Vec::with_capacity(requests);
+    for _ in 0..requests {
+        receipt.store(u64::MAX, Ordering::Relaxed);
+        let start = timestamp_ns() as u64;
+        operation();
+        let end = timestamp_ns() as u64;
+        let peer = receipt.load(Ordering::Acquire);
+        assert!((start..=end).contains(&peer), "missing tonic receipt");
+        samples.push([peer - start, end - peer, end - start]);
+    }
+    for (index, phase) in ["to_handler", "from_handler", "total"].iter().enumerate() {
+        let mut timing = Timing {
+            elapsed: Duration::ZERO,
+            requests,
+            samples: samples
+                .iter()
+                .map(|s| Duration::from_nanos(s[index]))
+                .collect(),
+        };
+        timing.sort_samples();
+        println!("GRPC_UNARY_PHASE|client={}|server=tonic|bytes={}|repetition={}|phase={phase}|requests={requests}|warmup={}|p50_us={:.2}|p99_us={:.2}|mean_us={:.2}|status=ok",
+            case.client, case.bytes, case.repetition, case.warmup,
+            timing.percentile_us(0.50).unwrap(), timing.percentile_us(0.99).unwrap(), timing.mean_us().unwrap());
+    }
+}
+
 fn main() {
     let workload = stream_workload();
     let messages = workload.messages;
@@ -381,11 +461,34 @@ fn main() {
     let measurement = Measurement::from_env(requests);
     let repetitions = setting("BENCH_REPETITIONS", 4);
     let warmup = setting("BENCH_WARMUP", 4);
-    let filter = CaseFilter::from_env(
-        &["Unary", "ServerStream", "ClientStream", "Bidi"],
-        &[1024, 64 * 1024],
-        &["tonic", "courierust"],
-    );
+    let receipt = match std::env::var("BENCH_GRPC_UNARY_PHASES").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => None,
+        Ok("1") => {
+            assert!(
+                !trace_enabled() && std::env::var("COURIERUST_H2_DATA_TRACE").as_deref() != Ok("1"),
+                "run unary phases separately from frame tracing"
+            );
+            Some(Arc::new(AtomicU64::new(u64::MAX)))
+        }
+        _ => panic!("BENCH_GRPC_UNARY_PHASES must be 0 or 1"),
+    };
+    let scan = match std::env::var("BENCH_GRPC_UNARY_SCAN").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => panic!("BENCH_GRPC_UNARY_SCAN must be 0 or 1"),
+    };
+    let sizes: &[usize] = if scan { UNARY_SIZES } else { &[1024, 65536] };
+    let cases: &[&str] = if scan || receipt.is_some() {
+        &["Unary"]
+    } else {
+        &["Unary", "ServerStream", "ClientStream", "Bidi"]
+    };
+    let servers: &[&str] = if scan || receipt.is_some() {
+        &["tonic"]
+    } else {
+        &["tonic", "courierust"]
+    };
+    let filter = CaseFilter::from_env(cases, sizes, servers);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -408,9 +511,12 @@ fn main() {
         })
     });
     let (stop, stopped) = tokio::sync::oneshot::channel();
+    let echo = TonicEcho {
+        receipt: receipt.clone(),
+    };
     let tonic_server = runtime.spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(EchoServer::new(TonicEcho))
+            .add_service(EchoServer::new(echo))
             .serve_with_incoming_shutdown(incoming, async {
                 let _ = stopped.await;
             })
@@ -423,19 +529,27 @@ fn main() {
             Ok("1")
         );
         let client = courierust_client(tonic_address);
-        let message = payload(1024, 0);
-        courierust_rpc(&client, "Unary", &message);
-        for shape in ["ClientStream", "Bidi"] {
-            for round in 1..=repetitions {
-                eprintln!(
+        if scan {
+            for &size in sizes {
+                if filter.includes("Unary", size, "tonic") {
+                    trace_unary(&client, size, repetitions);
+                }
+            }
+        } else {
+            let message = payload(1024, 0);
+            courierust_rpc(&client, "Unary", &message);
+            for shape in ["ClientStream", "Bidi"] {
+                for round in 1..=repetitions {
+                    eprintln!(
                     "GRPC_CALL|event=start|case={shape}|round={round}|messages={messages}|ns={}",
                     timestamp_ns()
                 );
-                courierust_rpc(&client, shape, &message);
-                eprintln!(
-                    "GRPC_CALL|event=final_status|case={shape}|round={round}|status=ok|ns={}",
-                    timestamp_ns()
-                );
+                    courierust_rpc(&client, shape, &message);
+                    eprintln!(
+                        "GRPC_CALL|event=final_status|case={shape}|round={round}|status=ok|ns={}",
+                        timestamp_ns()
+                    );
+                }
             }
         }
         drop(client);
@@ -462,6 +576,9 @@ fn main() {
         peers.reverse();
     }
     for (server_name, address) in peers {
+        if !servers.contains(&server_name) {
+            continue;
+        }
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
             .unwrap()
             .tcp_nodelay(true)
@@ -506,7 +623,7 @@ fn main() {
         );
         println!("INTEROP|case=grpc_status_both_clients_to_{server_name}|ok");
 
-        for size in [1024, 64 * 1024] {
+        for &size in sizes {
             let message = payload(size, 0);
             for shape in ["Unary", "ServerStream", "ClientStream", "Bidi"] {
                 if !filter.includes(shape, size, server_name) {
@@ -525,24 +642,24 @@ fn main() {
                                 runtime.block_on(tonic_rpc(&mut tonic_client, shape, &message));
                             }
                         };
-                        measure_comparison(
-                            Comparison {
-                                protocol: "grpc-h2",
-                                case: shape,
-                                client: if ours { "courierust" } else { "tonic" },
-                                server: server_name,
-                                mode: "reuse",
-                                bytes: size,
-                                workers: 1,
-                                repetition: repetition + 1,
-                                warmup,
-                                stream_messages: messages as usize,
-                                read_delay_ms: workload.read_delay.as_millis() as u64,
-                            },
-                            measurement,
-                            MAX_SAMPLES,
-                            operation,
-                        );
+                        let case = Comparison {
+                            protocol: "grpc-h2",
+                            case: shape,
+                            client: if ours { "courierust" } else { "tonic" },
+                            server: server_name,
+                            mode: "reuse",
+                            bytes: size,
+                            workers: 1,
+                            repetition: repetition + 1,
+                            warmup,
+                            stream_messages: messages as usize,
+                            read_delay_ms: workload.read_delay.as_millis() as u64,
+                        };
+                        if let Some(receipt) = &receipt {
+                            unary_phases(receipt, case, requests, operation);
+                        } else {
+                            measure_comparison(case, measurement, MAX_SAMPLES, operation);
+                        }
                     }
                 }
             }

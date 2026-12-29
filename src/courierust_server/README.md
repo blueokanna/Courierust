@@ -41,6 +41,10 @@ Client certificate authentication requires TLS 1.3 over TCP. Set `min_version` t
 
 The TCP reactor uses Winsock `WSAPoll` or POSIX `poll`. A loopback socket pair carries wakeups for accepted connections, worker completions and shutdown. The reactor unregisters sockets before closing or transferring them. A failed wait increments `Stats::event_wait_errors` and triggers a rebuild of the wait set. The reactor backs off after 64 consecutive failures.
 
+Each ready batch wakes one worker waiting on a shared queue. Workers publish their results before signalling the reactor, so one wakeup can cover several completions. With no client sockets registered, the reactor waits on the control channel directly. A keep-alive connection processes any pipelined input before returning to the poller. The next header deadline still applies while it waits.
+
+The cleartext HTTP/1.1 parser allocates its input buffer on demand and reuses line storage. For a `Body::Bytes` response larger than 4 KiB, the worker submits the header and body with a vectored write and retains the unsent suffix across short writes. This keeps a large response out of the connection’s reusable header buffer. `HEAD` sends only the header.
+
 Use `courierust_body::channel()` for a streaming response whose producer can wake the event loop. A raw `Body::Channel` without wake support is polled at intervals increasing from 1 to 16 ms. `Connection: close` takes effect after the response body finishes.
 
 Attach `ServerConfig::stats` to observe connections, streams and wakeups. `connections_accepted` includes TCP accepts rejected by the limit and admitted QUIC connections. `connections_active` counts admitted connections until release. Sharing a `Stats` instance aggregates counts while each listener enforces its own limit.

@@ -6,7 +6,7 @@
 
 | 传输方式 | 密钥交换 | 记录或数据包保护 | 应用协议 |
 |---|---|---|---|
-| TCP 与 TLS 1.2 | secp256r1 上的 ECDHE，使用 RSA 或 ECDSA 认证 | AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305 | HTTP/1.1、HTTP/2 |
+| TCP 与 TLS 1.2 | 使用 P-256 的 ECDHE，客户端也支持 X25519，使用 RSA 或 ECDSA 认证 | AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305 | HTTP/1.1、HTTP/2 |
 | TCP 与 TLS 1.3 | X25519 | AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305 | HTTP/1.1、HTTP/2 |
 | QUIC v1 与 TLS 1.3 | X25519 | RFC 9001 规定的 QUIC 数据包保护 | HTTP/3 |
 
@@ -14,7 +14,19 @@ HTTP/2 通过 TLS 传输时必须协商 ALPN `h2`。HTTP/1.1 客户端应设置 
 
 TCP 默认允许 TLS 1.2 和 TLS 1.3。如需强制使用 TLS 1.3，将 `min_version` 和 `max_version` 均设为 `TlsVersion::Tls13`。TCP 协议栈检查 RFC 8446 §4.1.3 规定的降级标记。TCP 握手的 I/O 超时默认为 10 秒，解密后的握手缓冲区上限为 16 MiB。
 
-TLS 1.2 和 TLS 1.3 在发送缓冲区内加密 AES-GCM 载荷，并在认证标签验证成功后于接收缓冲区内解密。AES 轮密钥使用固定大小的存储。在 x86-64 上，运行时根据 CPU 特性为 AES 轮函数选用 AES-NI，为 GHASH 选用 PCLMULQDQ，并提供可移植实现作为回退。
+首个 ClientHello 使用记录版本 `0x0301`。服务端发送 ServerHello 和 HelloRetryRequest 时使用 `0x0303`。TLS 1.2 客户端通过空的 `renegotiation_info` 扩展或 `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` 发送信号时，服务端会在首次 ServerHello 中返回空扩展。服务端不支持重新协商。两个版本均拒绝握手结束后的 ChangeCipherSpec。
+
+## 记录处理与实现限制
+
+TCP 应用数据按每条最多 16,384 字节明文切分。可复用发送缓冲区容纳四条完整记录，包括记录头、显式 nonce 和认证标签。AES-GCM 直接在此缓冲区内加密，接收时逐条验证标签后再原地解密。传输层发生短写时可能需要多次调用。加密应用数据写入失败会关闭流。
+
+`Read` 交付一条记录的最后一个字节后，下一条记录可以复用其存储。接收方先校验密文长度，再预留空间。读取超时会保留已收到的部分密文，并与可交付的明文隔离。直接调用 `read_record()` 时，返回缓冲区的所有权交给调用方。
+
+TLS 1.2 的 AES-GCM 将发送序号用作八字节显式 nonce，读取时使用对端发送的显式 nonce（[RFC 5288 §3](https://www.rfc-editor.org/rfc/rfc5288#section-3)）。TLS 1.2 的 ChaCha20-Poly1305 将 12 字节 IV 与序号组合，记录中不携带显式 nonce（[RFC 7905 §2](https://www.rfc-editor.org/rfc/rfc7905#section-2)）。
+
+在支持 AES-NI 的 x86-64 处理器上，AES 一次处理四个计数器块。GHASH 在可用时使用 PCLMULQDQ，同时支持 SSSE3 且密文至少为 128 字节时，每四块合并约减一次。其他处理器可使用便携实现。ECDSA 验签对公开输入执行双标量乘法，签名和 P-256 ECDHE 保留固定长度的阶梯算法。
+
+AES 软件轮函数和密钥扩展使用 S 盒查表。硬件加速和互操作测试通过不能证明整个协议栈具有常数时间特性。有侧信道防护要求的部署需要独立审查。
 
 ## 信任锚与证书验证
 

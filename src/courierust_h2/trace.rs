@@ -1,6 +1,6 @@
 //! Optional transport-write timestamps for HTTP/2 diagnostics.
 
-use super::frame::{decode_header, CLIENT_PREFACE, FRAME_HEADER_LEN};
+use super::frame::{decode_header, Frame, CLIENT_PREFACE, FRAME_HEADER_LEN};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -88,5 +88,27 @@ impl DataWrites {
                 self.id, frame.stream, frame.bytes, frame.end_stream,
             );
         }
+    }
+
+    pub(super) fn received(&self, frame: &Frame) {
+        let (kind, stream, bytes) = match frame {
+            Frame::WindowUpdate {
+                stream_id,
+                increment,
+            } => ("credit", stream_id, *increment as usize),
+            Frame::Data {
+                stream_id, data, ..
+            } => ("data", stream_id, data.len()),
+            Frame::Headers {
+                stream_id, block, ..
+            } => ("headers", stream_id, block.len()),
+            _ => return,
+        };
+        let side = if self.client { "client" } else { "server" };
+        eprintln!(
+            "H2RECV|connection={}|side={side}|stream={stream}|kind={kind}|bytes={bytes}|ns={}",
+            self.id,
+            timestamp_ns()
+        );
     }
 }

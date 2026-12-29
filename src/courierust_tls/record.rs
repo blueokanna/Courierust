@@ -22,6 +22,9 @@ pub(crate) const CONTENT_APPLICATION_DATA: u8 = 23;
 /// Maximum content length before adding an inner type or encryption.
 pub(crate) const MAX_PLAINTEXT: usize = 16_384;
 
+/// Outer header, inner content type and authentication tag, without padding.
+pub(super) const WIRE_OVERHEAD: usize = 5 + 1 + 16;
+
 /// Maximum TLS 1.3 ciphertext length, including the authentication tag.
 pub(crate) const MAX_RECORD_PAYLOAD: usize = 16_384 + 256;
 
@@ -108,8 +111,8 @@ impl Sequence {
     }
 }
 
-/// Build the AEAD nonce: `iv XOR (0^4 || seq_be8)` (RFC 8446 §5.3).
-fn build_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
+/// `iv XOR (0^4 || seq_be8)` for RFC 8446 §5.3 and RFC 7905 §2.
+pub(super) fn build_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
     let mut nonce = *iv;
     let seq_bytes = seq.to_be_bytes();
     for i in 0..8 {
@@ -121,13 +124,14 @@ fn build_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
 /// Encrypt one record. `content_type` is the real inner content type;
 /// the outer wire type is always `application_data` for protected
 /// records.
-pub(crate) fn seal_record(
+pub(super) fn append_record(
+    out: &mut Vec<u8>,
     suite: CipherSuite,
     keys: &TrafficKeys,
     seq: u64,
     content_type: u8,
     plaintext: &[u8],
-) -> Result<Vec<u8>, TlsError> {
+) -> Result<(), TlsError> {
     if plaintext.len() > MAX_PLAINTEXT {
         return Err(TlsError::Protocol("record too large".into()));
     }
@@ -145,19 +149,25 @@ pub(crate) fn seal_record(
         (ct_len >> 8) as u8,
         ct_len as u8,
     ];
-    let mut out = Vec::with_capacity(header.len() + ct_len);
     out.extend_from_slice(&header);
+    let start = out.len();
     out.extend_from_slice(plaintext);
     out.push(content_type);
     cipher(suite)
-        .seal(
-            &keys.key[..suite.key_len()],
-            &nonce,
-            &header,
-            &mut out,
-            header.len(),
-        )
-        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))?;
+        .seal(&keys.key[..suite.key_len()], &nonce, &header, out, start)
+        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))
+}
+
+#[cfg(test)]
+fn seal_record(
+    suite: CipherSuite,
+    keys: &TrafficKeys,
+    seq: u64,
+    content_type: u8,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, TlsError> {
+    let mut out = Vec::new();
+    append_record(&mut out, suite, keys, seq, content_type, plaintext)?;
     Ok(out)
 }
 

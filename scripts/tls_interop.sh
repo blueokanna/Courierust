@@ -30,6 +30,8 @@ esac
 OPENSSL_BIN="${OPENSSL:-openssl}"
 CURL_BIN="${CURL:-curl}"
 NGINX_BIN="${NGINX:-nginx}"
+# nginx reserves NGINX for the inherited listening socket list.
+unset NGINX
 # Some environments (e.g. Windows machines with a stale OPENSSL_CONF
 # pointing at a missing file) ship a broken openssl.cnf. Fall back to the
 # compiled-in default so certificate generation cannot fail for that
@@ -84,7 +86,6 @@ wait_port() {
   local port="$1" tries="${2:-100}"
   for _ in $(seq 1 "$tries"); do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-      exec 3>&- 3<&- 2>/dev/null || true
       return 0
     fi
     sleep 0.1
@@ -123,17 +124,11 @@ EOF
 client_vs_s_server() {
   local version="$1" flag="$2"
   local port=$((30000 + RANDOM % 20000))
-  # Pin the client's offered window to the forced server version: a TLS
-  # 1.2-only peer must not see a supported_versions extension advertising
-  # TLS 1.3 (OpenSSL rejects such a ClientHello with protocol_version).
-  if [[ "$version" == "TLSv1.2" ]]; then
-    export COURIERUST_TLS_MIN_VERSION="TLSv1.2"
-    export COURIERUST_TLS_MAX_VERSION="TLSv1.2"
-  else
-    unset COURIERUST_TLS_MIN_VERSION COURIERUST_TLS_MAX_VERSION 2>/dev/null || true
-  fi
+  local cipher="${3:-default}" options=()
+  if [[ "$cipher" != default ]]; then options+=(-cipher "$cipher"); fi
+  local -x COURIERUST_TLS_MIN_VERSION="$version" COURIERUST_TLS_MAX_VERSION="$version"
   "$OPENSSL_BIN" s_server -accept "127.0.0.1:$port" -cert server.pem -key server.key \
-    "$flag" -www -quiet > s_server.log 2>&1 &
+    "$flag" "${options[@]}" -www -quiet > s_server.log 2>&1 &
   local pid=$!
   if wait_port "$port"; then
     if COURIERUST_TLS_URL="https://localhost:$port/" \
@@ -141,17 +136,17 @@ client_vs_s_server() {
        COURIERUST_TLS_PROTO="h1" \
        "$TLS_INTEROP_BIN" > tls_s_server.log 2>&1; then
       cat tls_s_server.log
-      record "TLSINTEROP|role=client|peer=openssl_s_server|tls=$version|protocol=h1|status=ok"
+      record "TLSINTEROP|role=client|peer=openssl_s_server|tls=$version|protocol=h1|cipher=$cipher|status=ok"
     else
       echo "--- s_server client log ---"
       cat tls_s_server.log 2>/dev/null || true
-      record "TLSINTEROP|role=client|peer=openssl_s_server|tls=$version|protocol=h1|status=failed"
+      record "TLSINTEROP|role=client|peer=openssl_s_server|tls=$version|protocol=h1|cipher=$cipher|status=failed"
       mark_fail
     fi
   else
     echo "--- s_server did not listen; log ---"
     cat s_server.log 2>/dev/null || true
-    record "TLSINTEROP|role=client|peer=openssl_s_server|tls=$version|protocol=h1|status=no_listen"
+    record "TLSINTEROP|role=client|peer=openssl_s_server|tls=$version|protocol=h1|cipher=$cipher|status=no_listen"
     mark_fail
   fi
   kill "$pid" 2>/dev/null || true
@@ -159,49 +154,58 @@ client_vs_s_server() {
 }
 client_vs_s_server "TLSv1.3" -tls1_3
 client_vs_s_server "TLSv1.2" -tls1_2
+client_vs_s_server "TLSv1.2" -tls1_2 ECDHE-ECDSA-CHACHA20-POLY1305
 
 # --- B. Courierust TLS server <- curl / s_client, one run per TLS version ---
 curl_vs_server() {
   local version="$1" flag="$2" http2="$3"
-  local proto="h1" extra=()
-  [[ "$http2" == 1 ]] && { proto="h2"; extra+=(--http2); }
-  # Report the *actually negotiated* TLS version (%{ssl_version}) — a
-  # forced --tlsv1.2 can still be answered with TLS 1.3 by a peer that
-  # refuses 1.2, and recording the requested value would fake the row.
-  local http actual
-  http=$("$CURL_BIN" -sS --cacert ca.pem --max-time 15 "${extra[@]}" "$flag" \
-    -w '%{http_code} %{ssl_version}' -o curl_body.txt "https://127.0.0.1:$PORT_B/bench" 2>curl_err.txt || true)
-  actual="${http##* }"
-  http="${http%% *}"
-  if [[ "$http" == "200" ]]; then
-    record "TLSINTEROP|role=server|peer=curl|tls=$version|negotiated=$actual|protocol=$proto|status=ok|http=200"
+  local proto=h1 http_flag=--http1.1 expected=1.1 http actual
+  local cipher="${4:-default}" options=()
+  if [[ "$cipher" != default ]]; then options+=(--ciphers "$cipher"); fi
+  if [[ "$http2" == 1 ]]; then proto=h2; http_flag=--http2; expected=2; fi
+  # A minimum version alone permits TLS 1.3 in a TLS 1.2 case. Check the
+  # negotiated HTTP version too, since --http2 permits fallback to h1.
+  if http=$("$CURL_BIN" -qsSv --noproxy '*' --cacert ca.pem --max-time 15 "$http_flag" "$flag" \
+      --tls-max "${version#TLSv}" "${options[@]}" -w '%{http_code} %{http_version}' -o curl_body.txt \
+      "https://127.0.0.1:$PORT_B/bench" 2>curl_err.txt) &&
+      [[ "$http" == "200 $expected" ]] && cmp -s curl_body.txt expected_body.txt; then
+    actual=$(sed -nE 's/.*SSL connection using (TLSv1\.[23]).*/\1/p' curl_err.txt | tail -1)
+    if [[ "$actual" != "$version" ]]; then
+      cat curl_err.txt
+      record "TLSINTEROP|role=server|peer=curl|tls=$version|negotiated=${actual:-unknown}|protocol=$proto|cipher=$cipher|status=failed"
+      mark_fail
+      return
+    fi
+    record "TLSINTEROP|role=server|peer=curl|tls=$version|negotiated=$actual|protocol=$proto|cipher=$cipher|status=ok|http=200"
   else
     echo "--- curl $proto error ---"
     cat curl_err.txt 2>/dev/null || true
-    record "TLSINTEROP|role=server|peer=curl|tls=$version|protocol=$proto|status=failed|http=${http:-none}"
+    record "TLSINTEROP|role=server|peer=curl|tls=$version|protocol=$proto|cipher=$cipher|status=failed|http=${http:-none}"
     mark_fail
   fi
 }
 
 s_client_alpn() {
   local version="$1" flag="$2"
-  local output alpn protocol
+  local output alpn protocol result=0
   # One handshake, two facts: the ALPN we advertise must be picked, and the
   # protocol line must match the TLS version the caller asked for — proving
   # the server negotiated the exact requested version.
   output=$("$OPENSSL_BIN" s_client -connect "127.0.0.1:$PORT_B" -CAfile ca.pem \
-    "$flag" -alpn h2 -servername localhost </dev/null 2>/dev/null || true)
-  alpn=$(printf '%s\n' "$output" | grep -i 'ALPN protocol' | tail -1 || true)
-  protocol=$(printf '%s\n' "$output" | grep -iE '^Protocol[[:space:]]*:' | tail -1 || true)
-  if [[ "$alpn" == *h2* ]]; then
+    -verify_return_error -verify_hostname localhost "$flag" -alpn h2 -servername localhost </dev/null 2>&1) || result=$?
+  alpn=$(printf '%s\n' "$output" | awk '/^ALPN protocol:/ {print $3}' | tr -d '\r' | tail -1)
+  protocol=$(printf '%s\n' "$output" | sed -nE 's/^(New, |[[:space:]]*Protocol[[:space:]]*:[[:space:]]*)(TLSv1\.[23]).*/\2/p' | tail -1)
+  if [[ "$result" == 0 && "$alpn" == h2 && "$protocol" == "$version" && "$output" == *"Verify return code: 0 (ok)"* ]]; then
     record "TLSINTEROP|role=server|peer=openssl_s_client|tls=$version|protocol=alpn|status=ok|negotiated=h2|saw=$protocol"
   else
-    record "TLSINTEROP|role=server|peer=openssl_s_client|tls=$version|protocol=alpn|status=failed|negotiated=${alpn:-none}"
+    printf '%s\n' "$output" >&2
+    record "TLSINTEROP|role=server|peer=openssl_s_client|tls=$version|protocol=alpn|status=failed|negotiated=${alpn:-none}|saw=${protocol:-unknown}|exit=$result"
     mark_fail
   fi
 }
 
 PORT_B=$((30000 + RANDOM % 20000))
+printf '%064d' 0 | tr 0 x > expected_body.txt
 COURIERUST_NETWORK_ROLE=server \
 COURIERUST_NETWORK_BIND="127.0.0.1:$PORT_B" \
 COURIERUST_NETWORK_TLS=1 \
@@ -217,6 +221,7 @@ if wait_port "$PORT_B"; then
   curl_vs_server "TLSv1.2" --tlsv1.2 0
   curl_vs_server "TLSv1.3" --tlsv1.3 1
   curl_vs_server "TLSv1.2" --tlsv1.2 1
+  curl_vs_server "TLSv1.2" --tlsv1.2 0 ECDHE-ECDSA-CHACHA20-POLY1305
   s_client_alpn "TLSv1.3" -tls1_3
   s_client_alpn "TLSv1.2" -tls1_2
 else
@@ -231,38 +236,42 @@ wait "$SRV_PID" 2>/dev/null || true
 
 # --- C. Courierust h2 client -> nginx (ALPN h2), one run per TLS version ---
 if command -v "$NGINX_BIN" >/dev/null 2>&1; then
+  # Windows nginx creates temp/client_body_temp beneath its prefix.
+  mkdir -p logs temp
   client_vs_nginx() {
     local version="$1"
     local port=$((30000 + RANDOM % 20000))
-    if [[ "$version" == "TLSv1.2" ]]; then
-      export COURIERUST_TLS_MIN_VERSION="TLSv1.2"
-      export COURIERUST_TLS_MAX_VERSION="TLSv1.2"
-    else
-      unset COURIERUST_TLS_MIN_VERSION COURIERUST_TLS_MAX_VERSION 2>/dev/null || true
-    fi
+    local -x COURIERUST_TLS_MIN_VERSION="$version" COURIERUST_TLS_MAX_VERSION="$version"
     cat > nginx.conf <<EOF
 worker_processes 1;
-pid $WORK/nginx.pid;
-error_log $WORK/nginx_error.log;
+pid nginx.pid;
+error_log nginx_error.log;
 events { worker_connections 64; }
 http {
   access_log off;
   server {
     listen 127.0.0.1:$port ssl http2;
     server_name localhost;
-    ssl_certificate $WORK/server.pem;
-    ssl_certificate_key $WORK/server.key;
+    ssl_certificate server.pem;
+    ssl_certificate_key server.key;
     ssl_protocols $version;
     location / { return 200 'ok'; add_header Content-Type text/plain; }
   }
 }
 EOF
-    "$NGINX_BIN" -p "$WORK" -c "$WORK/nginx.conf" > nginx_start.log 2>&1 &
+    if ! "$NGINX_BIN" -p "$WORK" -c "$WORK/nginx.conf" -t > nginx_start.log 2>&1; then
+      cat nginx_start.log
+      record "TLSINTEROP|role=client|peer=nginx|tls=$version|protocol=h2|status=config_failed"
+      mark_fail
+      return
+    fi
+    "$NGINX_BIN" -p "$WORK" -c "$WORK/nginx.conf" >> nginx_start.log 2>&1 &
     local pid=$!
     if wait_port "$port"; then
       if COURIERUST_TLS_URL="https://localhost:$port/" \
          COURIERUST_TLS_ROOT="$WORK/ca.der" \
          COURIERUST_TLS_PROTO="h2" \
+         COURIERUST_TLS_EXPECT_BODY="ok" \
          "$TLS_INTEROP_BIN" > tls_nginx.log 2>&1; then
         cat tls_nginx.log
         record "TLSINTEROP|role=client|peer=nginx|tls=$version|protocol=h2|status=ok"
@@ -298,8 +307,7 @@ peer_field() {
   printf '%s' "${value:-unknown}"
 }
 
-# --- D. rustls + hyper client -> Courierust TLS server (independent Rust
-# stack; same direction as section A, different peer) ---
+# --- D. rustls + hyper client -> Courierust TLS server ---
 rustls_peer_vs_server() {
   local port=$((30000 + RANDOM % 20000))
   COURIERUST_NETWORK_ROLE=server \
@@ -314,19 +322,21 @@ rustls_peer_vs_server() {
     if TLS_PEER_ROLE=rustls_client \
        TLS_PEER_URL="https://localhost:$port/peer_probe" \
        TLS_PEER_ROOT="$WORK/ca.der" \
-       "$TLS_PEER_BIN" > tls_rustls_peer.log 2>&1; then
+       "$TLS_PEER_BIN" > tls_rustls_peer.log 2>&1 &&
+       [[ $(peer_field tls_rustls_peer.log negotiated_alpn) == http/1.1 &&
+          $(peer_field tls_rustls_peer.log tls) =~ ^TLSv1\.[23]$ ]]; then
       cat tls_rustls_peer.log
-      record "TLSINTEROP|role=client|peer=rustls_hyper|tls=$(peer_field tls_rustls_peer.log tls)|negotiated=$(peer_field tls_rustls_peer.log negotiated_alpn)|protocol=h1|status=ok"
+      record "TLSINTEROP|role=server|peer=rustls_hyper|tls=$(peer_field tls_rustls_peer.log tls)|negotiated=$(peer_field tls_rustls_peer.log negotiated_alpn)|protocol=h1|status=ok"
     else
       echo "--- rustls peer client log ---"
       cat tls_rustls_peer.log 2>/dev/null || true
-      record "TLSINTEROP|role=client|peer=rustls_hyper|tls=$(peer_field tls_rustls_peer.log tls)|protocol=h1|status=failed"
+      record "TLSINTEROP|role=server|peer=rustls_hyper|tls=$(peer_field tls_rustls_peer.log tls)|protocol=h1|status=failed"
       mark_fail
     fi
   else
     echo "--- courierust TLS server did not listen; log ---"
     cat rustls_peer_server.log 2>/dev/null || true
-    record "TLSINTEROP|role=client|peer=rustls_hyper|protocol=h1|status=no_listen"
+    record "TLSINTEROP|role=server|peer=rustls_hyper|protocol=h1|status=no_listen"
     mark_fail
   fi
   kill "$pid" 2>/dev/null || true
@@ -348,19 +358,22 @@ courierust_vs_hyper_peer() {
     if COURIERUST_TLS_URL="https://localhost:$port/" \
        COURIERUST_TLS_ROOT="$WORK/ca.der" \
        COURIERUST_TLS_PROTO="h1" \
-       "$TLS_INTEROP_BIN" > tls_hyper_client.log 2>&1; then
+       COURIERUST_TLS_EXPECT_BODY="ok" \
+       "$TLS_INTEROP_BIN" > tls_hyper_client.log 2>&1 &&
+       [[ $(peer_field tls_hyper_peer.log negotiated_alpn) == http/1.1 &&
+          $(peer_field tls_hyper_peer.log tls) =~ ^TLSv1\.[23]$ ]]; then
       cat tls_hyper_client.log
-      record "TLSINTEROP|role=server|peer=rustls_hyper|tls=$(peer_field tls_hyper_peer.log tls)|negotiated=$(peer_field tls_hyper_peer.log negotiated_alpn)|protocol=h1|status=ok"
+      record "TLSINTEROP|role=client|peer=rustls_hyper|tls=$(peer_field tls_hyper_peer.log tls)|negotiated=$(peer_field tls_hyper_peer.log negotiated_alpn)|protocol=h1|status=ok"
     else
       echo "--- courierust client vs hyper + rustls log ---"
       cat tls_hyper_client.log 2>/dev/null || true
-      record "TLSINTEROP|role=server|peer=rustls_hyper|tls=$(peer_field tls_hyper_peer.log tls)|protocol=h1|status=failed"
+      record "TLSINTEROP|role=client|peer=rustls_hyper|tls=$(peer_field tls_hyper_peer.log tls)|protocol=h1|status=failed"
       mark_fail
     fi
   else
     echo "--- hyper + rustls server did not listen; log ---"
     cat tls_hyper_peer.log 2>/dev/null || true
-    record "TLSINTEROP|role=server|peer=rustls_hyper|protocol=h1|status=no_listen"
+    record "TLSINTEROP|role=client|peer=rustls_hyper|protocol=h1|status=no_listen"
     mark_fail
   fi
   kill "$pid" 2>/dev/null || true

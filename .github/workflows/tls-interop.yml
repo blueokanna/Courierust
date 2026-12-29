@@ -85,23 +85,24 @@ jobs:
           {
             echo "## TLS Interop Matrix (TLS 1.2 + 1.3)"
             echo
-            echo '| Direction | Peer | TLS | Protocol | Status | Detail |'
-            echo '| --- | --- | --- | --- | --- | --- |'
+            echo '| Courierust role | Peer | TLS | Protocol | Cipher constraint | Status | Detail |'
+            echo '| --- | --- | --- | --- | --- | --- | --- |'
             awk -F'|' '/^TLSINTEROP\|role=/ {
-              role=peer=tls=proto=status=detail="-"
+              role=peer=tls=proto=cipher=status=detail="-"
               for (i=2; i<=NF; i++) {
                 split($i, kv, "=")
                 if (kv[1]=="role") role=kv[2]
                 else if (kv[1]=="peer") peer=kv[2]
                 else if (kv[1]=="tls") tls=kv[2]
                 else if (kv[1]=="protocol") proto=kv[2]
+                else if (kv[1]=="cipher") cipher=kv[2]
                 else if (kv[1]=="status") status=kv[2]
                 else if (kv[1]=="http") detail="http=" kv[2]
                 else if (kv[1]=="negotiated") detail="negotiated=" kv[2]
                 else if (kv[1]=="saw") detail=$i
               }
               gsub(/\|/, "\\|", detail)
-              printf "| %s | %s | %s | %s | %s | %s |\n", role, peer, tls, proto, status, detail
+              printf "| %s | %s | %s | %s | %s | %s | %s |\n", role, peer, tls, proto, cipher, status, detail
             }' tls_interop.log
             echo
             echo "### Raw TLSINTEROP log"

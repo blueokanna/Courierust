@@ -194,9 +194,36 @@ pub enum Frame {
 }
 
 impl Frame {
-    /// Parse a frame from a header + payload. `max_frame_size` is the
-    /// largest payload we accept.
-    pub fn parse(header: FrameHeader, payload: &[u8], max_frame_size: u32) -> Result<Frame> {
+    /// Transfer large unpadded DATA directly from the incremental reader.
+    /// Keep small scratch buffers for control frames and avoid retaining
+    /// the capacity of a much larger previous frame in a small event.
+    pub(super) fn parse_buffered(
+        header: FrameHeader,
+        payload: &mut BytesMut,
+        max_frame_size: u32,
+    ) -> Result<Frame> {
+        if header.kind == kind::DATA && header.flags & flag::PADDED == 0 && payload.len() >= 4096 {
+            Self::check_header(header, payload, max_frame_size)?;
+            let mut data = core::mem::take(payload).into_vec();
+            if data.capacity() > data.len().saturating_mul(2) {
+                *payload = BytesMut::from_vec(data);
+                data = payload.as_slice().to_vec();
+            }
+            return Ok(Self::data(header, Bytes::from(data), 0));
+        }
+        Self::parse(header, payload, max_frame_size)
+    }
+
+    fn data(header: FrameHeader, data: Bytes, padding: usize) -> Frame {
+        Frame::Data {
+            stream_id: header.stream_id,
+            data,
+            end_stream: header.flags & flag::END_STREAM != 0,
+            padding,
+        }
+    }
+
+    fn check_header(header: FrameHeader, payload: &[u8], max_frame_size: u32) -> Result<()> {
         if header.len as usize != payload.len() {
             return Err(Error::protocol("frame length mismatch"));
         }
@@ -206,29 +233,30 @@ impl Frame {
                 "frame exceeds max frame size",
             ));
         }
+        if header.kind == kind::DATA && header.stream_id == 0 {
+            return Err(Error::h2(
+                ErrorCode::ProtocolError.as_u32(),
+                "DATA on stream 0",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parse a frame from a header + payload. `max_frame_size` is the
+    /// largest payload we accept.
+    pub fn parse(header: FrameHeader, payload: &[u8], max_frame_size: u32) -> Result<Frame> {
+        Self::check_header(header, payload, max_frame_size)?;
         let sid = header.stream_id;
         match header.kind {
             kind::DATA => {
-                if sid == 0 {
-                    return Err(Error::h2(
-                        ErrorCode::ProtocolError.as_u32(),
-                        "DATA on stream 0",
-                    ));
-                }
-                let (data, pad) = strip_padding(payload, header.flags, flag::PADDED)?;
+                let (data, _) = strip_padding(payload, header.flags, flag::PADDED)?;
                 // RFC 9113 §6.1: the *entire* DATA payload counts against
                 // flow control, padding included — a peer could otherwise
-                // spend window with a frame of pure padding. `pad` is the
+                // spend window with a frame of pure padding. `padding` is the
                 // Pad Length field plus the padding it describes, so the
                 // flow-controlled size is `data.len() + padding`.
                 let padding = payload.len() - data.len();
-                let _ = pad;
-                Ok(Frame::Data {
-                    stream_id: sid,
-                    data: Bytes::from(data),
-                    end_stream: header.flags & flag::END_STREAM != 0,
-                    padding,
-                })
+                Ok(Self::data(header, Bytes::from(data), padding))
             }
             kind::HEADERS => {
                 if sid == 0 {
@@ -796,6 +824,36 @@ mod tests {
             prioritized_stream_id: 7,
             priority_field: Bytes::from_static(b"u=0, i"),
         });
+    }
+
+    #[test]
+    fn buffered_data_transfers_storage_and_preserves_frame_validation() {
+        let mut payload = BytesMut::from_vec(vec![7; 16_384]);
+        let ptr = payload.as_ptr();
+        let mut header = FrameHeader {
+            len: 16_384,
+            kind: kind::DATA,
+            flags: flag::END_STREAM,
+            stream_id: 1,
+        };
+        let expected = Frame::parse(header, &payload, 16_384).unwrap();
+        let frame = Frame::parse_buffered(header, &mut payload, 16_384).unwrap();
+        assert_eq!(frame, expected);
+        let Frame::Data { data, .. } = frame else {
+            panic!("expected DATA")
+        };
+        assert_eq!(data.as_ptr(), ptr);
+        assert!(payload.is_empty());
+        let mut payload = BytesMut::from_vec(vec![7; 16_384]);
+        assert!(Frame::parse_buffered(header, &mut payload, 16_383).is_err());
+        header.flags |= flag::PADDED;
+        assert_eq!(
+            Frame::parse_buffered(header, &mut payload, 16_384).unwrap(),
+            Frame::parse(header, &payload, 16_384).unwrap()
+        );
+        header.flags = 0;
+        header.stream_id = 0;
+        assert!(Frame::parse_buffered(header, &mut payload, 16_384).is_err());
     }
 
     #[test]

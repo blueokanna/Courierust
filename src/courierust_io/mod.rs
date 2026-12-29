@@ -402,6 +402,39 @@ impl<W> BufWriter<W> {
 }
 
 impl<W: Write> BufWriter<W> {
+    /// Append an encoded frame directly to the pending batch. Encoders may
+    /// only modify their own suffix. A failed or unwinding encoder must not
+    /// leave a partial frame eligible for a later flush.
+    #[cfg(feature = "std")]
+    pub(crate) fn append_with<E: From<Error>>(
+        &mut self,
+        len: usize,
+        encode: impl FnOnce(&mut Vec<u8>) -> core::result::Result<(), E>,
+    ) -> core::result::Result<(), E> {
+        if self.pos != 0 || len > self.buf.capacity() - self.buf.len() {
+            self.flush()?;
+        }
+        struct Suffix<'a> {
+            bytes: &'a mut Vec<u8>,
+            committed: usize,
+        }
+        impl Drop for Suffix<'_> {
+            fn drop(&mut self) {
+                self.bytes.truncate(self.committed);
+            }
+        }
+        let mut batch = Suffix {
+            committed: self.buf.len(),
+            bytes: &mut self.buf,
+        };
+        encode(batch.bytes)?;
+        if batch.bytes.len().checked_sub(batch.committed) != Some(len) {
+            return Err(Error::io("encoded frame length mismatch").into());
+        }
+        batch.committed = batch.bytes.len();
+        Ok(())
+    }
+
     /// Consume the wrapper, returning the inner writer (flushes first).
     pub fn into_inner(mut self) -> Result<W> {
         self.flush()?;
@@ -583,6 +616,31 @@ impl Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_encoders_cannot_flush_their_partial_output() {
+        let mut writer = BufWriter::new(VecWriter(Vec::new()), 16);
+        writer.write_all(b"first").unwrap();
+        let result: Result<()> = writer.append_with(4, |out| {
+            out.extend_from_slice(b"oops");
+            Err(Error::io("encoder failed"))
+        });
+        assert!(result.is_err());
+        let result: Result<()> = writer.append_with(4, |out| {
+            out.push(1);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(writer.buffered(), 5);
+        writer
+            .append_with::<Error>(4, |out| {
+                out.extend_from_slice(b"next");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(writer.into_inner().unwrap().0, b"firstnext");
+    }
 
     struct InvalidCount;
     impl Read for InvalidCount {

@@ -8,12 +8,10 @@
 //!
 //! The software rounds below fetch the S-box from a table, and the index
 //! is the byte being encrypted — the classic cache-timing side channel
-//! against table-based AES. Every x86-64 CPU since 2010 implements
-//! AES-NI, so when it is available [`Aes::encrypt_block`] runs the rounds
-//! in hardware: constant time *and* several times faster. The table path
-//! is what other architectures get, which is why it is documented here
-//! rather than left implicit. (Key expansion keeps the table: it runs
-//! once per key on the key itself, with no attacker-chosen input.)
+//! against table-based AES. On x86-64 with AES-NI the rounds use CPU
+//! instructions. Key expansion still uses the table on every platform.
+//! Hardware acceleration alone offers no timing guarantee for the full
+//! implementation.
 
 /// The AES S-box (FIPS 197 §5.1.1).
 const SBOX: [u8; 256] = [
@@ -118,17 +116,16 @@ impl Aes {
         encrypt_block_software(self.keys(), block);
     }
 
-    /// Encrypt four independent counter blocks with the same round keys.
+    /// Apply complete groups of four GCM counter blocks. Return the number
+    /// of bytes processed so the caller handles the tail on every platform.
+    #[cfg(target_arch = "x86_64")]
     #[allow(unsafe_code)]
-    pub(super) fn encrypt_four(&self, blocks: &mut [[u8; 16]; 4]) {
-        #[cfg(target_arch = "x86_64")]
-        if self.hw {
-            unsafe { hardware::encrypt_four(self.keys(), blocks) };
-            return;
+    pub(super) fn xor_counters(&self, counter: u128, data: &mut [u8]) -> usize {
+        if !self.hw || data.len() < 64 {
+            return 0;
         }
-        for block in blocks {
-            encrypt_block_software(self.keys(), block);
-        }
+        // SAFETY: hw records the runtime AES-NI check made in Aes::new.
+        unsafe { hardware::xor_counters(self.keys(), counter, data) }
     }
 
     /// The AES-NI path. Kept in its own method so the crate's
@@ -179,8 +176,8 @@ mod hardware {
     #![allow(unsafe_code)]
 
     use core::arch::x86_64::{
-        __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_loadu_si128, _mm_storeu_si128,
-        _mm_xor_si128,
+        __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_loadu_si128, _mm_set_epi32,
+        _mm_storeu_si128, _mm_xor_si128,
     };
 
     /// Whether this CPU implements AES-NI.
@@ -207,23 +204,40 @@ mod hardware {
         _mm_storeu_si128(block.as_mut_ptr().cast::<__m128i>(), state);
     }
 
+    /// # Safety
+    /// The caller must have confirmed [`available`].
     #[target_feature(enable = "aes")]
-    pub(super) unsafe fn encrypt_four(round_keys: &[[u8; 16]], blocks: &mut [[u8; 16]; 4]) {
+    pub(super) unsafe fn xor_counters(
+        round_keys: &[[u8; 16]],
+        counter: u128,
+        data: &mut [u8],
+    ) -> usize {
         let load = |bytes: &[u8; 16]| _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>());
         let (first, rest) = round_keys.split_first().expect("AES key schedule");
         let (last, middle) = rest.split_last().expect("AES key schedule");
-        let first = load(first);
-        let mut states = blocks
-            .each_ref()
-            .map(|block| _mm_xor_si128(load(block), first));
-        for key in middle {
-            let key = load(key);
-            states = states.map(|state| _mm_aesenc_si128(state, key));
-        }
+        // Only the final big-endian word increments, including at wrap.
+        let nonce = (counter & !0xffff_ffffu128).to_be_bytes();
+        let first = _mm_xor_si128(load(&nonce), load(first));
         let last = load(last);
-        for (block, state) in blocks.iter_mut().zip(states) {
-            _mm_storeu_si128(block.as_mut_ptr().cast(), _mm_aesenclast_si128(state, last));
+        let mut low = counter as u32;
+        for group in data.chunks_exact_mut(64) {
+            let mut states = [0, 1, 2, 3].map(|offset| {
+                let word = low.wrapping_add(offset).to_be() as i32;
+                _mm_xor_si128(first, _mm_set_epi32(word, 0, 0, 0))
+            });
+            low = low.wrapping_add(4);
+            for key in middle {
+                let key = load(key);
+                states = states.map(|state| _mm_aesenc_si128(state, key));
+            }
+            for (block, state) in group.chunks_exact_mut(16).zip(states) {
+                // SAFETY: each exclusive chunk spans exactly 16 bytes.
+                let ptr = block.as_mut_ptr().cast::<__m128i>();
+                let mask = _mm_aesenclast_si128(state, last);
+                _mm_storeu_si128(ptr, _mm_xor_si128(_mm_loadu_si128(ptr), mask));
+            }
         }
+        data.len() / 64 * 64
     }
 }
 

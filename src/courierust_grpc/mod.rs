@@ -426,12 +426,10 @@ fn resolve_dns(base: &str) -> Result<Option<Vec<String>>> {
 pub struct MessageStream {
     /// The (possibly still streaming) response body.
     body: Body,
-    /// Bytes received but not yet consumed as a complete message.
-    buf: Vec<u8>,
-    /// Whether the body has been fully drained (channel closed / no more
-    /// bytes). Remaining buffered bytes are then either complete frames
-    /// or a truncated final frame.
-    done: bool,
+    /// Unconsumed suffix of the most recent HTTP/2 DATA chunk.
+    pending: Bytes,
+    /// A framing or transport error leaves no safe next message boundary.
+    failed: bool,
     /// grpc-status extracted from trailers (fallback: headers).
     trailers: Arc<Mutex<Option<HeaderMap>>>,
     /// The response head headers (fallback for grpc-status).
@@ -474,8 +472,8 @@ impl MessageStream {
         }
         Ok(Self {
             body: resp.body,
-            buf: Vec::new(),
-            done: false,
+            pending: Bytes::new(),
+            failed: false,
             trailers: resp.trailers,
             head_headers: resp.head.headers,
             max_message_size,
@@ -496,53 +494,93 @@ impl MessageStream {
     /// (or the stream ends). Returns `None` when the stream is exhausted
     /// and `grpc-status` is verified.
     pub fn next_message(&mut self) -> Result<Option<Bytes>> {
-        loop {
-            // A complete frame already buffered?
-            if self.buf.len() >= 5 {
-                let (compressed, len) = read_frame_header(&self.buf, self.max_message_size)?;
-                if self.buf.len() >= 5 + len {
-                    let payload = self.buf[5..5 + len].to_vec();
-                    self.buf.drain(..5 + len);
-                    return self.decode_payload(compressed, payload);
-                }
-            }
-            if self.done {
-                if !self.buf.is_empty() {
-                    return Err(Error::protocol("truncated gRPC message"));
-                }
-                self.finish()?;
-                return Ok(None);
-            }
-            match &self.body {
-                Body::Channel(rx) => match rx.recv() {
-                    Ok(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => self.done = true,
-                },
-                Body::Stream(stream) => match stream.recv() {
-                    Ok(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => self.done = true,
-                },
-                Body::Empty => self.done = true,
-                Body::Bytes(b) => {
-                    self.buf.extend_from_slice(b);
-                    self.body = Body::Empty;
-                    self.done = true;
-                }
-            }
+        if self.failed {
+            return Err(Error::protocol("gRPC response stream already failed"));
         }
+        let next = self.read_message();
+        if next.is_err() {
+            self.failed = true;
+            self.body = Body::Empty;
+            self.pending = Bytes::new();
+        }
+        next
     }
 
-    /// Decode one message payload, honoring the compressed flag (gzip,
-    /// per-message streams). The decompressed size is bounded by
-    /// `max_message_size` (a compression bomb is rejected).
-    fn decode_payload(&self, compressed: bool, payload: Vec<u8>) -> Result<Option<Bytes>> {
-        if compressed {
-            let raw = compress::gunzip(&payload, self.max_message_size)?;
-            return Ok(Some(Bytes::from(raw)));
+    fn read_message(&mut self) -> Result<Option<Bytes>> {
+        if !self.fill()? {
+            self.finish()?;
+            return Ok(None);
         }
-        Ok(Some(Bytes::from(payload)))
+        let mut header = [0; 5];
+        self.read_exact(&mut header)?;
+        let (compressed, len) = read_frame_header(&header, self.max_message_size)?;
+        let payload = self.read_payload(len)?;
+        if compressed {
+            return compress::gunzip(&payload, self.max_message_size).map(|v| Some(Bytes::from(v)));
+        }
+        Ok(Some(payload))
+    }
+
+    fn fill(&mut self) -> Result<bool> {
+        while self.pending.is_empty() {
+            let next = match &mut self.body {
+                Body::Channel(rx) => rx.recv(),
+                Body::Stream(stream) => stream.recv(),
+                Body::Empty => return Ok(false),
+                Body::Bytes(bytes) => {
+                    self.pending = core::mem::take(bytes);
+                    self.body = Body::Empty;
+                    continue;
+                }
+            };
+            let Ok(chunk) = next else {
+                self.body = Body::Empty;
+                return Ok(false);
+            };
+            self.pending = chunk?;
+        }
+        Ok(true)
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
+        while !dst.is_empty() {
+            if !self.fill()? {
+                return Err(Error::protocol("truncated gRPC message"));
+            }
+            let n = dst.len().min(self.pending.len());
+            dst[..n].copy_from_slice(&self.pending[..n]);
+            self.pending = self.pending.slice_from(n);
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+
+    fn read_payload(&mut self, len: usize) -> Result<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        if !self.fill()? {
+            return Err(Error::protocol("truncated gRPC message"));
+        }
+        if self.pending.len() >= len {
+            return Ok(self.pending.split_to(len));
+        }
+        // Bound speculative capacity by actual data received. A peer sending
+        // only a length cannot force an allocation of max_message_size.
+        // Allow up to four more chunks (one default H2 window), capped
+        // independently of the peer's frame size.
+        let ahead = self.pending.len().saturating_mul(4).min(64 * 1024);
+        let capacity = len.min(self.pending.len().saturating_add(ahead));
+        let mut data = Vec::with_capacity(capacity);
+        while data.len() < len {
+            if !self.fill()? {
+                return Err(Error::protocol("truncated gRPC message"));
+            }
+            let n = self.pending.len().min(len - data.len());
+            data.extend_from_slice(&self.pending[..n]);
+            self.pending = self.pending.slice_from(n);
+        }
+        Ok(Bytes::from(data))
     }
 
     fn finish(&self) -> Result<()> {
@@ -1246,6 +1284,80 @@ fn status_metadata(code: u32, message: &str) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response_stream(
+        parts: impl IntoIterator<Item = Result<Bytes>>,
+        limit: usize,
+    ) -> MessageStream {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for part in parts {
+            tx.send(part).unwrap();
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("grpc-status"),
+            HeaderValue::from_static("0"),
+        );
+        MessageStream {
+            body: Body::Channel(rx),
+            pending: Bytes::new(),
+            failed: false,
+            trailers: Arc::new(Mutex::new(Some(headers))),
+            head_headers: HeaderMap::new(),
+            max_message_size: limit,
+        }
+    }
+
+    #[test]
+    fn response_frames_share_contiguous_data_and_preserve_the_next_header() {
+        let wire = Bytes::from_static(b"\0\0\0\0\x03abc\0\0\0\0\0\0\0\0\0\x02de");
+        let mut stream = response_stream([Ok(wire.clone())], 3);
+        let first = stream.next_message().unwrap().unwrap();
+        assert_eq!(first.as_ptr(), wire[5..].as_ptr());
+        assert!(stream.next_message().unwrap().unwrap().is_empty());
+        assert_eq!(&*stream.next_message().unwrap().unwrap(), b"de");
+        assert!(stream.next_message().unwrap().is_none());
+        assert_eq!(&*first, b"abc");
+    }
+
+    #[test]
+    fn fragmented_responses_handle_split_headers_payloads_and_gzip() {
+        let data = vec![0x57; 65_540];
+        let mut wire = frame_message(&data, false);
+        append_frame(&mut wire, &compress::gzip(b"two"), true);
+        for width in [1, 3, 5, 16_384, 65_535, 65_546] {
+            let mut stream = response_stream(
+                wire.chunks(width).map(|part| Ok(Bytes::from(part))),
+                data.len(),
+            );
+            assert_eq!(&*stream.next_message().unwrap().unwrap(), &data);
+            assert_eq!(&*stream.next_message().unwrap().unwrap(), b"two");
+            assert!(stream.next_message().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn response_errors_cannot_turn_into_a_successful_final_status() {
+        for wire in [
+            b"\0\0".as_slice(),
+            b"\0\0\0\0\x02a",
+            b"\0\xff\xff\xff\xff",
+            b"\x02\0\0\0\0",
+        ] {
+            let mut stream = response_stream([Ok(Bytes::from(wire))], 1024);
+            assert!(stream.next_message().is_err());
+            assert!(stream.next_message().is_err());
+        }
+        let mut stream = response_stream(
+            [
+                Ok(Bytes::from_static(b"\0\0")),
+                Err(Error::canceled("reset")),
+            ],
+            10,
+        );
+        assert!(stream.next_message().is_err());
+        assert!(stream.next_message().is_err());
+    }
 
     #[test]
     fn outbound_prefetch_preserves_order_and_live_producer_progress() {

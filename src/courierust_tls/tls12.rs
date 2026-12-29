@@ -75,6 +75,8 @@ const EXT_EXTENDED_MASTER_SECRET: u16 = 0x0017;
 /// Secure renegotiation indicator (RFC 5746 §3.2): empty for a fresh
 /// handshake; TLS 1.2 peers require it.
 const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
+/// Alternative signal for an initial handshake (RFC 5746 §3.3).
+const TLS_EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
 
 /// TLS 1.2 signature algorithms offered in `signature_algorithms`
 /// (RFC 5246 §7.4.1.4.1 / RFC 8422): sha256+rsa, sha384+rsa,
@@ -91,6 +93,9 @@ pub(crate) const TLS12_SIGNATURE_ALGORITHMS: &[u16] = &[
 
 /// The maximum size of a TLS 1.2 record payload (2^14).
 pub(crate) const MAX_TLS12_PAYLOAD: usize = 16_384;
+
+/// Largest TLS 1.2 overhead, including the optional explicit nonce.
+pub(super) const MAX_WIRE_OVERHEAD: usize = 5 + 8 + 16;
 
 // ---------------------------------------------------------------------
 // Cipher suites
@@ -190,12 +195,35 @@ impl Tls12Suite {
             | Tls12Suite::EcdheEcdsaChaCha20Poly1305Sha256 => RecordCipher::ChaCha20Poly1305,
         }
     }
+
+    fn explicit_len(self) -> usize {
+        match self.record_cipher() {
+            RecordCipher::Gcm => 8,
+            RecordCipher::ChaCha20Poly1305 => 0,
+        }
+    }
+
+    pub(super) fn wire_overhead(self) -> usize {
+        5 + self.explicit_len() + 16
+    }
+
+    pub(super) fn max_record_payload(self) -> usize {
+        MAX_TLS12_PAYLOAD + self.explicit_len() + 16
+    }
+
+    fn nonce(self, keys: &Tls12Keys, seq: u64, explicit: &[u8]) -> [u8; 12] {
+        match self.record_cipher() {
+            RecordCipher::Gcm => {
+                let mut nonce = keys.iv;
+                nonce[4..].copy_from_slice(explicit);
+                nonce
+            }
+            RecordCipher::ChaCha20Poly1305 => super::record::build_nonce(&keys.iv, seq),
+        }
+    }
 }
 
-/// TLS 1.2 AEAD record keys: `key` (variable length, top of the
-/// `TrafficKeys.key` buffer) and a 4-byte implicit fixed IV stored in
-/// `iv[0..4]` (RFC 5246 §6.3 / §6.2.3.3). The 8-byte explicit nonce is
-/// chosen per record and transmitted.
+/// The fixed IV occupies four bytes for GCM and twelve for ChaCha20.
 pub(crate) type Tls12Keys = TrafficKeys;
 
 // ---------------------------------------------------------------------
@@ -266,29 +294,34 @@ fn extended_master_secret(h: SuiteHash, premaster: &[u8], session_hash: &[u8]) -
     ms
 }
 
-/// Derive the AEAD key block and split it (RFC 5246 §6.3):
-/// `client_write_key || server_write_key || client_write_IV(4) ||
-/// server_write_IV(4)`. The per-direction write key is the first
-/// `key_len` bytes, the fixed IV the following 4.
+/// Split the RFC 5246 §6.3 key block into both keys followed by both IVs.
 fn key_block(
-    h: SuiteHash,
+    suite: Tls12Suite,
     master: &[u8; 48],
     client_random: &[u8; 32],
     server_random: &[u8; 32],
-    key_len: usize,
-) -> (Vec<u8>, Vec<u8>, [u8; 4], [u8; 4]) {
-    let mut seed = Vec::with_capacity(64);
-    seed.extend_from_slice(server_random);
-    seed.extend_from_slice(client_random);
-    let total = key_len * 2 + 8;
-    let block = prf(h, master, b"key expansion", &seed, total);
-    let client_key = block[..key_len].to_vec();
-    let server_key = block[key_len..key_len * 2].to_vec();
-    let mut client_iv = [0u8; 4];
-    client_iv.copy_from_slice(&block[key_len * 2..key_len * 2 + 4]);
-    let mut server_iv = [0u8; 4];
-    server_iv.copy_from_slice(&block[key_len * 2 + 4..key_len * 2 + 8]);
-    (client_key, server_key, client_iv, server_iv)
+) -> (Tls12Keys, Tls12Keys) {
+    let mut seed = [0; 64];
+    seed[..32].copy_from_slice(server_random);
+    seed[32..].copy_from_slice(client_random);
+    let key_len = suite.key_len();
+    let iv_len = 12 - suite.explicit_len();
+    let total = 2 * (key_len + iv_len);
+    let block = prf(suite.hash(), master, b"key expansion", &seed, total);
+    let (keys, ivs) = block.split_at(2 * key_len);
+    let direction = |key: &[u8], iv: &[u8]| {
+        let mut result = Tls12Keys {
+            key: [0; 32],
+            iv: [0; 12],
+        };
+        result.key[..key_len].copy_from_slice(key);
+        result.iv[..iv_len].copy_from_slice(iv);
+        result
+    };
+    (
+        direction(&keys[..key_len], &ivs[..iv_len]),
+        direction(&keys[key_len..], &ivs[iv_len..]),
+    )
 }
 
 /// The 12-byte Finished `verify_data` (RFC 5246 §7.4.9):
@@ -333,54 +366,51 @@ impl Tls12Transcript {
 // TLS 1.2 record layer (RFC 5246 §6.2.3.3, AEAD)
 // ---------------------------------------------------------------------
 
-/// Seal one TLS 1.2 AEAD record. The nonce is the 4-byte fixed IV
-/// followed by a fresh 8-byte explicit nonce that is transmitted in the
-/// record; the additional data is
-/// `seq(8) || type(1) || version(2) || plaintext_length(2)`.
-pub(crate) fn seal_record(
+/// AES-GCM sends the non-wrapping write sequence as its explicit nonce
+/// (RFC 5288 §3). ChaCha20-Poly1305 has no wire nonce (RFC 7905 §2).
+pub(super) fn append_record(
+    out: &mut Vec<u8>,
+    suite: Tls12Suite,
+    keys: &Tls12Keys,
+    seq: u64,
+    content_type: u8,
+    plaintext: &[u8],
+) -> TlsResult<()> {
+    if plaintext.len() > MAX_TLS12_PAYLOAD {
+        return Err(TlsError::Protocol("record too large".into()));
+    }
+    let seq_bytes = seq.to_be_bytes();
+    let explicit = &seq_bytes[..suite.explicit_len()];
+    let nonce = suite.nonce(keys, seq, explicit);
+    let record_len = explicit.len() + plaintext.len() + 16;
+    let aad = record_aad(seq, content_type, VERSION_12, plaintext.len());
+    out.push(content_type);
+    out.extend_from_slice(&VERSION_12);
+    out.extend_from_slice(&(record_len as u16).to_be_bytes());
+    out.extend_from_slice(explicit);
+    let start = out.len();
+    out.extend_from_slice(plaintext);
+    suite
+        .record_cipher()
+        .seal(&keys.key[..suite.key_len()], &nonce, &aad, out, start)
+        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))
+}
+
+#[cfg(test)]
+fn seal_record(
     suite: Tls12Suite,
     keys: &Tls12Keys,
     seq: u64,
     content_type: u8,
     plaintext: &[u8],
 ) -> TlsResult<Vec<u8>> {
-    if plaintext.len() > MAX_TLS12_PAYLOAD {
-        return Err(TlsError::Protocol("record too large".into()));
-    }
-    let mut explicit_nonce = [0u8; 8];
-    if !super::crypto::rng::fill_random(&mut explicit_nonce) {
-        return Err(TlsError::Internal(
-            "RNG unavailable for record nonce".into(),
-        ));
-    }
-    let mut nonce = [0u8; 12];
-    nonce[..4].copy_from_slice(&keys.iv[..4]);
-    nonce[4..].copy_from_slice(&explicit_nonce);
-
-    let ct_len = plaintext.len() + 16; // ciphertext + tag
-    let record_len = 8 + ct_len;
-    if record_len > u16::MAX as usize {
-        return Err(TlsError::Protocol("record too large".into()));
-    }
-    let aad = record_aad(seq, content_type, VERSION_12, plaintext.len());
-    let mut out = Vec::with_capacity(5 + record_len);
-    out.push(content_type);
-    out.extend_from_slice(&VERSION_12);
-    out.extend_from_slice(&(record_len as u16).to_be_bytes());
-    out.extend_from_slice(&explicit_nonce);
-    let start = out.len();
-    out.extend_from_slice(plaintext);
-    suite
-        .record_cipher()
-        .seal(&keys.key[..suite.key_len()], &nonce, &aad, &mut out, start)
-        .ok_or_else(|| TlsError::Internal("AEAD seal failed".into()))?;
+    let mut out = Vec::new();
+    append_record(&mut out, suite, keys, seq, content_type, plaintext)?;
     Ok(out)
 }
 
-/// Open one TLS 1.2 AEAD record. `header` is the 5-byte record header
-/// as received (used verbatim, with its length, in the AAD); `body` is
-/// everything after the header (8-byte explicit nonce + ciphertext).
-/// Returns the real content type and the plaintext.
+/// Authenticate the plaintext length and use the peer's explicit GCM
+/// nonce, which need not equal our read sequence (RFC 5288 §3).
 pub(crate) fn open_record(
     suite: Tls12Suite,
     keys: &Tls12Keys,
@@ -398,24 +428,24 @@ pub(crate) fn open_record(
             description: 10, // unexpected_message
         });
     }
-    if body.len() < 8 + 16 || body.len() > MAX_TLS12_PAYLOAD + 8 + 16 {
+    let explicit = suite.explicit_len();
+    let overhead = explicit + 16;
+    let wire_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if wire_len != body.len() || !(overhead..=MAX_TLS12_PAYLOAD + overhead).contains(&wire_len) {
         return Err(TlsError::Protocol("bad record length".into()));
     }
-    let mut nonce = [0u8; 12];
-    nonce[..4].copy_from_slice(&keys.iv[..4]);
-    nonce[4..].copy_from_slice(&body[..8]);
-    let wire_len = ((header[3] as usize) << 8) | header[4] as usize;
+    let nonce = suite.nonce(keys, seq, &body[..explicit]);
     let aad = record_aad(
         seq,
         content_type,
         [header[1], header[2]],
-        wire_len.saturating_sub(8 + 16),
+        wire_len - overhead,
     );
 
     let key = &keys.key[..suite.key_len()];
     let plaintext = suite
         .record_cipher()
-        .open(key, &nonce, &aad, body, 8)
+        .open(key, &nonce, &aad, body, explicit)
         .ok_or(TlsError::Alert {
             level: 2,
             description: 20,
@@ -487,8 +517,7 @@ pub(crate) struct ClientHello12 {
     pub(crate) signature_algorithms: Vec<u16>,
     pub(crate) server_name: Option<String>,
     pub(crate) alpn: Vec<Vec<u8>>,
-    /// Whether the client offered the RFC 5746 `renegotiation_info`
-    /// extension. The server MUST echo it only if offered (§3.2).
+    /// RFC 5746 initial handshake signal via the extension or SCSV.
     pub(crate) offered_renegotiation: bool,
 }
 
@@ -534,7 +563,7 @@ pub(crate) fn parse_client_hello12(body: &[u8]) -> TlsResult<ClientHello12> {
     let mut signature_algorithms = Vec::new();
     let mut server_name = None;
     let mut alpn = Vec::new();
-    let mut offered_renegotiation = false;
+    let mut renegotiation_ext = false;
     if !c.done() {
         let ext_total =
             c.u16()
@@ -647,12 +676,17 @@ pub(crate) fn parse_client_hello12(body: &[u8]) -> TlsResult<ClientHello12> {
                     }
                 }
                 EXT_RENEGOTIATION_INFO => {
-                    offered_renegotiation = true;
+                    if renegotiation_ext || content != [0] {
+                        return Err(TlsError::Protocol("invalid renegotiation_info".into()));
+                    }
+                    renegotiation_ext = true;
                 }
                 _ => {}
             }
         }
     }
+    let offered_renegotiation =
+        renegotiation_ext || offered_suites.contains(&TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
     Ok(ClientHello12 {
         random,
         session_id,
@@ -671,8 +705,7 @@ pub(crate) fn parse_client_hello12(body: &[u8]) -> TlsResult<ClientHello12> {
 /// TLS 1.2 while also supporting TLS 1.3). `alpn` carries the negotiated
 /// protocol in an ALPN extension (RFC 7301), when one was selected.
 /// `renegotiation` echoes the RFC 5746 secure-renegotiation indicator
-/// (empty for a fresh handshake) — the server MUST include it only when
-/// the client offered it (§3.2).
+/// when the initial ClientHello carries the empty extension or SCSV.
 pub(crate) fn build_server_hello12(
     mut random: [u8; 32],
     session_id: &[u8],
@@ -934,32 +967,7 @@ fn derive_keys(
         Some(hash) => extended_master_secret(h, shared, hash),
         None => master_secret(h, shared, client_random, server_random),
     };
-    let (client_key, server_key, client_iv, server_iv) =
-        key_block(h, &master, client_random, server_random, suite.key_len());
-    let client_keys = Tls12Keys {
-        key: {
-            let mut k = [0u8; 32];
-            k[..client_key.len()].copy_from_slice(&client_key);
-            k
-        },
-        iv: {
-            let mut iv = [0u8; 12];
-            iv[..4].copy_from_slice(&client_iv);
-            iv
-        },
-    };
-    let server_keys = Tls12Keys {
-        key: {
-            let mut k = [0u8; 32];
-            k[..server_key.len()].copy_from_slice(&server_key);
-            k
-        },
-        iv: {
-            let mut iv = [0u8; 12];
-            iv[..4].copy_from_slice(&server_iv);
-            iv
-        },
-    };
+    let (client_keys, server_keys) = key_block(suite, &master, client_random, server_random);
     (master, client_keys, server_keys)
 }
 
@@ -1703,6 +1711,42 @@ mod tests {
     }
 
     #[test]
+    fn aead_uses_the_negotiated_nonce_layout_and_exact_wire_length() {
+        let keys = Tls12Keys {
+            key: [0x42; 32],
+            iv: [0x24; 12],
+        };
+        let seq = 0x0102_0304_0506_0708;
+        let data = b"test";
+        for suite in CLIENT_SUITES_12 {
+            let record = seal_record(*suite, &keys, seq, CONTENT_APPLICATION_DATA, data).unwrap();
+            let mut header: [u8; 5] = record[..5].try_into().unwrap();
+            let body = &record[5..];
+            match suite.record_cipher() {
+                RecordCipher::Gcm => {
+                    assert_eq!(body.len(), 8 + data.len() + 16);
+                    assert_eq!(&body[..8], &seq.to_be_bytes());
+                }
+                RecordCipher::ChaCha20Poly1305 => {
+                    assert_eq!(body.len(), data.len() + 16);
+                    let nonce = [
+                        0x24, 0x24, 0x24, 0x24, 0x25, 0x26, 0x27, 0x20, 0x21, 0x22, 0x23, 0x2c,
+                    ];
+                    let aad = record_aad(seq, CONTENT_APPLICATION_DATA, VERSION_12, data.len());
+                    assert_eq!(
+                        body,
+                        super::super::crypto::chacha20poly1305::seal(&keys.key, &nonce, &aad, data)
+                    );
+                }
+            }
+            assert_eq!(record.len(), suite.wire_overhead() + data.len());
+            assert!(open_record(*suite, &keys, seq + 1, &header, body.to_vec()).is_err());
+            header[4] ^= 1;
+            assert!(open_record(*suite, &keys, seq, &header, body.to_vec()).is_err());
+        }
+    }
+
+    #[test]
     fn record_roundtrip_all_suites() {
         for suite in CLIENT_SUITES_12 {
             let keys = Tls12Keys {
@@ -2016,6 +2060,16 @@ mod tests {
         let ch = parse_client_hello12(&body).expect("parse");
         assert!(ch.offered_renegotiation);
 
+        // Reject an initial handshake carrying non-empty renegotiated data
+        // and reject a duplicate extension even if each value is empty.
+        let mut bad = body.clone();
+        *bad.last_mut().unwrap() = 1;
+        assert!(parse_client_hello12(&bad).is_err());
+        let ext_len = body.len() - ext.len() - 2;
+        body[ext_len..ext_len + 2].copy_from_slice(&((2 * ext.len()) as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        assert!(parse_client_hello12(&body).is_err());
+
         // Without the extension the flag must stay false.
         let mut body2 = Vec::new();
         body2.extend_from_slice(&[0x03, 0x03]);
@@ -2026,5 +2080,13 @@ mod tests {
         body2.extend_from_slice(&[0x00, 0x00]); // no extensions
         let ch2 = parse_client_hello12(&body2).expect("parse");
         assert!(!ch2.offered_renegotiation);
+
+        body2.splice(35..39, [0, 4, 0xc0, 0x2f, 0, 0xff]);
+        let scsv = parse_client_hello12(&body2).unwrap();
+        assert!(scsv.offered_renegotiation);
+        assert_eq!(
+            scsv.offered_suites,
+            [0xc02f, TLS_EMPTY_RENEGOTIATION_INFO_SCSV]
+        );
     }
 }

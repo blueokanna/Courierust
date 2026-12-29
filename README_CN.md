@@ -73,7 +73,7 @@ HTTP/2 优先复用仍有流额度的连接，其中空闲连接优先。全部�
 
 ### TCP 就绪事件与工作线程通知
 
-接收连接的线程和工作线程将控制消息入队后，通过一对回环套接字发送通知。事件循环使用 Winsock `WSAPoll` 或 POSIX `poll` 同时监听通知读端和客户端套接字。新连接和任务完成通知可以中断阻塞等待。事件循环每批最多分派 16 个就绪连接 ID。
+事件循环通过 Winsock `WSAPoll` 或 POSIX `poll` 同时监听客户端套接字和回环通知套接字。每批最多入队 16 个就绪连接 ID，唤醒一个等待中的工作线程。工作线程先提交完成消息，再通知事件循环。一次唤醒可以处理多条完成消息。没有已注册的客户端套接字时，事件循环直接等待控制通道。
 
 `ServerHandle::stop()` 通知 TCP 接收循环及两个事件循环停止。`join()` 等待服务器释放 TCP 监听套接字及 HTTP/3 的 UDP 套接字。已开始执行的 HTTP/3 处理器仍可能继续运行，其返回结果会被丢弃。
 
@@ -298,7 +298,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 版本 | 密钥交换 | 记录保护 |
 |---|---|---|
 | TLS 1.3（RFC 8446） | X25519 | AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305 |
-| TLS 1.2（RFC 5246、RFC 8422） | 使用 secp256r1 的 ECDHE，配合 RSA 或 ECDSA 认证 | AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305 |
+| TLS 1.2（RFC 5246、RFC 8422） | 使用 P-256 的 ECDHE，客户端也支持 X25519，配合 RSA 或 ECDSA 认证 | AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305 |
 
 `TlsSettings::min_version` 和 `max_version` 默认为 `Tls12..=Tls13`，均设为 `Tls13` 时仅允许 TLS 1.3。实现按 RFC 8446 §4.1.3 检查降级标记。TCP 上的 TLS 1.3 支持使用会话票据和 `psk_dhe_ke` 的 1-RTT 会话恢复，未启用早期数据。
 
@@ -451,11 +451,11 @@ flowchart TB
 
 `benches/` 工作区测量吞吐量、延迟和内存分配。各套件分别定义采样方法和报告的百分位数。
 
-- HTTP/1.1 客户端固定同一个 Hyper 对端，对照 1 和 8 个工作线程下的 P50、P99 与吞吐量。服务端记录空闲连接内存、低速发送期间的正常请求延迟以及请求头超时。
+- HTTP/1.1 客户端对照（`layer=client`）固定 Hyper，使用 1 和 8 个工作线程发送 GET 请求并读取 1 KiB 响应。服务端对照（`layer=server`）固定单工作线程的 reqwest，从两个服务端分别读取 1 KiB 和 64 KiB 响应。设置 `BENCH_H1_ONLY=1` 可单独运行这组对照。另测空闲连接堆内存、低速发送期间的正常请求延迟以及请求头绝对超时。
 - HTTP/2 按 Hyper SETTINGS 流额度、载荷、连接上限和工作线程数扫描，记录实际在途流峰值和等待流名额的时间。
 - HTTP/3 经 UDP 中继测量新建和复用的 QUIC 连接，按并发度和网络条件记录实际 RTT 与丢包。同一矩阵可对照本地对端和第二台运行器上的远端对端。
-- TLS 1.2 与 TLS 1.3 固定 rustls 对端，对照完整握手和复用连接回显。记录层诊断另测单向传输、线程 CPU 时间、Rust 分配请求以及每次传输层读写的实际字节数。
-- gRPC 固定 tonic 服务端，以 1 KiB 消息逐条记录客户端流和双向流的入队、DATA 写出、对端读取及最终状态。
+- TLS 1.2 与 1.3 使用 rustls 和 AWS-LC 对端，固定证书校验、ALPN、密码套件和密钥交换组。完整握手包含 TCP 建连并禁用恢复。已建连回显和单向传输分开测量。`BENCH_TLS_DIAGNOSTICS=1` 记录两端线程 CPU 时间、Rust 分配请求及传输层读写大小。HTTPS 延迟需要独立的端到端测量。
+- `BENCH_GRPC_UNARY_SCAN=1` 固定 tonic 服务端，在 HTTP/2 DATA 边界附近选取九档载荷对照两个客户端。`BENCH_GRPC_UNARY_PHASES=1` 以同一 tonic 处理器入口为界测量请求和响应阶段。独立跟踪请求写出、响应帧、消息组装及最终状态。客户端流和双向流另以 1 KiB 消息逐条记录时间线。
 - [WebSocket](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md)（`--bench ws`）测量编解码、回显和单向推送。编解码耗时取 15 个样本的中位数，回显耗时取 3 次运行的中位数。
 - [复杂度](https://github.com/blueokanna/Courierust/blob/main/benches/COMPLEXITY.md)（`--bench complexity`）按输入规模拟合单次操作开销，另行测量空闲连接的内存占用。预热后，`measure` 取 3 次运行中的最短耗时，分配次数和申请字节数取自第 1 次运行。
 - [客户端分配](https://github.com/blueokanna/Courierust/blob/main/benches/src/client_allocations.rs)（`--bench client_allocations`）统计 HTTP/1 调用线程从 `Client::execute` 到收集响应体的内存分配。计数前已构造请求。每组预热 3 次，随后采集 9 次，按分配次数、累计申请字节数和单次申请至少 1 MiB 的次数依次排序，输出居中的整条记录。`realloc` 按新申请大小计数。重试组首次尝试即成功。申请字节数是累计值，峰值存活内存需单独测量。

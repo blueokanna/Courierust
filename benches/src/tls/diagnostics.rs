@@ -2,8 +2,8 @@
 //! The ordinary latency matrix uses the same TLS configurations without I/O timing.
 
 use super::{accept, connect, server_configs, CaseFilter, Transport, Version, VERSIONS};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::{Cell, RefCell};
+use crate::thread_allocations::{self, Allocations};
+use std::cell::RefCell;
 use std::io;
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -15,53 +15,8 @@ const SIZES: &[usize] = &[
 const SIDES: [&str; 2] = ["rustls-aws-lc", "courierust"];
 const WAIT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy, Default)]
-struct Allocations {
-    calls: u64,
-    requested_bytes: u64,
-}
-
 thread_local! {
-    static ALLOCATIONS: Cell<Option<Allocations>> = const { Cell::new(None) };
     static SOCKET: RefCell<Option<SocketCost>> = const { RefCell::new(None) };
-}
-
-struct Allocator;
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
-
-fn allocated(size: usize) {
-    let _ = ALLOCATIONS.try_with(|counter| {
-        if let Some(mut value) = counter.get() {
-            value.calls = value.calls.saturating_add(1);
-            value.requested_bytes = value.requested_bytes.saturating_add(size as u64);
-            counter.set(Some(value));
-        }
-    });
-}
-
-// SAFETY: Forward pointers and layouts unchanged. The observer uses only
-// const-initialized thread-local counters and cannot allocate or unwind.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        allocated(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        allocated(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        allocated(size);
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -110,17 +65,22 @@ impl Calls {
         use std::fmt::Write as _;
         assert_eq!(self.out_of_range, 0, "unexpected socket transfer size");
         let mut sizes = String::new();
+        let mut total_calls = 0;
+        let mut total_bytes = 0;
         for (bytes, count) in self
             .histogram
             .iter()
             .enumerate()
             .filter(|(_, count)| **count != 0)
         {
+            total_calls += u64::from(*count);
+            total_bytes += bytes as u64 * u64::from(*count);
             if !sizes.is_empty() {
                 sizes.push(',');
             }
             write!(sizes, "{bytes}:{count}").unwrap();
         }
+        assert_eq!((total_calls, total_bytes), (self.count, self.bytes));
         if sizes.is_empty() {
             return "-".into();
         }
@@ -301,9 +261,7 @@ fn measure(socket_cost: SocketCost, operation: impl FnOnce()) -> Round {
     let cpu = thread_cpu_ns();
     let cycle = thread_cycles();
     let started = Instant::now();
-    ALLOCATIONS.set(Some(Allocations::default()));
-    operation();
-    let alloc = ALLOCATIONS.take().unwrap();
+    let ((), alloc) = thread_allocations::measure(operation);
     let ended = Instant::now();
     let cycles = thread_cycles()
         .zip(cycle)
@@ -403,6 +361,10 @@ impl Case<'_> {
                 .duration_since(started.unwrap());
             (client, server, wall)
         });
+        // The warmup drains both endpoints before the barrier. Every byte
+        // measured at one end must therefore be counted at the other end.
+        assert_eq!(client.socket.writes.bytes, server.socket.reads.bytes);
+        assert_eq!(server.socket.writes.bytes, client.socket.reads.bytes);
         self.report("client", client, wall);
         self.report("server", server, wall);
     }
@@ -433,9 +395,10 @@ pub(super) fn run(requests: usize, repetitions: usize, warmup: usize) {
     println!("META|suite=tls_record|scope=both_endpoint_threads|requests={requests}|repetitions={repetitions}|warmup={warmup}|certificate=bench_h3_p256|alpn=courierust-benchmark|verify=true|resumption=disabled|tcp_nodelay=true|io=TcpStream_api|sizes=actual_wire_bytes:count|allocator=rust_global|prefix_bytes=0|measurement=requests");
     #[cfg(target_arch = "x86_64")]
     println!(
-        "META|aesni={}|pclmulqdq={}",
+        "META|aesni={}|pclmulqdq={}|ssse3={}",
         std::is_x86_feature_detected!("aes"),
-        std::is_x86_feature_detected!("pclmulqdq")
+        std::is_x86_feature_detected!("pclmulqdq"),
+        std::is_x86_feature_detected!("ssse3")
     );
     let mut selected = 0;
     for version in VERSIONS {

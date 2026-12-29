@@ -2,7 +2,8 @@
 //! `COURIERUST_TLS_MAX_VERSION` (e.g. `TLSv1.2`) pin the ClientHello. A
 //! TLS 1.2-only peer (OpenSSL `s_server -tls1_2`) accepts a dual-version
 //! ClientHello when supported_versions advertises both 0x0304 and 0x0303.
-//! Keep the default version window in the interoperability test to cover fallback.
+//! Pin both bounds for version-specific tests. The rustls peer also runs
+//! with the default version window.
 //! The mirror direction (a Courierust TLS server validated by curl /
 //! openssl s_client) reuses the `network` server mode.
 
@@ -12,14 +13,12 @@ use courierust::courierust_http::request::Request;
 use courierust::courierust_tls::TlsVersion;
 
 fn version_from_env(name: &str, fallback: TlsVersion) -> TlsVersion {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| match v.as_str() {
-            "TLSv1.2" | "TLSv1_2" | "1.2" => Some(TlsVersion::Tls12),
-            "TLSv1.3" | "TLSv1_3" | "1.3" => Some(TlsVersion::Tls13),
-            _ => None,
-        })
-        .unwrap_or(fallback)
+    match std::env::var(name).as_deref() {
+        Err(std::env::VarError::NotPresent) => fallback,
+        Ok("TLSv1.2" | "TLSv1_2" | "1.2") => TlsVersion::Tls12,
+        Ok("TLSv1.3" | "TLSv1_3" | "1.3") => TlsVersion::Tls13,
+        _ => panic!("{name} must specify TLS 1.2 or TLS 1.3"),
+    }
 }
 
 fn main() {
@@ -71,11 +70,25 @@ fn main() {
         }
     };
     let code = resp.status.as_u16();
-    let body_len = resp
+    if http2 {
+        assert_eq!(resp.version, courierust::courierust_http::Version::HTTP_2);
+    } else {
+        assert!(matches!(
+            resp.version,
+            courierust::courierust_http::Version::HTTP_10
+                | courierust::courierust_http::Version::HTTP_11
+        ));
+    }
+    let body = resp
         .body
         .collect()
-        .expect("TLS response body was incomplete")
-        .len();
+        .expect("TLS response body was incomplete");
+    let body_len = body.len();
+    if let Ok(expected) = std::env::var("COURIERUST_TLS_EXPECT_BODY") {
+        assert_eq!(&body[..], expected.as_bytes(), "unexpected TLS response");
+    } else {
+        assert!(body_len > 0, "empty TLS response");
+    }
     if code != 200 {
         println!("TLSINTEROP|role=client|peer=external|protocol={proto}|status=failed|http={code}");
         std::process::exit(1);

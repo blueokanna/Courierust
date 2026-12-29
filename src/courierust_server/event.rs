@@ -40,14 +40,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod dispatch;
+use dispatch::{Dispatcher, Workers};
+
 /// Per-line / per-header-block limits (mirror the blocking server).
 const MAX_LINE: usize = 64 * 1024;
 const MAX_HEADERS: usize = 1024;
 const MAX_HEADER_BLOCK: usize = 1024 * 1024;
 
-/// How many ready connection ids travel in one dispatch message to the
-/// event workers. Batching amortizes the shared channel + mutex so a
-/// burst of ready connections cannot serialize one send/recv per id.
+/// Maximum ready connections a worker takes under one queue lock.
 const DISPATCH_BATCH: usize = 16;
 
 /// Poll cadence for a parked streaming response body (ms).
@@ -310,7 +311,9 @@ struct IncrRequest {
 impl IncrRequest {
     fn new(body_limit: usize, header_limit: usize, trace: bool) -> Self {
         Self {
-            buf: Vec::with_capacity(8192),
+            // fill() reads into worker-local storage. Retain only the
+            // capacity actually needed by this connection's requests.
+            buf: Vec::new(),
             pos: 0,
             line: Vec::with_capacity(128),
             req_line: Vec::new(),
@@ -377,9 +380,13 @@ impl IncrRequest {
         }
     }
 
-    /// Drop the consumed prefix once it grows large.
+    /// Reuse the allocation when all input has been consumed. A partial
+    /// request keeps its suffix until compaction is worthwhile.
     fn compact(&mut self) {
-        if self.pos >= 64 * 1024 {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 64 * 1024 {
             self.buf.drain(..self.pos);
             self.pos = 0;
         }
@@ -456,7 +463,9 @@ impl IncrRequest {
                     if self.line.len() >= MAX_LINE {
                         return Err(Error::overflow("request line too long"));
                     }
-                    self.req_line = core::mem::take(&mut self.line);
+                    // finish_request clears the previous request line. Swap
+                    // the two scratch buffers so headers reuse its capacity.
+                    core::mem::swap(&mut self.req_line, &mut self.line);
                     self.phase = Phase::Headers;
                     Ok(true)
                 }
@@ -709,8 +718,10 @@ struct EventConn {
     /// Late-bound reactor wakeup, installed by the worker.
     wake_slot: Arc<crate::courierust_server::ws::WakeSlot>,
     reader: IncrRequest,
-    /// Full response bytes pending write.
+    /// Response head, small body or one streaming chunk.
     out: Vec<u8>,
+    /// Large immutable bodies keep their original allocation until sent.
+    out_body: Bytes,
     /// Write cursor into `out`.
     out_pos: usize,
     /// Body of a streaming response that is still being produced. The
@@ -757,6 +768,7 @@ impl EventConn {
             wake_slot,
             reader: IncrRequest::new(body_limit, header_limit, trace),
             out: Vec::new(),
+            out_body: Bytes::new(),
             out_pos: 0,
             stream_rx: None,
             wake_armed: false,
@@ -773,7 +785,7 @@ impl EventConn {
     /// wait: the parked-direction of a connection is not stored in the
     /// registries, it is derived from this fact.
     fn has_pending_output(&self) -> bool {
-        self.out_pos < self.out.len()
+        self.out_pos < self.out.len() || !self.out_body.is_empty()
     }
 
     /// Install the reactor's wake callback into this connection, once.
@@ -831,7 +843,7 @@ impl EventConn {
         queue: Option<Duration>,
     ) -> Result<StepOutcome> {
         loop {
-            if self.out_pos < self.out.len() {
+            if self.has_pending_output() {
                 let outcome = self.write_more()?;
                 match outcome {
                     StepOutcome::Idle => {}
@@ -875,16 +887,11 @@ impl EventConn {
                     kind: crate::courierust_error::ErrorKind::Timeout,
                     ..
                 }) => {
-                    self.out.clear();
-                    let (keep_alive, stream) = build_response(
+                    self.stage_response(
                         crate::courierust_server::h1::error_response(408, "request header timeout"),
                         true,
                         false,
-                        &mut self.out,
                     )?;
-                    self.keep_alive = keep_alive;
-                    self.out_pos = 0;
-                    self.set_stream(stream);
                     return self.write_more();
                 }
                 Err(error) => return Err(error),
@@ -903,16 +910,11 @@ impl EventConn {
                     if let Some(reason) =
                         courierust_h1::host_header_error(req.version, &req.headers)
                     {
-                        self.out.clear();
-                        let (keep_alive, stream) = build_response(
+                        self.stage_response(
                             crate::courierust_server::h1::error_response(400, reason),
                             request_close,
                             is_head,
-                            &mut self.out,
                         )?;
-                        self.out_pos = 0;
-                        self.set_stream(stream);
-                        self.keep_alive = keep_alive;
                         let outcome = self.write_more()?;
                         match outcome {
                             StepOutcome::Idle => continue,
@@ -924,12 +926,7 @@ impl EventConn {
                     match self.websocket_decision(handler, &req, config)? {
                         WsDecision::Pass => {}
                         WsDecision::Respond(resp) => {
-                            self.out.clear();
-                            let (keep_alive, stream) =
-                                build_response(resp, request_close, is_head, &mut self.out)?;
-                            self.out_pos = 0;
-                            self.set_stream(stream);
-                            self.keep_alive = keep_alive;
+                            self.stage_response(resp, request_close, is_head)?;
                             let outcome = self.write_more()?;
                             match outcome {
                                 StepOutcome::Idle => continue,
@@ -957,12 +954,7 @@ impl EventConn {
                     match handler.tunnel(&req) {
                         crate::courierust_server::TunnelReply::Pass => {}
                         crate::courierust_server::TunnelReply::Refuse(resp) => {
-                            self.out.clear();
-                            let (keep_alive, stream) =
-                                build_response(resp, request_close, is_head, &mut self.out)?;
-                            self.out_pos = 0;
-                            self.set_stream(stream);
-                            self.keep_alive = keep_alive;
+                            self.stage_response(resp, request_close, is_head)?;
                             let outcome = self.write_more()?;
                             match outcome {
                                 StepOutcome::Idle => continue,
@@ -995,19 +987,22 @@ impl EventConn {
                     if let Some(timing) = &mut timing {
                         timing.handled();
                     }
-                    self.out.clear();
-                    let (keep_alive, stream) =
-                        build_response(resp, request_close, is_head, &mut self.out)?;
+                    self.stage_response(resp, request_close, is_head)?;
                     if let Some(mut timing) = timing {
-                        timing.built(stream.is_some());
+                        timing.built(self.stream_rx.is_some());
                         self.timing = Some(Box::new(timing));
                     }
-                    self.out_pos = 0;
-                    self.set_stream(stream);
-                    self.keep_alive = keep_alive;
                     let outcome = self.write_more()?;
                     match outcome {
                         StepOutcome::Idle => {
+                            if self.stream_rx.is_none() && self.reader.pos == self.reader.buf.len()
+                            {
+                                // No pipelined input. Preserve the absolute next-head
+                                // deadline without a speculative nonblocking recv.
+                                self.reader.compact();
+                                self.reader.header_started_at = Some(Instant::now());
+                                return Ok(StepOutcome::Idle);
+                            }
                             continue;
                         }
                         StepOutcome::Close if self.stream_rx.is_some() => continue,
@@ -1087,19 +1082,14 @@ impl EventConn {
 
     /// Write pending output; returns the continuation.
     fn write_more(&mut self) -> Result<StepOutcome> {
-        while self.out_pos < self.out.len() {
-            if let Some(writes) = &self.writes {
-                writes.fetch_add(1, Ordering::Relaxed);
-            }
-            let mut w: &TcpStream = &self.socket;
-            match std::io::Write::write(&mut w, &self.out[self.out_pos..]) {
-                Ok(0) => return Err(Error::eof()),
-                Ok(n) => self.out_pos += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    return Ok(StepOutcome::NeedWrite);
-                }
-                Err(e) => return Err(Error::io(e.to_string())),
-            }
+        if !drain_response(
+            &mut self.socket.as_ref(),
+            &self.out,
+            &mut self.out_pos,
+            &mut self.out_body,
+            self.writes.as_deref(),
+        )? {
+            return Ok(StepOutcome::NeedWrite);
         }
         self.out.clear();
         self.out_pos = 0;
@@ -1175,38 +1165,76 @@ impl EventConn {
             Err(refusal) => Ok(WsDecision::Respond(refusal.response())),
         }
     }
+
+    /// Stage a response without collecting a stream or retaining a large
+    /// body allocation in the connection's reusable header buffer.
+    fn stage_response(
+        &mut self,
+        resp: Response<Body>,
+        request_close: bool,
+        is_head: bool,
+    ) -> Result<()> {
+        debug_assert!(!self.has_pending_output());
+        self.out.clear();
+        self.out_pos = 0;
+        self.keep_alive = super::h1::response_wire_head(&resp, request_close, &mut self.out)?;
+        let stream = match resp.body {
+            _ if is_head => None,
+            Body::Empty => None,
+            Body::Bytes(bytes) => {
+                if bytes.len() <= 4096 {
+                    self.out.extend_from_slice(&bytes);
+                } else {
+                    self.out_body = bytes;
+                }
+                None
+            }
+            Body::Channel(rx) => Some(ChannelStream::raw(rx)),
+            Body::Stream(stream) => Some(stream),
+        };
+        self.set_stream(stream);
+        Ok(())
+    }
 }
 
-/// Serialize the response head (and any in-memory body) into `out`,
-/// returning the keep-alive decision and, for a channel body, the stream
-/// the caller must pump.
-///
-/// The caller owns the buffer (`out` is the connection's write buffer),
-/// so steady-state responses perform no per-request allocation.
-/// `request_close` reflects a request `Connection: close` token, which
-/// forces the connection closed (RFC 7230 §6.3).
-///
-/// A channel body is deliberately *not* buffered here: collecting it
-/// would hold a whole (possibly endless) stream in memory before the
-/// first byte reaches the client, and a producer that stalls would end
-/// up closing the connection as if the response were complete.
-fn build_response(
-    resp: Response<Body>,
-    request_close: bool,
-    is_head: bool,
-    out: &mut Vec<u8>,
-) -> Result<(bool, Option<ChannelStream>)> {
-    let keep_alive = crate::courierust_server::h1::response_wire_head(&resp, request_close, out)?;
-    match resp.body {
-        _ if is_head => Ok((keep_alive, None)),
-        Body::Empty => Ok((keep_alive, None)),
-        Body::Bytes(b) => {
-            out.extend_from_slice(&b);
-            Ok((keep_alive, None))
+/// Return false on backpressure. Only advance the cursors for bytes the
+/// transport accepted, including writes crossing the head/body boundary.
+fn drain_response(
+    writer: &mut impl std::io::Write,
+    out: &[u8],
+    pos: &mut usize,
+    body: &mut Bytes,
+    writes: Option<&AtomicUsize>,
+) -> Result<bool> {
+    use std::io::{ErrorKind, IoSlice};
+    while *pos < out.len() || !body.is_empty() {
+        if let Some(writes) = writes {
+            writes.fetch_add(1, Ordering::Relaxed);
         }
-        Body::Channel(rx) => Ok((keep_alive, Some(ChannelStream::raw(rx)))),
-        Body::Stream(stream) => Ok((keep_alive, Some(stream))),
+        let head = &out[*pos..];
+        let result = if body.is_empty() || head.len() >= i32::MAX as usize {
+            writer.write(head)
+        } else if head.is_empty() {
+            writer.write(body)
+        } else {
+            // Keep the entire WSASend request within a signed 32-bit count.
+            let limit = body.len().min(i32::MAX as usize - head.len());
+            writer.write_vectored(&[IoSlice::new(head), IoSlice::new(&body[..limit])])
+        };
+        match result {
+            Ok(0) => return Err(Error::eof()),
+            Ok(n) => {
+                *pos += n.min(head.len());
+                if n > head.len() {
+                    *body = body.slice_from(n - head.len());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(Error::io(e.to_string())),
+        }
     }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------
@@ -1225,8 +1253,7 @@ pub(crate) fn serve_event(
     stop: crate::courierust_server::ServerStop,
 ) -> std::io::Result<()> {
     let (msg_tx, msg_rx) = channel::<EventMsg>();
-    let (ready_tx, ready_rx) = channel::<ReadyBatch>();
-    let ready_rx = Arc::new(std::sync::Mutex::new(ready_rx));
+    let (ready_tx, ready_rx) = dispatch::queue();
     let registries = Registries::new();
     let (wake_reader, wake_writer) = wakeup_pair()?;
     let wake_writer = Arc::new(wake_writer);
@@ -1340,12 +1367,12 @@ fn h1_body_next_deadline(registries: &Registries) -> Option<Instant> {
 /// Nothing is looked up first: the worker that receives the id resolves
 /// it, so a wake that arrives after its connection closed costs one
 /// lookup instead of risking a registration of a recycled descriptor.
-fn wake_connection(id: usize, poller: &mut Poller, ready_tx: &Sender<ReadyBatch>) {
+fn wake_connection(id: usize, poller: &mut Poller, ready_tx: &Dispatcher) {
     if id == WAKE_ID {
         return;
     }
     poller.unregister(id);
-    let _ = ready_tx.send(ReadyBatch::new(vec![id]));
+    ready_tx.dispatch(vec![id]);
 }
 
 /// The earliest keepalive/close deadline across the live WebSocket
@@ -1400,12 +1427,7 @@ struct Reactor<'a> {
 /// Apply one control message to the poller / pending / activity state.
 /// Used by both the message-drain path and the block-on-channel path, so
 /// a message consumed from the channel is never dropped.
-fn handle_msg(
-    msg: EventMsg,
-    reactor: Reactor<'_>,
-    registries: &Registries,
-    ready_tx: &Sender<ReadyBatch>,
-) {
+fn handle_msg(msg: EventMsg, reactor: Reactor<'_>, registries: &Registries, ready_tx: &Dispatcher) {
     let Reactor {
         poller,
         pending,
@@ -1466,7 +1488,7 @@ fn handle_msg(
 /// wake pipe and *one* context — a signature that grows a parameter per
 /// feature is how a loop stops being readable.
 struct LoopContext {
-    ready_tx: Sender<ReadyBatch>,
+    ready_tx: Dispatcher,
     handler: Arc<dyn Handler>,
     config: Arc<ServerConfig>,
     pool: Arc<crate::courierust_pool::ThreadPool>,
@@ -1500,6 +1522,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
         if stop.is_requested() {
             return;
         }
+        ready_tx.arm();
         let mut drained = 0usize;
         loop {
             match msg_rx.try_recv() {
@@ -1527,6 +1550,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
         }
 
         if poller.is_empty() {
+            ready_tx.wait_on_channel();
             match msg_rx.recv_timeout(Duration::from_millis(poll_timeout as u64)) {
                 Ok(msg) => handle_msg(
                     msg,
@@ -1733,11 +1757,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
             activity.insert(id, now);
             to_dispatch.push(id);
         }
-        if !to_dispatch.is_empty() {
-            for chunk in to_dispatch.chunks(DISPATCH_BATCH) {
-                let _ = ready_tx.send(ReadyBatch::new(chunk.to_vec()));
-            }
-        }
+        ready_tx.dispatch(to_dispatch);
         if let Some(t) = idle_timeout {
             let near_idle = next_idle
                 .map(|next| next <= Duration::from_millis(poll_timeout as u64))
@@ -1855,28 +1875,23 @@ fn drive_websocket(
 }
 
 /// One event worker: processes a *batch* of ready connections and
-/// re-registers the survivors. Each processed connection is followed by a
-/// wake byte, so the event loop re-registers it without waiting for a
-/// poll tick.
+/// re-registers the survivors. A worker interrupts a socket wait once per
+/// reactor turn. A reactor parked on the channel already wakes on send.
 fn event_worker(
-    ready_rx: Arc<std::sync::Mutex<Receiver<ReadyBatch>>>,
+    ready_rx: Arc<Workers>,
     registries: Registries,
     handler: &dyn Handler,
     config: &ServerConfig,
     msg_tx: &Sender<EventMsg>,
     wake_writer: &Arc<TcpStream>,
 ) {
-    loop {
-        let batch = match crate::lock(&ready_rx).recv() {
-            Ok(batch) => batch,
-            Err(_) => return,
-        };
+    while let Some(batch) = ready_rx.next() {
         for id in batch.ids {
             let queue = batch.queued_at.map(|at| at.elapsed());
             let ws_conn = crate::lock(&registries.ws).remove(&id);
             if let Some((ws_conn, permit)) = ws_conn {
                 let _ = msg_tx.send(drive_websocket(id, ws_conn, permit, &registries));
-                wake_nudge(wake_writer);
+                ready_rx.notify_reactor(wake_writer);
                 continue;
             }
             let (mut conn, permit) = match crate::lock(&registries.h1).remove(&id) {
@@ -1910,7 +1925,7 @@ fn event_worker(
                     let want_write = matches!(outcome, StepOutcome::NeedWrite);
                     crate::lock(&registries.h1).insert(id, (conn, permit));
                     let _ = msg_tx.send(EventMsg::Register { id, fd, want_write });
-                    wake_nudge(wake_writer);
+                    ready_rx.notify_reactor(wake_writer);
                 }
                 StepOutcome::Close => {
                     let _ = msg_tx.send(EventMsg::Unregister {
@@ -1918,7 +1933,7 @@ fn event_worker(
                         socket: conn.socket,
                         permit: Some(permit),
                     });
-                    wake_nudge(wake_writer);
+                    ready_rx.notify_reactor(wake_writer);
                 }
                 StepOutcome::Tunnel(job) => {
                     let TunnelJob {
@@ -1932,7 +1947,7 @@ fn event_worker(
                         socket: conn.socket,
                         permit: None,
                     });
-                    wake_nudge(wake_writer);
+                    ready_rx.notify_reactor(wake_writer);
                     let _ = std::thread::Builder::new()
                         .name("courierust-tunnel".into())
                         .spawn(move || {
@@ -1955,7 +1970,7 @@ fn event_worker(
                     }));
                     drop(conn);
                     let _ = msg_tx.send(drive_websocket(id, ws_conn, permit, &registries));
-                    wake_nudge(wake_writer);
+                    ready_rx.notify_reactor(wake_writer);
                 }
             }
         }
@@ -2164,6 +2179,98 @@ mod tests {
             read_timeout: Some(Duration::from_millis(50)),
             ..ServerConfig::default()
         }
+    }
+
+    #[test]
+    fn vectored_output_resumes_across_the_header_boundary_and_releases_the_body() {
+        use std::io::{self, ErrorKind, IoSlice, Write};
+        struct Limited {
+            wire: Vec<u8>,
+            limit: usize,
+            interrupt: bool,
+        }
+        impl Write for Limited {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(bytes)])
+            }
+            fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+                if core::mem::take(&mut self.interrupt) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                if self.limit == 0 {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                let before = self.wire.len();
+                for part in parts {
+                    let n = self.limit.min(part.len());
+                    self.wire.extend_from_slice(&part[..n]);
+                    self.limit -= n;
+                }
+                Ok(self.wire.len() - before)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut conn, _peer) = conn_pair();
+        let bytes = Bytes::from(vec![0x5a; 64 * 1024]);
+        let response =
+            || Response::<Body>::with_status(200.into()).with_body(Body::Bytes(bytes.clone()));
+        conn.stage_response(response(), false, false).unwrap();
+        assert_eq!(conn.out_body.as_ptr(), bytes.as_ptr());
+        assert!(conn.out.capacity() < bytes.len());
+        let head_len = conn.out.len();
+        let mut expected = conn.out.clone();
+        expected.extend_from_slice(&bytes);
+        let mut writer = Limited {
+            wire: Vec::new(),
+            limit: 0,
+            interrupt: false,
+        };
+        for limit in [head_len - 1, 4, 4096, bytes.len()] {
+            writer.limit = limit;
+            writer.interrupt = true;
+            let end = expected.len().min(writer.wire.len() + limit);
+            let done = drain_response(
+                &mut writer,
+                &conn.out,
+                &mut conn.out_pos,
+                &mut conn.out_body,
+                None,
+            )
+            .unwrap();
+            assert_eq!(writer.wire, expected[..end]);
+            assert_eq!(done, end == expected.len());
+            assert_eq!(conn.has_pending_output(), !done);
+        }
+        assert_eq!(writer.wire, expected);
+        assert!(conn.out_body.is_empty());
+        conn.stage_response(response(), false, true).unwrap();
+        assert!(conn.out_body.is_empty());
+        assert_eq!(&conn.out, &expected[..head_len]);
+        assert!(matches!(conn.write_more().unwrap(), StepOutcome::Idle));
+        conn.stage_response(response(), true, true).unwrap();
+        assert!(matches!(conn.write_more().unwrap(), StepOutcome::Close));
+    }
+
+    #[test]
+    fn keep_alive_preserves_buffered_requests_and_the_next_deadline() {
+        let (mut conn, _peer) = conn_pair();
+        let requests = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(2);
+        conn.reader.buf.extend_from_slice(&requests);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let handler = move |_: Request<Body>| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Response::<Body>::with_status(200.into())
+        };
+        assert!(matches!(
+            conn.step(&handler, &test_config(), None).unwrap(),
+            StepOutcome::Idle
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(conn.reader.buf.is_empty());
+        assert!(conn.reader.header_started_at.is_some());
     }
 
     /// A chunk produced by the handler fires the wake the worker armed

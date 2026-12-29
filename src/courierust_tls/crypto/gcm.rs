@@ -55,23 +55,31 @@ fn ghash_portable(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
 
 #[inline]
 fn hash_blocks(aad: &[u8], ct: &[u8], mut process: impl FnMut(u128)) {
-    for data in [aad, ct] {
-        let mut chunks = data.chunks_exact(16);
-        for block in &mut chunks {
-            process(u128::from_be_bytes(
-                block.try_into().expect("complete GHASH block"),
-            ));
-        }
-        let tail = chunks.remainder();
-        if !tail.is_empty() {
-            let mut block = [0u8; 16];
-            block[..tail.len()].copy_from_slice(tail);
-            process(u128::from_be_bytes(block));
-        }
+    padded_blocks(aad, &mut process);
+    padded_blocks(ct, &mut process);
+    process(length_block(aad, ct));
+}
+
+#[inline]
+fn padded_blocks(data: &[u8], mut process: impl FnMut(u128)) {
+    let mut chunks = data.chunks_exact(16);
+    for block in &mut chunks {
+        process(u128::from_be_bytes(
+            block.try_into().expect("complete GHASH block"),
+        ));
     }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        let mut block = [0u8; 16];
+        block[..tail.len()].copy_from_slice(tail);
+        process(u128::from_be_bytes(block));
+    }
+}
+
+fn length_block(aad: &[u8], ct: &[u8]) -> u128 {
     let la = (aad.len() as u128) * 8;
     let lc = (ct.len() as u128) * 8;
-    process((la << 64) | lc);
+    (la << 64) | lc
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -94,20 +102,14 @@ fn cipher_block(aes: &Aes, v: u128) -> u128 {
 /// Only the last, partial block needs a byte-wise path.
 fn gctr(aes: &Aes, j0: u128, data: &mut [u8]) {
     let mut counter = inc32(j0);
-    let mut groups = data.chunks_exact_mut(64);
-    for group in &mut groups {
-        let mut keystream = core::array::from_fn(|_| {
-            let block = counter.to_be_bytes();
-            counter = inc32(counter);
-            block
-        });
-        aes.encrypt_four(&mut keystream);
-        for (block, key) in group.chunks_exact_mut(16).zip(keystream) {
-            let block: &mut [u8; 16] = block.try_into().expect("complete GCTR block");
-            *block = (u128::from_be_bytes(*block) ^ u128::from_be_bytes(key)).to_be_bytes();
-        }
-    }
-    let mut blocks = groups.into_remainder().chunks_exact_mut(16);
+    #[cfg(target_arch = "x86_64")]
+    let data = {
+        let done = aes.xor_counters(counter, data);
+        let low = (counter as u32).wrapping_add((done / 16) as u32);
+        counter = (counter & !0xffff_ffffu128) | u128::from(low);
+        &mut data[done..]
+    };
+    let mut blocks = data.chunks_exact_mut(16);
     for block in &mut blocks {
         let block: &mut [u8; 16] = block.try_into().expect("complete GCTR block");
         *block = (u128::from_be_bytes(*block) ^ cipher_block(aes, counter)).to_be_bytes();
@@ -218,13 +220,11 @@ mod tests {
 
     #[test]
     fn batched_counter_output_matches_single_blocks() {
-        let data = (0..311).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let data = (0..16_385).map(|n| (n % 251) as u8).collect::<Vec<_>>();
         let key = [0xa7; 32];
         for key_len in [16, 32] {
             let aes = Aes::new(&key[..key_len]).unwrap();
-            let j0 = 0x123456789abcdefffffffef_u128;
-            let mut actual = data.clone();
-            gctr(&aes, j0, &mut actual);
+            let j0 = 0x123456789abcdef012345678fffffffd_u128;
             let mut expected = Vec::new();
             let mut counter = j0;
             for chunk in data.chunks(16) {
@@ -232,7 +232,17 @@ mod tests {
                 let mask = cipher_block(&aes, counter).to_be_bytes();
                 expected.extend(chunk.iter().zip(mask).map(|(&byte, mask)| byte ^ mask));
             }
-            assert_eq!(actual, expected);
+            for len in [
+                0, 1, 15, 16, 63, 64, 65, 79, 80, 127, 128, 311, 16_383, 16_384, 16_385,
+            ] {
+                let mut actual = vec![0x7a];
+                actual.extend_from_slice(&data[..len]);
+                actual.push(0x7a);
+                gctr(&aes, j0, &mut actual[1..=len]);
+                assert_eq!(actual[0], 0x7a);
+                assert_eq!(actual[len + 1], 0x7a);
+                assert_eq!(&actual[1..=len], &expected[..len]);
+            }
         }
     }
 
@@ -267,7 +277,10 @@ mod tests {
     fn dispatched_ghash_matches_portable_for_partial_and_large_blocks() {
         for aad_len in [0, 1, 13, 16, 20, 33] {
             let aad = vec![0xa7; aad_len];
-            for size in [0, 1, 15, 16, 17, 31, 32, 1024, 16_384, 65_536] {
+            for size in [
+                0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 16_384,
+                16_385, 65_536,
+            ] {
                 let bytes = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
                 let h = 0x66e94bd4ef8a2c3b884cfa59ca342b2eu128;
                 assert_eq!(ghash(h, &aad, &bytes), ghash_portable(h, &aad, &bytes));

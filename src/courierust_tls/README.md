@@ -6,7 +6,7 @@
 
 | Transport | Key exchange | Record or packet protection | Application protocols |
 |---|---|---|---|
-| TCP with TLS 1.2 | ECDHE on secp256r1, RSA or ECDSA authentication | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | HTTP/1.1, HTTP/2 |
+| TCP with TLS 1.2 | ECDHE on P-256, also X25519 as a client, with RSA or ECDSA authentication | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | HTTP/1.1, HTTP/2 |
 | TCP with TLS 1.3 | X25519 | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | HTTP/1.1, HTTP/2 |
 | QUIC v1 with TLS 1.3 | X25519 | QUIC packet protection per RFC 9001 | HTTP/3 |
 
@@ -14,7 +14,19 @@ HTTP/2 over TLS requires ALPN `h2`. For HTTP/1.1 clients, set `http2 = false` an
 
 The TCP version range defaults to TLS 1.2 through 1.3. To require TLS 1.3, set both `min_version` and `max_version` to `TlsVersion::Tls13`. The TCP stack checks the downgrade markers in RFC 8446 §4.1.3. The default TCP handshake I/O timeout is 10 seconds. The decrypted handshake buffer is limited to 16 MiB.
 
-TLS 1.2 and TLS 1.3 encrypt AES-GCM payloads in the outgoing record buffer and decrypt them in the incoming buffer after tag verification. AES round keys use fixed-size storage. On x86-64, runtime feature detection selects AES-NI for AES rounds and PCLMULQDQ for GHASH, with portable fallbacks.
+The initial ClientHello uses record version `0x0301`. The server sends `0x0303` for ServerHello and HelloRetryRequest. A TLS 1.2 client that offers the empty `renegotiation_info` extension or `TLS_EMPTY_RENEGOTIATION_INFO_SCSV` receives the empty extension in the initial ServerHello. The server does not support renegotiation. Both versions reject ChangeCipherSpec after the handshake.
+
+## Record processing and implementation limits
+
+TCP application data is split at 16,384 plaintext bytes. The reusable write buffer holds four full records including headers, nonces and tags. AES-GCM encrypts directly in this buffer and verifies each incoming tag before decrypting in place. Partial transport writes can require more than one call. A failed encrypted application write closes the stream.
+
+After `Read` delivers the last byte of a record, the next record can reuse its storage. The reader checks the ciphertext length before reserving space. A timeout preserves partial ciphertext separately from readable plaintext. `read_record()` transfers ownership of its result to the caller.
+
+TLS 1.2 AES-GCM sends the write sequence as the eight-byte explicit nonce and accepts the peer’s explicit nonce on read ([RFC 5288 §3](https://www.rfc-editor.org/rfc/rfc5288#section-3)). TLS 1.2 ChaCha20-Poly1305 combines a 12-byte IV with the sequence number and sends no explicit nonce ([RFC 7905 §2](https://www.rfc-editor.org/rfc/rfc7905#section-2)).
+
+On x86-64, AES-NI processes four counter blocks together. GHASH uses PCLMULQDQ when available and combines four blocks per reduction for ciphertexts of at least 128 bytes when SSSE3 is also available. Other CPUs use portable implementations. ECDSA verification uses simultaneous multiplication of public inputs. Signing and P-256 ECDHE retain a fixed-length ladder.
+
+The software AES rounds and AES key expansion use S-box tables. Hardware acceleration and successful interoperability tests do not establish constant-time execution across the stack. Deployments with side-channel requirements need an independent review.
 
 ## Trust anchors and verification
 

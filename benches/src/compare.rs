@@ -155,6 +155,7 @@ fn courierust_server(protocol: Protocol, payload: Payload) -> Peer {
         ServerConfig {
             http2: protocol.uses_http2(),
             threads: 4,
+            event_workers: 4,
             ..Default::default()
         },
         payload,
@@ -941,6 +942,7 @@ fn trace_h1_requests(requests: usize, runtime: &tokio::runtime::Handle) {
                     http2: false,
                     event_driven,
                     threads: 4,
+                    event_workers: 4,
                     ..Default::default()
                 },
                 payload,
@@ -977,6 +979,11 @@ fn main() {
         .build()
         .expect("tokio runtime for async reqwest");
     let handle = runtime.handle().clone();
+    let h1_only = match std::env::var("BENCH_H1_ONLY").as_deref() {
+        Ok("1") => true,
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        _ => panic!("BENCH_H1_ONLY must be 0 or 1"),
+    };
     match std::env::var("BENCH_H1_TRACE_CASES").as_deref() {
         Ok("1") => return trace_h1_requests(requests, &handle),
         Err(std::env::VarError::NotPresent) | Ok("0") => {}
@@ -1024,6 +1031,9 @@ fn main() {
     }
     raw_tcp_floor(requests);
     for protocol in [Protocol::H1, Protocol::H2c] {
+        if h1_only && !matches!(protocol, Protocol::H1) {
+            break;
+        }
         for &payload in &payloads {
             let hyper_peer = hyper_server(protocol, payload);
             let courierust_peer = courierust_server(protocol, payload);
@@ -1059,8 +1069,10 @@ fn main() {
         }
     }
 
-    for payload in [ONE_KIB, SIXTY_FOUR_KIB] {
-        compare_h3_clients(payload, requests, repetitions, &handle);
+    if !h1_only {
+        for payload in [ONE_KIB, SIXTY_FOUR_KIB] {
+            compare_h3_clients(payload, requests, repetitions, &handle);
+        }
     }
 
     drop(runtime);

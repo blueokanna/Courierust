@@ -116,10 +116,12 @@ fn rustls_client() -> Result<(), Box<dyn std::error::Error>> {
         let status = resp.status().as_u16();
         let body = http_body_util::BodyExt::collect(resp.into_body())
             .await
-            .expect("collect body");
+            .expect("collect body")
+            .to_bytes();
+        assert_eq!(body.as_ref(), &[b'x'; 64]);
         println!(
             "TLSINTEROP|role=peer|peer=rustls_hyper_client|tls={negotiated}|protocol=h1|negotiated_alpn={negotiated_alpn}|status={status}|body_bytes={}",
-            body.to_bytes().len()
+            body.len()
         );
         if status != 200 {
             std::process::exit(1);

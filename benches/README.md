@@ -116,7 +116,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_protocol_study.p
 
 ### TLS 记录层
 
-`BENCH_TLS_DIAGNOSTICS=1` 运行独立的定量诊断。回显、客户端单向发送及客户端单向接收均使用预热后的连接，扫过 1、4、16、32、64、256 KiB，并在 16 KiB 边界增加相邻尺寸。握手、证书和 ALPN 选项沿用 `tls` 完整矩阵。`BENCH_REQUESTS` 指定每轮操作数，`BENCH_REPETITIONS` 指定轮数。
+下面的常规对照命令固定 rustls-aws-lc 服务端、证书与主机名验证、ALPN `courierust-benchmark` 和 AES-128-GCM。TLS 1.2 使用 P-256，TLS 1.3 使用 X25519。完整握手包含 TCP 建连，禁用会话恢复。回显使用已建立的连接。常规回显请求先写四字节长度和正文，服务端按长度读取并回传正文。独立记录诊断使用预先约定的字节数，省去长度前缀，因此 64 KiB 正好对应四条完整记录。评估 HTTPS 需要实际的端到端请求，不能把明文 HTTP 与 TLS 回显的分位数相加。
+
+```bash
+BENCH_SERVERS=rustls-aws-lc BENCH_REPETITIONS=4 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench tls
+BENCH_TLS_DIAGNOSTICS=1 BENCH_REQUESTS=128 BENCH_REPETITIONS=3 BENCH_WARMUP=8 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench tls
+```
+
+`BENCH_TLS_DIAGNOSTICS=1` 单独测量回显、客户端单向发送及客户端单向接收，均使用预热后的连接。载荷为 1、4、16、32、64、256 KiB，另测 16,380、16,383、16,385 和 16,388 字节。诊断默认覆盖两种客户端与两种服务端的全部组合。每次只改变一端。`complete_wall_ns / requests` 给出两端完成整轮传输的平均耗时，常规矩阵另报单次操作的分位数。
 
 每轮各记录客户端和服务端的线程 CPU 时间、墙钟时间、Rust 分配次数及累计申请字节数。Windows 另报线程周期，短轮次的 CPU 时间可能因系统计量粒度而取零。`socket_read_sizes` 与 `socket_write_sizes` 按 `字节数:次数` 记录实际传输字节。计数界面为 `TcpStream` API。读写墙钟时间包含等待对端，外部原生库的分配不计入 Rust 全局分配器统计。性能对照使用关闭记录诊断的 `tls` 矩阵。
 
@@ -127,15 +134,22 @@ gRPC 流式用例默认每次 RPC 有四条消息，`bytes` 是单条业务 payl
 ### HTTP 与 gRPC 诊断
 
 ```bash
+BENCH_H1_ONLY=1 BENCH_REQUESTS=2500 BENCH_PARALLEL_REQUESTS=4096 BENCH_REPETITIONS=2 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench compare
 COURIERUST_H1_TRACE=1 BENCH_H1_TRACE_CASES=1 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench compare
 BENCH_H2_CAPACITY_SWEEP=1 BENCH_REQUESTS=512 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench compare
+BENCH_GRPC_UNARY_SCAN=1 BENCH_DURATION_MS=300 BENCH_REPETITIONS=4 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench grpc
+BENCH_GRPC_UNARY_PHASES=1 BENCH_REQUESTS=1536 BENCH_REPETITIONS=4 BENCH_WARMUP=16 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench grpc
+COURIERUST_H2_DATA_TRACE=1 BENCH_GRPC_TRACE=1 BENCH_GRPC_UNARY_SCAN=1 BENCH_REPETITIONS=32 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench grpc > grpc-unary-trace.log 2>&1
+python3 scripts/grpc_message_timings.py --unary-rounds 32 grpc-unary-trace.log
 COURIERUST_H2_DATA_TRACE=1 BENCH_GRPC_TRACE=1 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench grpc > grpc-trace.log 2>&1
 python3 scripts/grpc_message_timings.py grpc-trace.log
 ```
 
-- HTTP/1.1 阶段诊断固定 reqwest 客户端，覆盖事件驱动与阻塞驱动。常规 `compare` 保留同 Hyper 服务端的 1 KiB 单 worker 和 8 workers 对照。`COMPLEXITY_FAMILY=connections` 测量空闲保活连接内存，`concurrency` 核对正常响应、低速发送和两个驱动的 408 响应。
+- HTTP/1.1 服务端只配对 `layer=server`、同一载荷、单 worker 的 reqwest 行。客户端只配对 `layer=client`、同一 Hyper 服务端的 1 KiB 单 worker 和 8 workers 行。`compare` 显式使用四个服务端工作线程。进程内的重复合并到一行，独立进程的结果应分开保留。阶段诊断另测事件驱动和阻塞驱动，`worker_queue_ns` 独立于 `read_to_written_ns`。`COMPLEXITY_FAMILY=connections` 测量空闲保活连接内存，`concurrency` 核对正常请求延迟、低速发送和两个驱动的 408 响应。
 - HTTP/2 扫描 1、16、64 KiB，限制 1、2、4 条连接，Hyper 通告 4、8、16、32 条并发流额度，负载使用 4、8、16、32 个工作线程。在途流峰值包含预热。等待队列峰值和已获准请求的累计等待时间取预热后。排队时间从驱动将请求移入待分配队列开始。
 - gRPC 诊断固定 tonic 服务端。脚本按 DATA 帧字节偏移关联每条 1 KiB 请求消息入队、最后一个字节被传输层接收、对端解码和最终状态。线程共享单调时钟。同一批写入中的消息可共享完成时间，写入返回与对端读取也可能因线程调度而交错。
+- `BENCH_GRPC_UNARY_SCAN=1` 在 1,024、16,376、16,377、32,759、49,143、65,526、65,527、65,536、98,304 字节对照两个客户端。65,536 字节加上 protobuf 字段和 gRPC 头共 65,545 字节。在默认帧长下需要四个完整 DATA 帧和最后 9 字节。`--unary-rounds` 核对双向 DATA 字节、请求结束、响应头与尾部及每档轮数。`body_requested_bytes` 只统计调用线程读取首条消息期间向 Rust 分配器累计申请的字节，排除后续 protobuf 解码和独立驱动线程。
+- `BENCH_GRPC_UNARY_PHASES=1` 关闭逐帧日志，在同一 tonic 处理器入口记录已完成请求解码的时间。`to_handler` 包含客户端准备、请求传输、调度和服务端解码，`from_handler` 覆盖余下处理、响应传输、客户端解码和完整校验。每轮 `BENCH_REQUESTS` 为 1 至 2,048，按实际样本单独计算 `total`。各段分位数不能相加。诊断和普通对照分进程运行。
 - WebSocket 复杂度测试在复用缓冲区的掩码编码路径上校验线路字节，并要求预热后的新增分配为零。
 
 ### HTTP/3 跨机矩阵

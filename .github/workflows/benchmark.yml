@@ -125,6 +125,17 @@ jobs:
             cargo bench --manifest-path benches/Cargo.toml --locked --bench grpc
           run_suite grpc_timings grpc-timings.log \
             python3 scripts/grpc_message_timings.py grpc-trace.log
+          run_suite grpc_unary grpc-unary.log \
+            env BENCH_GRPC_UNARY_SCAN=1 BENCH_DURATION_MS=300 BENCH_REPETITIONS=4 \
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench grpc
+          run_suite grpc_unary_phases grpc-unary-phases.log \
+            env BENCH_GRPC_UNARY_PHASES=1 BENCH_REQUESTS=1536 BENCH_REPETITIONS=4 BENCH_WARMUP=16 \
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench grpc
+          run_suite grpc_unary_trace grpc-unary-trace.log \
+            env COURIERUST_H2_DATA_TRACE=1 BENCH_GRPC_TRACE=1 BENCH_GRPC_UNARY_SCAN=1 BENCH_REPETITIONS=4 \
+            cargo bench --manifest-path benches/Cargo.toml --locked --bench grpc
+          run_suite grpc_unary_timings grpc-unary-timings.log \
+            python3 scripts/grpc_message_timings.py --unary-rounds 4 grpc-unary-trace.log
           h3_network_smoke() {
             cargo bench --manifest-path benches/Cargo.toml --locked --bench network --no-run || return
             source scripts/find_bench_bin.sh || return
@@ -198,6 +209,10 @@ jobs:
           BENCHMARK_H2_CAPACITY_EXIT: ${{ steps.benchmarks.outputs.h2_capacity_exit }}
           BENCHMARK_GRPC_TRACE_EXIT: ${{ steps.benchmarks.outputs.grpc_trace_exit }}
           BENCHMARK_GRPC_TIMINGS_EXIT: ${{ steps.benchmarks.outputs.grpc_timings_exit }}
+          BENCHMARK_GRPC_UNARY_EXIT: ${{ steps.benchmarks.outputs.grpc_unary_exit }}
+          BENCHMARK_GRPC_UNARY_PHASES_EXIT: ${{ steps.benchmarks.outputs.grpc_unary_phases_exit }}
+          BENCHMARK_GRPC_UNARY_TRACE_EXIT: ${{ steps.benchmarks.outputs.grpc_unary_trace_exit }}
+          BENCHMARK_GRPC_UNARY_TIMINGS_EXIT: ${{ steps.benchmarks.outputs.grpc_unary_timings_exit }}
           BENCHMARK_H3_NETWORK_SMOKE_EXIT: ${{ steps.benchmarks.outputs.h3_network_smoke_exit }}
           BENCHMARK_COMPLEXITY_EXIT: ${{ steps.benchmarks.outputs.complexity_exit }}
           BENCHMARK_NETWORK_EXIT: ${{ steps.benchmarks.outputs.network_exit }}
@@ -244,6 +259,10 @@ jobs:
             grpc.log
             grpc-trace.log
             grpc-timings.log
+            grpc-unary.log
+            grpc-unary-phases.log
+            grpc-unary-trace.log
+            grpc-unary-timings.log
             tls.log
             tls-records.log
             h1-trace.log

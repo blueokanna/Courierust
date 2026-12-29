@@ -73,7 +73,7 @@ Uploads and responses rotate after each chunk, with up to 256 message packets pe
 
 ### TCP readiness and worker notifications
 
-The accept thread and workers queue control messages and signal a loopback socket pair. The event loop monitors the read end alongside client sockets using Winsock `WSAPoll` or POSIX `poll`. New connections and worker completions can interrupt a blocking wait. The loop dispatches ready connections in batches of up to 16 IDs.
+The event loop uses Winsock `WSAPoll` or POSIX `poll` to monitor client sockets and a loopback wake socket. It queues up to 16 ready connection IDs per batch and signals one waiting worker per batch. Workers publish completions before waking the loop. A single wake can cover several completions. When no client socket is registered, the loop waits directly on the control channel.
 
 `ServerHandle::stop()` signals the TCP accept loop and both reactors. `join()` waits for the server to release its TCP listener and HTTP/3 UDP socket. An HTTP/3 handler already running can finish later. Its result is discarded.
 
@@ -298,7 +298,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Version | Key exchange | Record protection |
 |---|---|---|
 | TLS 1.3 (RFC 8446) | X25519 | AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 |
-| TLS 1.2 (RFC 5246 and RFC 8422) | ECDHE on secp256r1 with RSA or ECDSA authentication | AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 |
+| TLS 1.2 (RFC 5246 and RFC 8422) | ECDHE on P-256, also X25519 as a client, with RSA or ECDSA authentication | AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 |
 
 `TlsSettings::min_version` and `max_version` default to `Tls12..=Tls13`. Set both to `Tls13` to require TLS 1.3. The implementation checks downgrade markers as specified in RFC 8446 §4.1.3. TLS 1.3 over TCP supports ticket-based 1-RTT resumption with `psk_dhe_ke`. Early data is disabled.
 
@@ -453,11 +453,11 @@ flowchart TB
 
 The `benches/` workspace measures throughput, latency and allocations. Each suite defines its sampling method and reported percentiles.
 
-- HTTP/1.1 client P50, P99 and throughput against the same Hyper peer with one and eight workers. The server probes cover idle connection memory, latency under slow senders and the header deadline.
+- HTTP/1.1 client rows (`layer=client`) compare GETs that return 1 KiB from the same Hyper server with one and eight workers. Server rows (`layer=server`) use one reqwest worker to retrieve 1 KiB and 64 KiB responses from both servers. `BENCH_H1_ONLY=1` selects these comparisons. Separate probes measure idle heap, normal request latency during slow uploads and the absolute header deadline.
 - HTTP/2 multiplexing and admission under different Hyper SETTINGS limits, payloads, connection caps and worker counts. The sweep records actual open-stream peaks and time spent waiting for stream slots.
 - HTTP/3 fresh and reused QUIC connections through a UDP relay, with measured RTT and drop counts for each concurrency and network profile. The same matrix runs against a local peer or a remote peer on a second runner.
-- TLS 1.2 and TLS 1.3 complete handshakes and established-connection echo against rustls. The separate record diagnostics include one-way transfers, thread CPU time, Rust allocation requests and actual bytes per transport read or write.
-- gRPC client-streaming and bidirectional timelines for 1 KiB messages against tonic, from enqueue through DATA writes and peer reads to final status.
+- TLS 1.2 and 1.3 comparisons against rustls with AWS-LC hold verification, ALPN, cipher and key exchange fixed. Full handshakes include TCP setup with resumption disabled. Established connections measure echo and one-way transfers separately. `BENCH_TLS_DIAGNOSTICS=1` records both endpoints’ CPU time, Rust allocation requests and transport I/O sizes. HTTPS latency requires its own end-to-end measurement.
+- `BENCH_GRPC_UNARY_SCAN=1` compares both clients against tonic at nine payload sizes around HTTP/2 DATA boundaries. `BENCH_GRPC_UNARY_PHASES=1` times both sides of entry into the same tonic handler. Separate traces show request writes, response frames, message assembly and final status. The 1 KiB client-streaming and bidirectional traces track each message through the same peer.
 - [WebSocket](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md) (`--bench ws`) measures codecs, echo and one-way push. Codec timing uses the median of 15 samples. Echo uses the median of three runs.
 - [Complexity](https://github.com/blueokanna/Courierust/blob/main/benches/COMPLEXITY.md) (`--bench complexity`) fits per-operation costs across input sizes and measures idle connection memory separately. After warmup, `measure` reports the shortest of three timings and takes allocation counts and requested bytes from the first run.
 - [Client allocations](https://github.com/blueokanna/Courierust/blob/main/benches/src/client_allocations.rs) (`--bench client_allocations`) measures the HTTP/1 caller thread from `Client::execute` through body collection. Requests are built before counting. Each case runs three warmups and reports the middle of nine records ordered by allocation count, requested bytes and allocations of at least 1 MiB. Reallocations count their new size. The retry case succeeds on its first attempt. Requested bytes are cumulative. Peak live memory requires a separate measurement.

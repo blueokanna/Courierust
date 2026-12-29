@@ -7,7 +7,10 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-const BATCH: usize = 32 * 1024;
+// The HTTP/2 client grants at least 256 KiB per stream. The driver takes
+// releases on every turn, so only interrupt a sleeping driver at half a
+// stream window. Exhaustion and cancellation still force prompt wakeups.
+const BATCH: usize = 128 * 1024;
 // The client can have at most 1 MiB of unreported consumption. Keep the
 // wake request and the driver's zero-window flag in the same atomic so
 // that a release racing the driver going to sleep cannot be missed.

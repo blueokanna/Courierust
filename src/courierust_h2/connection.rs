@@ -194,32 +194,15 @@ struct PendingHeaders {
 /// read resumes on the next `poll`. Without this, a timeout between
 /// header and payload would misparse payload bytes as a frame header
 /// (frame desync) and kill the connection.
+#[derive(Default)]
 struct FrameReader {
     /// Partial frame header (first `hdr_len` bytes valid).
     hdr: [u8; 9],
     hdr_len: usize,
     /// Parsed header once complete.
     header: Option<FrameHeader>,
-    /// Payload buffer (resized to `payload_len` once the header is known;
-    /// reused across frames so steady-state decoding allocates once).
+    /// Bytes received so far. Large DATA payloads move into their events.
     payload: BytesMut,
-    /// Total payload length expected.
-    payload_len: usize,
-    /// How many payload bytes have been read so far.
-    payload_filled: usize,
-}
-
-impl Default for FrameReader {
-    fn default() -> Self {
-        Self {
-            hdr: [0u8; 9],
-            hdr_len: 0,
-            header: None,
-            payload: BytesMut::new(),
-            payload_len: 0,
-            payload_filled: 0,
-        }
-    }
 }
 
 /// HTTP/2 connection session.
@@ -952,7 +935,11 @@ impl<R: Read, W: Write> Connection<R, W> {
 
     fn release_connection_credit(&mut self, n: i64) {
         self.conn_pending_release += n;
-        let conn_threshold = 32 * 1024i64;
+        // Amortize standalone WINDOW_UPDATE writes on connections with a
+        // large receive budget. A zero window bypasses batching.
+        let conn_threshold = self.receive_budget.as_ref().map_or(32 * 1024, |budget| {
+            (i64::from(budget.limit) / 4).clamp(32 * 1024, 128 * 1024)
+        });
         let available = match &self.receive_budget {
             Some(budget) => {
                 let free =
@@ -1317,32 +1304,27 @@ impl<R: Read, W: Write> Connection<R, W> {
                     "received frame exceeds our max frame size",
                 ));
             }
-            self.frame.payload_len = header.len as usize;
             self.frame.payload.clear();
-            self.frame.payload.resize(self.frame.payload_len, 0);
-            self.frame.payload_filled = 0;
             self.frame.header = Some(header);
         }
 
-        if self.frame.payload_filled < self.frame.payload_len {
-            let n = {
-                let (reader, frame) = (&mut self.reader, &mut self.frame);
-                let start = frame.payload_filled;
-                let end = frame.payload_len;
-                reader.read_more(&mut frame.payload[start..end])?
-            };
-            self.frame.payload_filled += n;
-            if self.frame.payload_filled < self.frame.payload_len {
-                return Ok(false);
+        let header = self.frame.header.expect("frame header parsed above");
+        let len = header.len as usize;
+        while self.frame.payload.len() < len {
+            // Commit each fragment before another read can return WouldBlock.
+            // A peer sending just a header does not allocate the payload.
+            let input = self.reader.fill_buf()?;
+            if input.is_empty() {
+                return Err(Error::eof());
             }
+            let n = input.len().min(len - self.frame.payload.len());
+            if self.frame.payload.is_empty() {
+                self.frame.payload.reserve(len);
+            }
+            self.frame.payload.extend_from_slice(&input[..n]);
+            self.reader.consume(n);
         }
 
-        let Some(header) = self.frame.header.take() else {
-            return Err(Error::h2(
-                ErrorCode::InternalError.as_u32(),
-                "frame header missing after a complete read",
-            ));
-        };
         let stream_scoped: Option<(u32, ErrorCode, &'static str)> =
             if header.kind == frame::kind::PRIORITY {
                 if header.stream_id == 0 {
@@ -1376,8 +1358,6 @@ impl<R: Read, W: Write> Connection<R, W> {
             };
         self.frame.header = None;
         self.frame.hdr_len = 0;
-        self.frame.payload_len = 0;
-        self.frame.payload_filled = 0;
         if let Some((sid, code, msg)) = stream_scoped {
             if sid == 0 {
                 return self.conn_error(code, msg).map(|_| false);
@@ -1385,20 +1365,22 @@ impl<R: Read, W: Write> Connection<R, W> {
             self.stream_error(sid, code, msg);
             return Ok(true);
         }
-        let frame = match Frame::parse(
-            header,
-            self.frame.payload.as_slice(),
-            self.local.max_frame_size,
-        ) {
-            Ok(f) => f,
-            Err(e) => {
-                let code = e
-                    .h2_code()
-                    .and_then(ErrorCode::from_u32)
-                    .unwrap_or(ErrorCode::ProtocolError);
-                return self.conn_error(code, &e.to_string()).map(|_| false);
-            }
-        };
+        let frame =
+            match Frame::parse_buffered(header, &mut self.frame.payload, self.local.max_frame_size)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    let code = e
+                        .h2_code()
+                        .and_then(ErrorCode::from_u32)
+                        .unwrap_or(ErrorCode::ProtocolError);
+                    return self.conn_error(code, &e.to_string()).map(|_| false);
+                }
+            };
+        #[cfg(feature = "std")]
+        if let Some(trace) = &self.data_writes {
+            trace.received(&frame);
+        }
         self.process_frame(frame)?;
         Ok(true)
     }
@@ -2516,6 +2498,71 @@ mod tests {
         conn.flush().unwrap();
         conn.flush_final();
         assert_eq!(conn.writer.get_ref().0, wire);
+    }
+
+    #[test]
+    fn partial_data_survives_backpressure_and_preserves_the_next_frame() {
+        let mut conn = Connection::new(Silent, Refusing::unblocked(), Config::default());
+        let sid = conn.open_request(Priority::default()).unwrap();
+        conn.streams.get_mut(&sid).unwrap().state = StreamState::Open;
+        let mut wire = BytesMut::new();
+        for (len, end_stream) in [(16_384, false), (9, true)] {
+            Frame::Data {
+                stream_id: sid,
+                data: Bytes::from(vec![len as u8; len]),
+                end_stream,
+                padding: 0,
+            }
+            .encode(&mut wire);
+        }
+        conn.flush().unwrap();
+        let mut start = 0;
+        for end in [1, 8, 9, 10, 4096, 16_392] {
+            conn.reader.seed(&wire[start..end]);
+            assert!(!conn.poll_available(64).unwrap());
+            assert!(conn.next_event().is_none());
+            assert_eq!(conn.frame.payload.len(), end.saturating_sub(9));
+            start = end;
+        }
+        conn.reader.seed(&wire[start..]);
+        assert!(conn.poll_available(64).unwrap());
+        for (len, last) in [(16_384, false), (9, true)] {
+            let Some(Event::Data {
+                data,
+                stream_id,
+                end_stream,
+            }) = conn.next_event()
+            else {
+                panic!("missing DATA event")
+            };
+            assert_eq!((stream_id, end_stream), (sid, last));
+            assert_eq!(data.as_slice(), vec![len as u8; len]);
+        }
+        assert!(conn.next_event().is_none());
+    }
+
+    #[test]
+    fn large_receive_budget_batches_credit_across_completed_streams() {
+        let mut conn = Connection::new(Silent, Refusing::unblocked(), Config::default());
+        conn.set_receive_budget(1024 * 1024).unwrap();
+        conn.flush().unwrap();
+        for i in 1..=4 {
+            let sid = conn.open_request(Priority::default()).unwrap();
+            conn.streams.get_mut(&sid).unwrap().state = StreamState::HalfClosedLocal;
+            conn.on_data(sid, Bytes::from(vec![1; 32_768]), true, 0)
+                .unwrap();
+            conn.release_buffered(32_768);
+            assert_eq!(conn.conn_pending_release, (i % 4) * 32_768);
+        }
+        assert_eq!(conn.conn_recv_window.available(), 1024 * 1024);
+        assert!(matches!(
+            conn.pending_frames.pop_front(),
+            Some(Frame::WindowUpdate {
+                stream_id: 0,
+                increment: 131_072
+            })
+        ));
+        assert!(conn.pending_frames.is_empty());
     }
 
     #[test]

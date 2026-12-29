@@ -185,7 +185,7 @@ pub type TlsResult<T> = core::result::Result<T, TlsError>;
 // ---------------------------------------------------------------------
 
 use crate::courierust_io::{BufReader, BufWriter};
-use record::{open_record, seal_record, Sequence, CONTENT_HANDSHAKE, MAX_RECORD_PAYLOAD};
+use record::{open_record, Sequence, CONTENT_HANDSHAKE, MAX_RECORD_PAYLOAD};
 
 /// Buffered record-level I/O over a transport. Sequence numbers are
 /// tracked per direction and reset when the traffic keys change.
@@ -200,19 +200,24 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
     pub(crate) fn new(reader: R, writer: W) -> Self {
         Self {
             reader: BufReader::new(reader, 65536),
-            writer: BufWriter::new(writer, 65536),
+            // Fit four full records, including the larger TLS 1.2 overhead.
+            writer: BufWriter::new(
+                writer,
+                4 * (record::MAX_PLAINTEXT + tls12::MAX_WIRE_OVERHEAD),
+            ),
             read_seq: Sequence::default(),
             write_seq: Sequence::default(),
         }
     }
 
-    /// Write an unencrypted record (ClientHello / ServerHello / alerts).
+    /// RFC 8446 §5.1 uses 0x0303 for ServerHello, HelloRetryRequest and
+    /// alerts. Only the initial ClientHello may use the older 0x0301.
     pub(crate) fn write_plaintext_record(
         &mut self,
         content_type: u8,
         payload: &[u8],
     ) -> TlsResult<()> {
-        self.write_plaintext_record_v([0x03, 0x01], content_type, payload)
+        self.write_plaintext_record_v(tls12::VERSION_12, content_type, payload)
     }
 
     /// Write an unencrypted record with an explicit record-layer version
@@ -247,9 +252,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
         content_type: u8,
         payload: &[u8],
     ) -> TlsResult<()> {
-        let seq = self.write_seq.next()?;
-        let rec = tls12::seal_record(suite, keys, seq, content_type, payload)?;
-        self.writer.write_all(&rec).map_err(TlsError::from)?;
+        self.write_tls12_record_buffered(suite, keys, content_type, payload)?;
         self.writer.flush().map_err(TlsError::from)
     }
 
@@ -263,8 +266,10 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
         payload: &[u8],
     ) -> TlsResult<()> {
         let seq = self.write_seq.next()?;
-        let rec = tls12::seal_record(suite, keys, seq, content_type, payload)?;
-        self.writer.write_all(&rec).map_err(TlsError::from)
+        self.writer
+            .append_with(payload.len() + suite.wire_overhead(), |out| {
+                tls12::append_record(out, suite, keys, seq, content_type, payload)
+            })
     }
 
     /// Read one TLS 1.2 record: decrypts AEAD records and returns the
@@ -281,7 +286,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
             .read_exact_into(&mut header)
             .map_err(TlsError::from)?;
         let len = ((header[3] as usize) << 8) | header[4] as usize;
-        if len > record::MAX_RECORD_PAYLOAD + 8 + 16 {
+        if len > suite.max_record_payload() {
             return Err(TlsError::Protocol("record too large".into()));
         }
         let body = self.reader.read_exact(len).map_err(TlsError::from)?;
@@ -372,9 +377,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
         content_type: u8,
         payload: &[u8],
     ) -> TlsResult<()> {
-        let seq = self.write_seq.next()?;
-        let rec = seal_record(suite, keys, seq, content_type, payload)?;
-        self.writer.write_all(&rec).map_err(TlsError::from)?;
+        self.write_encrypted_record_buffered(suite, keys, content_type, payload)?;
         self.writer.flush().map_err(TlsError::from)
     }
 
@@ -391,8 +394,10 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
         payload: &[u8],
     ) -> TlsResult<()> {
         let seq = self.write_seq.next()?;
-        let rec = seal_record(suite, keys, seq, content_type, payload)?;
-        self.writer.write_all(&rec).map_err(TlsError::from)
+        self.writer
+            .append_with(payload.len() + record::WIRE_OVERHEAD, |out| {
+                record::append_record(out, suite, keys, seq, content_type, payload)
+            })
     }
 
     pub(crate) fn read_encrypted_handshake(
@@ -457,12 +462,8 @@ enum RecState {
     Idle,
     /// Reading the 5-byte record header.
     Header { hdr: [u8; 5], filled: usize },
-    /// Header complete; reading the (encrypted) payload.
-    Payload {
-        header: [u8; 5],
-        payload: Vec<u8>,
-        filled: usize,
-    },
+    /// Only bytes actually received are present in the payload.
+    Payload { header: [u8; 5], payload: Vec<u8> },
 }
 
 /// RFC 8446 §5.5: how many records one key may protect before a
@@ -770,30 +771,17 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
                                 rest = &rest[4 + m.body.len()..];
                             }
                         }
-                        record::CONTENT_CHANGE_CIPHER_SPEC => continue,
                         _ => {
                             return Err(TlsError::Protocol("unexpected record type".into()));
                         }
                     }
                 }
                 TlsVersion::Tls12 => {
-                    let payload_len = match &self.rec {
-                        RecState::Payload { payload, .. } => payload.len(),
-                        _ => self.read_record_header()?.1,
-                    };
-                    if payload_len > record::MAX_RECORD_PAYLOAD + 8 + 16 {
-                        return Err(TlsError::Protocol("record too large".into()));
-                    }
-                    let (header, encrypted) = self.read_record_payload()?;
-                    if header[0] == record::CONTENT_CHANGE_CIPHER_SPEC {
-                        if encrypted.len() != 1 || encrypted[0] != 1 {
-                            return Err(TlsError::Protocol("malformed ChangeCipherSpec".into()));
-                        }
-                        continue;
-                    }
                     let suite12 = self
                         .suite12
                         .ok_or_else(|| TlsError::Internal("missing TLS 1.2 suite".into()))?;
+                    let (header, encrypted) =
+                        self.read_record_payload(suite12.max_record_payload())?;
                     let seq = self.io.read_seq.next()?;
                     let (ct, payload) =
                         tls12::open_record(suite12, &self.read_keys, seq, &header, encrypted)?;
@@ -830,29 +818,9 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
     /// across a timed-out read). A timeout surfaces as [`TlsError::Timeout`] with the read state
     /// preserved so a later read resumes.
     fn read_one_tls13_record(&mut self) -> TlsResult<(u8, Vec<u8>)> {
-        loop {
-            let payload_len = match &self.rec {
-                RecState::Payload { payload, .. } => payload.len(),
-                _ => self.read_record_header()?.1,
-            };
-            if payload_len > record::MAX_RECORD_PAYLOAD + 8 + 16 {
-                return Err(TlsError::Protocol("record too large".into()));
-            }
-            let (header, encrypted) = self.read_record_payload()?;
-            if header[0] == record::CONTENT_CHANGE_CIPHER_SPEC {
-                if encrypted.len() != 1 || encrypted[0] != 1 {
-                    return Err(TlsError::Protocol("malformed ChangeCipherSpec".into()));
-                }
-                continue;
-            }
-            if header[0] != record::CONTENT_APPLICATION_DATA {
-                return Err(TlsError::Protocol("unexpected record type".into()));
-            }
-            let seq = self.io.read_seq.next()?;
-            let (ct, payload) =
-                record::open_record(self.suite, &self.read_keys, seq, &header, encrypted)?;
-            return Ok((ct, payload));
-        }
+        let (header, encrypted) = self.read_record_payload(MAX_RECORD_PAYLOAD)?;
+        let seq = self.io.read_seq.next()?;
+        record::open_record(self.suite, &self.read_keys, seq, &header, encrypted)
     }
 
     /// The record loop dispatches each complete ticket exactly once.
@@ -877,23 +845,16 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
 
     /// Ensure a complete 5-byte record header is buffered, resuming from
     /// a partial header left by a previous (timed-out) read. EOF is always
-    /// truncation here; only a decrypted alert can close TLS. On success the state
-    /// transitions to [`RecState::Payload`] so the next phase knows the
-    /// expected payload length.
-    fn read_record_header(&mut self) -> TlsResult<([u8; 5], usize)> {
+    /// truncation here. Only a decrypted alert can close TLS.
+    fn read_record_header(&mut self) -> TlsResult<[u8; 5]> {
         let (mut hdr, mut filled) = match &self.rec {
             RecState::Header { hdr, filled } => (*hdr, *filled),
             _ => ([0u8; 5], 0),
         };
         loop {
             if filled == 5 {
-                let payload_len = ((hdr[3] as usize) << 8) | hdr[4] as usize;
-                self.rec = RecState::Payload {
-                    header: hdr,
-                    payload: vec![0u8; payload_len],
-                    filled: 0,
-                };
-                return Ok((hdr, payload_len));
+                self.rec = RecState::Idle;
+                return Ok(hdr);
             }
             match self.io.reader.fill_buf() {
                 Ok([]) => {
@@ -922,44 +883,53 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
         }
     }
 
-    /// Ensure the full encrypted payload of the current record is
-    /// buffered, resuming from a partial payload. The internal state is
-    /// in [`RecState::Payload`] when this is called.
-    fn read_record_payload(&mut self) -> TlsResult<([u8; 5], Vec<u8>)> {
-        let (header, mut payload, mut filled) =
-            match core::mem::replace(&mut self.rec, RecState::Idle) {
-                RecState::Payload {
-                    header,
-                    payload,
-                    filled,
-                } => (header, payload, filled),
-                _ => return Err(TlsError::Internal("payload read without header".into())),
-            };
-        let total = payload.len();
-        loop {
-            if filled == total {
-                return Ok((header, payload));
+    /// Reuse only fully consumed plaintext storage. Partial ciphertext lives
+    /// in `rec`, never in the buffer that `Read` can expose to the caller.
+    fn read_record_payload(&mut self, limit: usize) -> TlsResult<([u8; 5], Vec<u8>)> {
+        let (header, mut payload) = if let RecState::Payload { header, payload } = &mut self.rec {
+            let partial = (*header, core::mem::take(payload));
+            self.rec = RecState::Idle;
+            partial
+        } else {
+            let header = self.read_record_header()?;
+            // The compatibility window ends at Finished (RFC 8446 §5).
+            // TLS 1.2 renegotiation is unsupported, so neither version
+            // permits a further ChangeCipherSpec on an established stream.
+            if header[0] == record::CONTENT_CHANGE_CIPHER_SPEC {
+                return Err(TlsError::Alert {
+                    level: 2,
+                    description: 10, // unexpected_message
+                });
             }
+            debug_assert_eq!(self.pending_pos, self.pending.len());
+            self.pending_pos = 0;
+            let mut payload = core::mem::take(&mut self.pending);
+            payload.clear();
+            (header, payload)
+        };
+        let total = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if total > limit {
+            return Err(TlsError::Protocol("record too large".into()));
+        }
+        while payload.len() < total {
             match self.io.reader.fill_buf() {
                 Ok([]) => {
                     self.closed = true;
                     return Err(TlsError::UnexpectedEof);
                 }
                 Ok(b) => {
-                    let take = core::cmp::min(total - filled, b.len());
-                    payload[filled..filled + take].copy_from_slice(&b[..take]);
+                    if payload.is_empty() {
+                        payload.reserve_exact(total);
+                    }
+                    let take = core::cmp::min(total - payload.len(), b.len());
+                    payload.extend_from_slice(&b[..take]);
                     self.io.reader.consume(take);
-                    filled += take;
                 }
                 Err(e)
                     if e.kind == crate::courierust_error::ErrorKind::Timeout
                         || e.kind == crate::courierust_error::ErrorKind::WouldBlock =>
                 {
-                    self.rec = RecState::Payload {
-                        header,
-                        payload,
-                        filled,
-                    };
+                    self.rec = RecState::Payload { header, payload };
                     return Err(TlsError::Timeout);
                 }
                 Err(e) if e.kind == crate::courierust_error::ErrorKind::UnexpectedEof => {
@@ -969,6 +939,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
                 Err(e) => return Err(TlsError::from(e)),
             }
         }
+        Ok((header, payload))
     }
 
     /// Send a close_notify alert and flush.
@@ -1155,11 +1126,16 @@ impl TlsConnector {
         let mut random = [0u8; 32];
         handshake::fill_entropy(&mut random)?;
         let mut priv13 = [0u8; 32];
-        handshake::fill_entropy(&mut priv13)?;
-        let pub13 = crypto::x25519::x25519(&priv13, &crypto::x25519::BASE_POINT);
+        // TLS 1.2 generates its own ephemeral key after ServerKeyExchange.
+        let pub13 = if allow13 {
+            handshake::fill_entropy(&mut priv13)?;
+            Some(crypto::x25519::x25519(&priv13, &crypto::x25519::BASE_POINT))
+        } else {
+            None
+        };
         let mut ch = handshake::build_client_hello_negotiated(
             &random,
-            Some(&pub13),
+            pub13.as_ref(),
             &self.config.alpn,
             Some(hostname),
             None,
@@ -1174,7 +1150,7 @@ impl TlsConnector {
         } else {
             None
         };
-        io.write_plaintext_record(record::CONTENT_HANDSHAKE, &ch)?;
+        io.write_plaintext_record_v([0x03, 0x01], record::CONTENT_HANDSHAKE, &ch)?;
 
         let (ct, first_payload) = io.read_plaintext_record()?;
         if ct != record::CONTENT_HANDSHAKE {

@@ -4,14 +4,12 @@
 //!
 //! All three curves have `a = -3`, so a single Jacobian-coordinate
 //! point implementation parameterized by curve constants serves all of
-//! them. Field and scalar arithmetic run in the Montgomery domain with
-//! constant-time CIOS multiplication (fixed iteration counts, masked
-//! carries — no secret-dependent branches or indexing), field
-//! exponentiation uses square-and-multiply-always, and scalar
-//! multiplication uses a constant-time Montgomery ladder with masked
-//! conditional swaps. Consequently the secret scalars (ECDHE private
-//! keys, ECDSA nonces and private scalars) never influence execution
-//! time or memory access patterns.
+//! them. Field and scalar arithmetic use fixed-size Montgomery operations.
+//! Exponentiation uses square-and-multiply-always. ECDHE and signing use
+//! a fixed-length Montgomery ladder with masked swaps. Verification uses
+//! simultaneous multiplication with table indices derived from the public
+//! signature and digest. These implementation choices carry no guarantee
+//! about timing of the compiled code on a particular target.
 //!
 //! The curve↔hash mapping follows the strictest mainstream
 //! interpretation (identical to rustls/webpki): `ecdsa-with-SHA256`
@@ -251,14 +249,19 @@ struct MontCtx<const K: usize> {
 
 impl<const K: usize> MontCtx<K> {
     fn new(m: [u64; K], out_len: usize) -> Self {
-        let m0_inv = mont_nprime(&m);
-        let r2 = mont_r2(&m);
-        Self {
+        let mut field = Self {
             m,
-            m0_inv,
-            r2,
+            m0_inv: mont_nprime(&m),
+            r2: [0; K],
             out_len,
+        };
+        // R² = 2^(128K) mod m. Modular addition works in either domain
+        // and needs only the modulus, so setup uses fixed storage too.
+        field.r2[0] = 1;
+        for _ in 0..K * 128 {
+            field.r2 = field.add(&field.r2, &field.r2);
         }
+        field
     }
 
     #[inline]
@@ -308,50 +311,41 @@ impl<const K: usize> MontCtx<K> {
             r[i] = s2;
             carry = (c1 as u64).wrapping_add(c2 as u64);
         }
-        // r < 2m: subtract m once, masked on (carry || r >= m).
-        let ge_mask = mask_from_bool(carry != 0 || cmp_ge(&r, &self.m));
-        sub_masked(&mut r, &self.m, ge_mask);
-        r
+        self.reduce_once(r, carry)
+    }
+
+    /// The input (including its top limb) is below 2m. Subtract once
+    /// and keep the original only if the full subtraction borrowed.
+    #[inline]
+    fn reduce_once(&self, value: [u64; K], high: u64) -> [u64; K] {
+        let mut reduced = value;
+        let borrow = sub_inplace(&mut reduced, &self.m);
+        let keep = mask_from_bool(high < borrow);
+        core::array::from_fn(|i| reduced[i] ^ ((reduced[i] ^ value[i]) & keep))
     }
 
     /// `a - b mod m` (constant time, inputs < m).
     fn sub(&self, a: &[u64; K], b: &[u64; K]) -> [u64; K] {
-        // a - b mod m = a + (m - b) mod m
-        let mut neg_b = [0u64; K];
-        let mut borrow = 0u64;
+        let mut result = *a;
+        let mask = 0u64.wrapping_sub(sub_inplace(&mut result, b));
+        let mut carry = 0u64;
         for i in 0..K {
-            let (s1, b1) = self.m[i].overflowing_sub(b[i]);
-            let (s2, b2) = s1.overflowing_sub(borrow);
-            neg_b[i] = s2;
-            borrow = (b1 as u64).wrapping_add(b2 as u64);
+            let sum = result[i] as u128 + (self.m[i] & mask) as u128 + carry as u128;
+            result[i] = sum as u64;
+            carry = (sum >> 64) as u64;
         }
-        // If b == 0 then neg_b == m (not < m); force it to 0.
-        let b_zero_mask = mask_from_bool(self.is_zero(b));
-        for i in 0..K {
-            neg_b[i] &= !b_zero_mask;
-        }
-        self.add(a, &neg_b)
+        result
     }
 
-    /// `k·a mod m` for a small public constant `k` (constant time).
-    fn mul_small(&self, a: &[u64; K], k: u64) -> [u64; K] {
-        let mut r = self.zero();
-        let mut i = 0;
-        while i < k {
-            r = self.add(&r, a);
-            i += 1;
-        }
-        r
+    fn triple(&self, a: &[u64; K]) -> [u64; K] {
+        self.add(&self.add(a, a), a)
     }
 
     /// Montgomery multiplication `a·b·R^-1 mod m` (CIOS, constant time).
     fn mul(&self, a: &[u64; K], b: &[u64; K]) -> [u64; K] {
-        // CIOS workspace: K+2 limbs. Every supported curve has K ≤ 9, so a
-        // fixed 11-limb buffer covers all specializations (K+2 ≤ 11).
         let mut t = [0u64; 11];
         for i in 0..K {
             let bi = b[i];
-            // Step 1: t = t + a·b[i]
             let mut c: u128 = 0;
             for j in 0..K {
                 let cur = t[j] as u128 + (a[j] as u128) * (bi as u128) + c;
@@ -362,7 +356,6 @@ impl<const K: usize> MontCtx<K> {
             t[K] = cur as u64;
             t[K + 1] = (cur >> 64) as u64;
 
-            // Step 2: m_i = t[0]·m0_inv mod 2^64; t = (t + m_i·m) >> 64.
             let mi = t[0].wrapping_mul(self.m0_inv);
             let mut c: u128 = (t[0] as u128 + (mi as u128) * (self.m[0] as u128)) >> 64;
             for j in 1..K {
@@ -375,29 +368,7 @@ impl<const K: usize> MontCtx<K> {
             let fin = t[K + 1] as u128 + (cur >> 64);
             t[K] = fin as u64;
         }
-        let mut res = [0u64; K];
-        // The CIOS result R lives in K+1 limbs (t[0..K], with t[K] ∈
-        // {0,1,2}) and satisfies R < 2m. Since m is near 2^(64K), R can
-        // exceed 2^(64K), so the top limb must participate in the final
-        // reduction: subtract m once when R >= m (constant time). Every
-        // supported curve has K ≤ 9, so a fixed 10-limb buffer covers all
-        // specializations.
-        let mut r = [0u64; 10];
-        r[..K].copy_from_slice(&t[..K]);
-        r[K] = t[K];
-        let ge = t[K] != 0 || cmp_ge(&r[..K].try_into().unwrap(), &self.m);
-        let mask = mask_from_bool(ge);
-        let mut borrow = 0u64;
-        for i in 0..K {
-            let mi = self.m[i] & mask;
-            let (s1, b1) = r[i].overflowing_sub(mi);
-            let (s2, b2) = s1.overflowing_sub(borrow);
-            r[i] = s2;
-            borrow = (b1 as u64).wrapping_add(b2 as u64);
-        }
-        r[K] = r[K].wrapping_sub(borrow & mask);
-        res.copy_from_slice(&r[..K]);
-        res
+        self.reduce_once(t[..K].try_into().unwrap(), t[K])
     }
 
     /// `a^exp mod m` with a fixed iteration count and masked selection
@@ -456,20 +427,6 @@ fn mont_nprime<const K: usize>(m: &[u64; K]) -> u64 {
     x.wrapping_neg()
 }
 
-/// R^2 mod m with R = 2^(64K) (computed once per curve at setup).
-fn mont_r2<const K: usize>(m: &[u64; K]) -> [u64; K] {
-    let m_big = BigInt::from_le_limbs(m);
-    let mut r2 = BigInt::from_u64(1);
-    for _ in 0..K * 128 {
-        r2 = r2.add(&r2);
-        if r2.cmp(&m_big) != core::cmp::Ordering::Less {
-            r2 = r2.sub(&m_big);
-        }
-    }
-    let bytes = r2.to_be_bytes_padded(K * 8);
-    be_to_le_limbs::<K>(&bytes)
-}
-
 #[inline]
 fn mask_from_bool(b: bool) -> u64 {
     0u64.wrapping_sub(b as u64)
@@ -497,18 +454,6 @@ fn sub_inplace<const K: usize>(a: &mut [u64; K], b: &[u64; K]) -> u64 {
         borrow = (b1 as u64).wrapping_add(b2 as u64);
     }
     borrow
-}
-
-/// `a -= (b & mask)` (constant time).
-fn sub_masked<const K: usize>(a: &mut [u64; K], b: &[u64; K], mask: u64) {
-    let mut borrow = 0u64;
-    for i in 0..K {
-        let bi = b[i] & mask;
-        let (s1, b1) = a[i].overflowing_sub(bi);
-        let (s2, b2) = s1.overflowing_sub(borrow);
-        a[i] = s2;
-        borrow = (b1 as u64).wrapping_add(b2 as u64);
-    }
 }
 
 // ---------------------------------------------------------------------
@@ -569,9 +514,11 @@ fn point_double<const K: usize>(p: &Point<K>, f: &MontCtx<K>) -> Point<K> {
     let z2 = f.mul(&p.z, &p.z);
     let z4 = f.mul(&z2, &z2);
     // E3 = 3A - 3Z^4 (a = -3).
-    let e3 = f.sub(&f.mul_small(&a, 3), &f.mul_small(&z4, 3));
+    let e3 = f.triple(&f.sub(&a, &z4));
     let x3 = f.sub(&f.mul(&e3, &e3), &f.add(&d, &d));
-    let y3 = f.sub(&f.mul(&e3, &f.sub(&d, &x3)), &f.mul_small(&c, 8));
+    let two_c = f.add(&c, &c);
+    let four_c = f.add(&two_c, &two_c);
+    let y3 = f.sub(&f.mul(&e3, &f.sub(&d, &x3)), &f.add(&four_c, &four_c));
     let z3 = f.mul(&f.add(&p.y, &p.y), &p.z);
     let inf_mask = mask_from_bool(f.is_zero(&p.z));
     select_point(
@@ -684,7 +631,7 @@ fn on_curve<const K: usize>(
     let lhs = f.mul(y, y);
     let x2 = f.mul(x, x);
     let x3 = f.mul(&x2, x);
-    let rhs = f.sub(&f.add(&x3, &b_mont), &f.mul_small(x, 3));
+    let rhs = f.sub(&f.add(&x3, &b_mont), &f.triple(x));
     f.eq(&lhs, &rhs)
 }
 
@@ -811,6 +758,43 @@ fn digest_to_e(digest: &[u8], coord_len: usize, n: &BigInt) -> BigInt {
 // ECDSA verification
 // ---------------------------------------------------------------------
 
+/// Straus' simultaneous multiplication for ECDSA verification. Both
+/// scalars are public verification inputs. The table lookup and zero
+/// digit skip are variable-time, so signing and ECDH use `scalar_mult`.
+fn verification_point<const K: usize>(
+    g: &Point<K>,
+    q: &Point<K>,
+    u1: &[u64; K],
+    u2: &[u64; K],
+    f: &MontCtx<K>,
+) -> Point<K> {
+    // Entry i + 4j holds iG + jQ, with two bits per digit. This also
+    // works for Q = G or -G, including entries at infinity.
+    let mut table = [infinity_point(f); 16];
+    table[1] = *g;
+    table[2] = point_double(g, f);
+    table[3] = point_add(&table[2], g, f);
+    table[4] = *q;
+    table[8] = point_double(q, f);
+    table[12] = point_add(&table[8], q, f);
+    for row in [4, 8, 12] {
+        for col in 1..4 {
+            table[row + col] = point_add(&table[row], &table[col], f);
+        }
+    }
+    let mut result = infinity_point(f);
+    for (&a, &b) in u1.iter().zip(u2).rev() {
+        for shift in (0..64).step_by(2).rev() {
+            result = point_double(&point_double(&result, f), f);
+            let digit = ((a >> shift) & 3) | (((b >> shift) & 3) << 2);
+            if digit != 0 {
+                result = point_add(&result, &table[digit as usize], f);
+            }
+        }
+    }
+    result
+}
+
 /// Verify a DER `ECDSA-Sig-Value` over `digest` with the EC public key
 /// `(qx, qy)` (big-endian, `coord_len` bytes each). The digest must be
 /// the curve's associated hash output (SHA-256 / SHA-384 / SHA-512).
@@ -866,10 +850,11 @@ fn verify_curve<const K: usize>(
 
     // e = leftmost min(qlen, hashlen) bits of the digest.
     let e = digest_to_e(digest, spec.coord_len, &n);
-    let n_minus_2 = n.sub(&BigInt::from_u64(2));
-    let w = s.mod_pow(&n_minus_2, &n);
-    let u1 = e.mul(&w).rem(&n);
-    let u2 = r.mul(&w).rem(&n);
+    let sn = MontCtx::new(spec.n, spec.coord_len);
+    let w = sn.inv(&sn.to_mont(&bigint_to_limbs(&s)));
+    let scaled = |v| sn.from_mont(&sn.mul(&sn.to_mont(&bigint_to_limbs(v)), &w));
+    let u1 = scaled(&e);
+    let u2 = scaled(&r);
 
     let g = base_point(spec, &f);
     let q = Point {
@@ -877,9 +862,7 @@ fn verify_curve<const K: usize>(
         y: qy_fe,
         z: f.one(),
     };
-    let x1 = scalar_mult(&g, &bigint_to_limbs::<K>(&u1), &f);
-    let x2 = scalar_mult(&q, &bigint_to_limbs::<K>(&u2), &f);
-    let xsum = point_add(&x1, &x2, &f);
+    let xsum = verification_point(&g, &q, &u1, &u2, &f);
     let x_coord = match affine_x(&xsum, &f) {
         Some(x) => x,
         None => return false, // u1G + u2Q at infinity: invalid.
@@ -1559,6 +1542,35 @@ mod tests {
     #[test]
     fn p521_group_sanity() {
         check_curve(&p521_spec());
+    }
+
+    #[test]
+    fn verification_matches_independent_ladders() {
+        fn check<const K: usize>(spec: CurveSpec<K>) {
+            let f = MontCtx::new(spec.p, spec.coord_len);
+            let g = base_point(&spec, &f);
+            let minus_g = Point {
+                y: f.sub(&f.zero(), &g.y),
+                ..g
+            };
+            let mut one = [0; K];
+            one[0] = 1;
+            let a = [0x1bc3_7f42_8df1_c405; K];
+            let b = [0x38f2_5dea_0493_16bc; K];
+            for (q, u1, u2) in [
+                (minus_g, one, one),
+                (g, [0; K], a),
+                (point_double(&g, &f), a, b),
+            ] {
+                let expected = point_add(&scalar_mult(&g, &u1, &f), &scalar_mult(&q, &u2, &f), &f);
+                let actual = verification_point(&g, &q, &u1, &u2, &f);
+                assert_eq!(affine_x(&actual, &f), affine_x(&expected, &f));
+                assert_eq!(affine_y(&actual, &f), affine_y(&expected, &f));
+            }
+        }
+        check(p256_spec());
+        check(p384_spec());
+        check(p521_spec());
     }
 
     #[test]

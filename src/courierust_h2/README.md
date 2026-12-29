@@ -17,11 +17,15 @@ The client waits for peer SETTINGS before opening new streams. A half-closed str
 
 ## Receive credit
 
+The reader preserves partial frame headers and payloads across `WouldBlock`. For unpadded DATA of at least 4 KiB it can transfer the receive buffer to the event, provided the allocation is at most twice the payload size. Small frames reuse the scratch buffer. Padding still counts against both windows.
+
 The codec batches `WINDOW_UPDATE` frames. With `auto_release_credit = false`, call `release_data(stream_id, n)` as the application consumes DATA on a live stream. Padding is accounted for internally. When the window reaches zero, even a partial batch can restore progress.
 
 `set_receive_budget(bytes)` limits unread DATA across streams. Call it before the first poll. The initial protocol window requires at least 65,535 bytes. With this budget enabled, call `release_buffered(n)` once per consumed or discarded payload byte, including after stream closure. This operation returns connection capacity independently of stream credit.
 
 The `std` client uses a 256 KiB stream window and a 1 MiB connection budget. `ChannelStream` reports consumption and requests cancellation on early drop. A completed response retains its share of the budget until read or dropped. The budget excludes application-owned chunks and transport metadata.
+
+With those defaults, the driver checks consumer feedback on each turn and batches connection credit in 128 KiB increments. Reaching a zero window allows a smaller update. Cancellation and window exhaustion can wake the driver immediately. Outbound DATA follows the peer’s advertised limits.
 
 ## Protocol errors
 

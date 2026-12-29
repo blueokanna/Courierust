@@ -13,6 +13,7 @@ use std::time::Duration;
 
 #[path = "tls/diagnostics.rs"]
 mod diagnostics;
+mod thread_allocations;
 
 const CERT: &[u8] = include_bytes!("../certs/h3_server.der");
 const KEY: &[u8] = include_bytes!("../certs/h3_server_key.der");

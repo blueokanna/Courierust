@@ -9,6 +9,18 @@ fn keys() -> key_schedule::TrafficKeys {
 }
 
 #[test]
+fn server_plaintext_records_use_the_tls13_legacy_version() {
+    let mut io = TlsIo::new(SliceReader::new(&[]), VecWriter(Vec::new()));
+    io.write_plaintext_record(record::CONTENT_HANDSHAKE, &[2, 0, 0, 0])
+        .unwrap();
+    io.write_plaintext_record(record::CONTENT_ALERT, &[2, 47])
+        .unwrap();
+    let wire = io.writer.into_inner().unwrap().0;
+    assert_eq!(&wire[..5], &[22, 3, 3, 0, 4]);
+    assert_eq!(&wire[9..14], &[21, 3, 3, 0, 2]);
+}
+
+#[test]
 fn client_hello_framing_checks_the_ccs_window_type_and_length() {
     let read = |wire: &[u8], retry: bool| {
         TlsIo::new(SliceReader::new(wire), VecWriter(Vec::new())).read_client_hello(retry)
@@ -70,6 +82,110 @@ fn record_bytes(version: TlsVersion, records: &[(u8, &[u8])]) -> Vec<u8> {
         }
     }
     sender.io.writer.into_inner().unwrap().0
+}
+
+#[test]
+fn four_full_records_fit_one_batch_and_authenticate_independently() {
+    for version in [TlsVersion::Tls12, TlsVersion::Tls13] {
+        let mut sender = stream(SliceReader::new(&[]), version);
+        let overhead = match version {
+            TlsVersion::Tls12 => sender.suite12.unwrap().wire_overhead(),
+            TlsVersion::Tls13 => record::WIRE_OVERHEAD,
+        };
+        for i in 0..4 {
+            let data = vec![i; record::MAX_PLAINTEXT];
+            match version {
+                TlsVersion::Tls12 => sender.io.write_tls12_record_buffered(
+                    sender.suite12.unwrap(),
+                    &keys(),
+                    record::CONTENT_APPLICATION_DATA,
+                    &data,
+                ),
+                TlsVersion::Tls13 => sender.io.write_encrypted_record_buffered(
+                    sender.suite,
+                    &keys(),
+                    record::CONTENT_APPLICATION_DATA,
+                    &data,
+                ),
+            }
+            .unwrap();
+            assert_eq!(sender.io.writer.written(), 0);
+            assert_eq!(
+                sender.io.writer.buffered(),
+                (i as usize + 1) * (record::MAX_PLAINTEXT + overhead)
+            );
+        }
+        let mut wire = sender.io.writer.into_inner().unwrap().0;
+        *wire.last_mut().unwrap() ^= 1;
+        let mut receiver = stream(SliceReader::new(&wire), version);
+        for i in 0..3 {
+            assert_eq!(
+                receiver.read_record().unwrap(),
+                vec![i; record::MAX_PLAINTEXT]
+            );
+        }
+        assert!(receiver.read_record().is_err());
+        assert!(receiver.read_record().is_err());
+    }
+}
+
+#[test]
+fn buffered_reads_reuse_only_drained_and_authenticated_records() {
+    for version in [TlsVersion::Tls12, TlsVersion::Tls13] {
+        let data = record::CONTENT_APPLICATION_DATA;
+        let mut wire = record_bytes(
+            version,
+            &[(data, b"abcdef"), (data, b"ghijkl"), (data, b"bad")],
+        );
+        *wire.last_mut().unwrap() ^= 1;
+        let mut tls = stream(SliceReader::new(&wire), version);
+        let mut buf = [0; 6];
+        assert_eq!(tls.read(&mut buf[..2]).unwrap(), 2);
+        let ptr = tls.pending.as_ptr();
+        assert_eq!(tls.read(&mut buf[2..]).unwrap(), 4);
+        assert_eq!(&buf, b"abcdef");
+        assert_eq!(tls.read(&mut buf).unwrap(), 6);
+        assert_eq!(ptr, tls.pending.as_ptr());
+        assert_eq!(&buf, b"ghijkl");
+        assert!(tls.read(&mut buf).is_err());
+        assert_eq!(&buf, b"ghijkl");
+        assert!(tls.pending.is_empty());
+        assert!(tls.read_record().is_err());
+    }
+}
+
+#[test]
+fn change_cipher_spec_after_finished_is_fatal() {
+    for version in [TlsVersion::Tls12, TlsVersion::Tls13] {
+        let data = record::CONTENT_APPLICATION_DATA;
+        let mut wire = vec![record::CONTENT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
+        wire.extend(record_bytes(version, &[(data, b"unreachable")]));
+        let mut tls = stream(SliceReader::new(&wire), version);
+        assert!(matches!(
+            tls.read_record(),
+            Err(TlsError::Alert {
+                level: 2,
+                description: 10
+            })
+        ));
+        assert!(tls.read_record().is_err());
+        assert!(tls.write_all(b"closed").is_err());
+    }
+}
+
+#[test]
+fn reject_oversized_ciphertext_before_reading_the_payload() {
+    for version in [TlsVersion::Tls12, TlsVersion::Tls13] {
+        let limit = match version {
+            TlsVersion::Tls12 => tls12::MAX_TLS12_PAYLOAD + 8 + 16,
+            TlsVersion::Tls13 => record::MAX_RECORD_PAYLOAD,
+        };
+        let [hi, lo] = ((limit + 1) as u16).to_be_bytes();
+        let header = [record::CONTENT_APPLICATION_DATA, 3, 3, hi, lo];
+        let mut tls = stream(SliceReader::new(&header), version);
+        assert!(matches!(tls.read_record(), Err(TlsError::Protocol(_))));
+        assert!(matches!(tls.rec, RecState::Failed));
+    }
 }
 
 #[test]
@@ -224,6 +340,16 @@ fn a_timed_out_read_resumes_at_every_record_boundary() {
                 matches!(tls.read_record(), Err(TlsError::Timeout)),
                 "{version:?} at {pause_at}"
             );
+            if pause_at >= 5 {
+                let RecState::Payload { payload, .. } = &tls.rec else {
+                    panic!("missing partial record");
+                };
+                assert_eq!(payload, &wire[5..pause_at]);
+                if pause_at == 5 {
+                    assert_eq!(payload.capacity(), 0);
+                }
+                assert!(tls.pending.is_empty());
+            }
             assert_eq!(tls.read_record().unwrap(), b"payload");
         }
     }
