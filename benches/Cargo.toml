@@ -1,7 +1,7 @@
 [package]
 name = "courierust_benchmark"
 build = "codegen/build.rs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 publish = false
 license-file = "../LICENSE"
@@ -19,19 +19,19 @@ categories = [
 courierust = { path = "../" }
 
 # Mainstream comparison targets.
-bytes = "1"
+bytes = "1.12.2"
 http-body-util = "0.1"
-h3 = "0.0"
-h3-quinn = "0.0"
-http = "1"
-hyper = { version = "1.12.0", features = [
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http = "1.6.0"
+hyper = { version = "1.13.1", features = [
     "http1",
     "http2",
     "client",
     "server",
     "full",
 ] }
-hyper-util = { version = "0.1.21", features = [
+hyper-util = { version = "0.1.22", features = [
     "tokio",
     "server-auto",
     "client-legacy",
@@ -41,8 +41,8 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "blocking",
     "http2",
 ] }
-rustls = "0.23.46"
-tokio = { version = "1.54.1", features = [
+rustls = "0.23.49"
+tokio = { version = "1.55.1", features = [
     "rt",
     "rt-multi-thread",
     "net",
@@ -53,13 +53,13 @@ tokio-rustls = "0.26.6"
 tungstenite = "0.30.0"
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
-prost = "0.14.5"
-tonic = "0.14"
-tonic-prost = "0.14"
+prost = "0.14.6"
+tonic = "0.14.11"
+tonic-prost = "0.14.11"
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [build-dependencies]
-tonic-prost-build = "0.14"
+tonic-prost-build = "0.14.11"
 protoc-bin-vendored = "3"
 
 [workspace]
@@ -124,6 +124,16 @@ path = "src/ws.rs"
 name = "complexity"
 harness = false
 path = "src/complexity.rs"
+
+[[bench]]
+name = "client_allocations"
+harness = false
+path = "src/client_allocations.rs"
+
+[[bench]]
+name = "client_peak"
+harness = false
+path = "src/client_peak.rs"
 
 [profile.release]
 lto = "thin"

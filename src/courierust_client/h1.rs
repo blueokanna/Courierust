@@ -11,7 +11,6 @@ use crate::courierust_bytes::Bytes;
 use crate::courierust_client::ClientConfig;
 use crate::courierust_error::{Error, ErrorKind, Result};
 use crate::courierust_h1;
-use crate::courierust_http::header::{HeaderMap, HeaderName, HeaderValue};
 use crate::courierust_http::method::Method;
 use crate::courierust_http::request::Request;
 use crate::courierust_http::response::{Response, ResponseHead};
@@ -29,6 +28,11 @@ mod tests;
 
 /// Bound the work a peer can demand before sending a final response.
 const MAX_INFORMATIONAL_RESPONSES: usize = 32;
+
+enum RequestMode<'a> {
+    Regular { to_proxy: bool, close: bool },
+    Upgrade(&'a str),
+}
 
 /// One HTTP/1 connection with persistent buffers.
 pub struct H1Connection {
@@ -203,37 +207,41 @@ impl H1Connection {
         host_header: &str,
         to_proxy: bool,
     ) -> Result<Response<Body>> {
+        // Only the high-level Client automatically decodes content.
+        self.send_inner(req, cfg, host_header, to_proxy, false)
+    }
+
+    pub(super) fn send_inner(
+        &mut self,
+        req: &Request<Body>,
+        cfg: &ClientConfig,
+        host_header: &str,
+        to_proxy: bool,
+        offer_encoding: bool,
+    ) -> Result<Response<Body>> {
+        let close = courierust_h1::wants_close(&req.headers);
+        let mode = RequestMode::Regular { to_proxy, close };
+        self.write_request(req, cfg, host_header, mode, offer_encoding)?;
+        let response = self.read_response(cfg, req.method.clone())?;
+        // RFC 9112 §9.6 also binds the sender of the close option. The
+        // peer may still advertise keep-alive or delay its TCP shutdown.
+        self.reusable &= !close;
+        Ok(response)
+    }
+
+    fn write_request(
+        &mut self,
+        req: &Request<Body>,
+        cfg: &ClientConfig,
+        host_header: &str,
+        mode: RequestMode<'_>,
+        offer_encoding: bool,
+    ) -> Result<()> {
         if !self.reusable
             || self.reader.buffered() != 0
             || (self.read_started && self.stream.has_pending_read())
         {
             return Err(Error::protocol("HTTP/1 connection is not reusable"));
-        }
-        let mut headers = HeaderMap::with_capacity(req.headers.len() + 4);
-        headers.insert(
-            HeaderName::from_lowercase("host"),
-            HeaderValue::from_bytes(host_header.as_bytes())?,
-        );
-        for (n, v) in req.headers.iter() {
-            if n.as_str() == "host" {
-                continue;
-            }
-            if n.as_str() == "proxy-authorization" {
-                if !to_proxy {
-                    continue;
-                }
-            } else if courierust_h1::is_hop_by_hop(n.as_str()) {
-                continue;
-            }
-            headers.append(n.clone(), v.clone());
-        }
-        if !headers.contains_key("user-agent") {
-            if let Some(ua) = &cfg.user_agent {
-                headers.insert(
-                    HeaderName::from_lowercase("user-agent"),
-                    HeaderValue::from_bytes(ua.as_bytes())?,
-                );
-            }
         }
         let body = match &req.body {
             Body::Empty => None,
@@ -242,38 +250,102 @@ impl H1Connection {
                 return Err(Error::protocol("streaming request bodies require h2"));
             }
         };
-        if headers.contains_key("content-length") {
-            let actual = body.map_or(0, |bytes| bytes.len());
-            if courierust_h1::body_length(&headers, None, None)?
-                != courierust_h1::BodyLen::Length(actual)
-            {
+        if let Some(declared) = courierust_h1::content_length(&req.headers)? {
+            if declared != body.map_or(0, Bytes::len) {
                 return Err(Error::protocol(
                     "content-length does not match request body",
                 ));
             }
         }
-        if let Some(b) = body {
-            let cl = courierust_h1::IToA::new(b.len());
-            headers.insert(
-                HeaderName::from_lowercase("content-length"),
-                HeaderValue::from_bytes(cl.as_slice())?,
-            );
-        }
-
+        let cl = body.map(|bytes| courierust_h1::IToA::new(bytes.len()));
+        let encoding = (offer_encoding && !req.headers.contains_key("accept-encoding"))
+            .then_some(("accept-encoding", super::ACCEPT_ENCODING.as_bytes()));
+        let ua = cfg
+            .user_agent
+            .as_deref()
+            .filter(|_| !req.headers.contains_key("user-agent"));
+        // Consume connection options locally. Emit only the option selected
+        // for this hop, even if the caller supplied multiple Connection lines.
+        let (to_proxy, close, upgrade) = match mode {
+            RequestMode::Regular { to_proxy, close } => (to_proxy, close, None),
+            RequestMode::Upgrade(settings) => (
+                false,
+                false,
+                Some([
+                    ("connection", b"Upgrade, HTTP2-Settings".as_slice()),
+                    ("upgrade", b"h2c".as_slice()),
+                    ("http2-settings", settings.as_bytes()),
+                ]),
+            ),
+        };
+        let fields = req.headers.iter().filter_map(|(name, value)| {
+            let name = name.as_str();
+            let keep = match name {
+                "host" => false,
+                "content-length" => cl.is_none(),
+                "proxy-authorization" => to_proxy,
+                "http2-settings" => upgrade.is_none(),
+                _ => !courierust_h1::is_hop_by_hop(name),
+            };
+            keep.then_some((name, value.as_bytes()))
+        });
+        let fields = core::iter::once(("host", host_header.as_bytes()))
+            .chain(close.then_some(("connection", b"close".as_slice())))
+            .chain(upgrade.into_iter().flatten())
+            .chain(fields)
+            .chain(encoding)
+            .chain(ua.map(|s| ("user-agent", s.as_bytes())))
+            .chain(cl.as_ref().map(|n| ("content-length", n.as_slice())));
         let head = self.scratch.body();
-        courierust_h1::write_request_head(head, &req.method, &req.uri, Version::HTTP_11, &headers)?;
+        courierust_h1::write_request_fields(head, &req.method, &req.uri, Version::HTTP_11, fields)?;
         self.reusable = false;
         self.read_started = false;
         self.writer.write_all(head)?;
         if let Some(b) = body {
             self.writer.write_all(b)?;
         }
-        self.writer.flush()?;
-
-        self.read_response(cfg, req.method.clone())
+        self.writer.flush()
     }
 
     fn read_response(&mut self, cfg: &ClientConfig, method: Method) -> Result<Response<Body>> {
+        let head = self.read_head(cfg, false)?;
+        self.finish_response(cfg, &method, head)
+    }
+
+    /// Run the HTTP/1 portion of an h2c upgrade using the ordinary request
+    /// framing, header limits, informational-response handling and deadlines.
+    pub(super) fn request_upgrade(
+        &mut self,
+        req: &Request<Body>,
+        cfg: &ClientConfig,
+        authority: &str,
+    ) -> Result<ResponseHead> {
+        let settings = super::h2::upgrade_settings_b64(cfg);
+        self.write_request(
+            req,
+            cfg,
+            authority,
+            RequestMode::Upgrade(&settings),
+            cfg.accept_encoding,
+        )?;
+        self.read_head(cfg, true)
+    }
+
+    /// Transfer the sole socket and any bytes read past the 101 to the driver.
+    pub(super) fn into_upgraded(mut self) -> Result<(ConnStream, Vec<u8>)> {
+        let seed = if self.reader.buffered() == 0 {
+            Vec::new()
+        } else {
+            self.reader.fill_buf()?.to_vec()
+        };
+        drop(self.reader);
+        drop(self.writer);
+        let stream = Arc::try_unwrap(self.stream)
+            .map_err(|_| Error::protocol("upgrade transport still shared"))?;
+        Ok((stream, seed))
+    }
+
+    fn read_head(&mut self, cfg: &ClientConfig, upgrade: bool) -> Result<ResponseHead> {
         self.reusable = false;
         for _ in 0..=MAX_INFORMATIONAL_RESPONSES {
             let line = self.scratch.line();
@@ -284,7 +356,7 @@ impl H1Connection {
             if !matches!(version, Version::HTTP_10 | Version::HTTP_11) {
                 return Err(Error::protocol("invalid HTTP/1 response version"));
             }
-            if status == StatusCode::SWITCHING_PROTOCOLS {
+            if status == StatusCode::SWITCHING_PROTOCOLS && !upgrade {
                 return Err(Error::protocol("unsolicited protocol upgrade"));
             }
             let headers = courierust_h1::read_headers_scratch_with_limit(
@@ -293,17 +365,29 @@ impl H1Connection {
                 cfg.max_header_list,
                 || Ok(()),
             )?;
-            if !status.is_informational() {
-                return self.finish_response(
-                    cfg,
-                    &method,
-                    ResponseHead {
-                        status,
-                        version,
-                        headers,
-                    },
-                );
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                let has_token = |name: &str, token: &str| {
+                    headers
+                        .get_all(name)
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|v| v.split(','))
+                        .any(|value| value.trim().eq_ignore_ascii_case(token))
+                };
+                if version != Version::HTTP_11
+                    || courierust_h1::wants_close(&headers)
+                    || !has_token("connection", "upgrade")
+                    || !has_token("upgrade", "h2c")
+                {
+                    return Err(Error::protocol("invalid h2c upgrade response"));
+                }
+            } else if status.is_informational() {
+                continue;
             }
+            return Ok(ResponseHead {
+                status,
+                version,
+                headers,
+            });
         }
         Err(Error::overflow("too many informational responses"))
     }

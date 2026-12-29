@@ -1,30 +1,27 @@
 # courierust_grpc
 
-gRPC without the dependency tree. gRPC is HTTP/2 + length-prefixed binary messages + `grpc-status` metadata — implemented here on top of the crate's own client and server. No tonic, no prost, no tower.
+The gRPC client and server use Courierust HTTP/2, length-prefixed messages and `grpc-status` metadata.
 
-## What's here
+## Calls and services
 
-- **All four call shapes** — unary, server-streaming, client-streaming, bidi, on both client and server.
-- **Deadlines** — `grpc-timeout` is sent by the client and enforced server-side (malformed → `INVALID_ARGUMENT`, expired → `DEADLINE_EXCEEDED`).
-- **Metadata & interceptors** — arbitrary metadata plus a client-side `Interceptor` hook.
-- **Load balancing** — `dns:///` targets round-robin over resolved addresses.
-- **Health** — `grpc.health.v1.Health` with `Check` (unary) and `Watch` (server-streaming); no reflection.
-- **Compression** — `gzip` and `identity` message compression with full negotiation (gRPC A6). The gzip codec is **implemented from scratch** (`compress`): decompression handles any standard producer's DEFLATE (stored/fixed/dynamic), and the decompressed size is bounded by `max_message_size` on both ends, so a compressed bomb can't bypass the size limit.
+- Both endpoints support unary, server-streaming, client-streaming and bidirectional calls.
+- The server validates `grpc-timeout` and reports `INVALID_ARGUMENT` for malformed values and `DEADLINE_EXCEEDED` for expired calls.
+- The client supports metadata, an `Interceptor` hook and round-robin selection of addresses for `dns:///` targets.
+- `grpc.health.v1.Health` implements `Check` and `Watch`.
+- `reflection::ReflectionService` implements v1alpha `list_services`, `file_containing_symbol` and `file_by_filename` for the compiled descriptors. Extension queries return `UNIMPLEMENTED`.
+- Both endpoints negotiate `gzip` or `identity` and enforce `max_message_size` on decompressed messages. The default limit is 4 MiB per message.
 
-## The batteries-included part
+## Protobuf and code generation
 
-- **`proto`** — a from-scratch protobuf wire codec (varints, fixed widths, length-delimited, packed repeated fields, ZigZag, bounded nesting). Zero third-party crates.
-- **`generated`** — build-time codegen: `build.rs` compiles every `proto/*.proto` into type-safe, IDE-friendly Rust structs + wire codecs + typed gRPC client stubs. The canonical `proto/helloworld.proto` ships as `generated::helloworld`; drop in your own `.proto` files and they're generated automatically.
+`proto` supports varints, fixed-width and length-delimited values, packed repeated fields, ZigZag and bounded nesting. Custom message types can implement `codec::EncodeMessage` and `codec::DecodeMessage`.
 
-If you already have a protobuf ecosystem, you're not locked in — `EncodeMessage` / `DecodeMessage` are the seam. Implement them for your types (or wrap prost), and everything else just works.
+`build.rs` reads `proto/*.proto` in the Courierust source tree. It generates message types, codecs, descriptors and typed client methods for unary and server-streaming RPCs under `generated`. The supported proto3 subset includes scalars, messages declared in the same file and repeated fields. Imports are rejected.
 
-## Honest scope
+## Buffering and completion
 
-Responses are incremental, but the server currently buffers the request body before invoking the service. Client-streaming and bidi support finite message sequences; they do not yet provide interactive request streaming or bounded end-to-end backpressure. Internal message channels are unbounded. Account for these limits when admitting concurrent calls.
+The server buffers the complete request before invoking the service. Client-streaming and bidirectional requests must therefore be finite. Responses can be read incrementally. Internal message channels are unbounded, so applications should limit pending messages and concurrent calls.
 
-Unary calls consume the final status and reject extra response messages. Streaming calls must be read through their final status: receiving a message does not imply success. Errors and deadlines after the first message are transmitted in final trailers. Timeout serialization preserves fractional units and rounds upward only when the eight-digit wire limit requires it.
-
-No reflection service (needs a protobuf schema registry — external responsibility). No interceptors on the server side. The 4 MiB default per-message ceiling is a hard cap — set `max_message_size` explicitly for larger payloads.
+Unary calls consume the final status and reject extra response messages. Read streaming responses through the final status to detect errors or deadlines reported in trailers.
 
 ## Usage
 

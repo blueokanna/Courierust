@@ -90,11 +90,11 @@ pub fn encode_long(
     out.push(scid.len() as u8);
     out.extend_from_slice(scid);
     if packet_type == LongType::Initial {
-        out.extend_from_slice(&crate::courierust_quic::varint::encode(token.len() as u64));
+        crate::courierust_quic::varint::encode_into(&mut out, token.len() as u64);
         out.extend_from_slice(token);
     }
-    out.extend_from_slice(&crate::courierust_quic::varint::encode(payload_len));
-    out.extend_from_slice(&encode_pn(pn, pn_len)?);
+    crate::courierust_quic::varint::encode_into(&mut out, payload_len);
+    out.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
     Ok(out)
 }
 
@@ -112,7 +112,7 @@ pub fn encode_short(dcid: &[u8], pn: u64, pn_len: usize, key_phase: bool) -> Res
     // (0x18) are reserved and stay 0.
     out.push(0x40 | (u8::from(key_phase) << 2) | pn_len_field);
     out.extend_from_slice(dcid);
-    out.extend_from_slice(&encode_pn(pn, pn_len)?);
+    out.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
     Ok(out)
 }
 
@@ -122,11 +122,7 @@ pub fn encode_pn(pn: u64, pn_len: usize) -> Result<Vec<u8>> {
     if !(1..=4).contains(&pn_len) {
         return Err(Error::protocol("packet number length must be 1-4"));
     }
-    let mut out = Vec::with_capacity(pn_len);
-    for shift in (0..pn_len).rev() {
-        out.push((pn >> (shift * 8)) as u8);
-    }
-    Ok(out)
+    Ok(pn.to_be_bytes()[8 - pn_len..].to_vec())
 }
 
 /// Recover the full packet number from its truncated wire form

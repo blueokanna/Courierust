@@ -555,52 +555,47 @@ impl Frame {
                 if *end_headers {
                     f |= flag::END_HEADERS;
                 }
-                let mut payload = BytesMut::with_capacity(block.len() + 5);
-                if let Some(p) = priority {
+                let len = block.len() + if priority.is_some() { 5 } else { 0 };
+                if priority.is_some() {
                     f |= flag::PRIORITY;
+                }
+                encode_header(len as u32, kind::HEADERS, f, *stream_id, out);
+                if let Some(p) = priority {
                     let mut dep = p.dependency;
                     if p.exclusive {
                         dep |= 0x8000_0000;
                     }
-                    payload.put_u32(dep);
-                    payload.put_u8(p.weight.wrapping_sub(1));
+                    out.put_u32(dep);
+                    out.put_u8(p.weight.wrapping_sub(1));
                 }
-                payload.extend_from_slice(block);
-                encode_header(payload.len() as u32, kind::HEADERS, f, *stream_id, out);
-                out.extend_from_slice(payload.as_slice());
+                out.extend_from_slice(block);
             }
             Frame::Priority {
                 stream_id,
                 priority,
             } => {
-                let mut payload = BytesMut::with_capacity(5);
                 let mut dep = priority.dependency;
                 if priority.exclusive {
                     dep |= 0x8000_0000;
                 }
-                payload.put_u32(dep);
-                payload.put_u8(priority.weight.wrapping_sub(1));
                 encode_header(5, kind::PRIORITY, 0, *stream_id, out);
-                out.extend_from_slice(payload.as_slice());
+                out.put_u32(dep);
+                out.put_u8(priority.weight.wrapping_sub(1));
             }
             Frame::RstStream {
                 stream_id,
                 error_code,
             } => {
-                let mut payload = BytesMut::with_capacity(4);
-                payload.put_u32(error_code.as_u32());
                 encode_header(4, kind::RST_STREAM, 0, *stream_id, out);
-                out.extend_from_slice(payload.as_slice());
+                out.put_u32(error_code.as_u32());
             }
             Frame::Settings { ack, entries } => {
                 let flags = if *ack { flag::ACK } else { 0 };
-                let mut payload = BytesMut::with_capacity(entries.len() * 6);
+                encode_header((entries.len() * 6) as u32, kind::SETTINGS, flags, 0, out);
                 for s in entries {
-                    payload.put_u16(s.id);
-                    payload.put_u32(s.value);
+                    out.put_u16(s.id);
+                    out.put_u32(s.value);
                 }
-                encode_header(payload.len() as u32, kind::SETTINGS, flags, 0, out);
-                out.extend_from_slice(payload.as_slice());
             }
             Frame::PushPromise {
                 stream_id,
@@ -609,17 +604,15 @@ impl Frame {
                 end_headers,
             } => {
                 let flags = if *end_headers { flag::END_HEADERS } else { 0 };
-                let mut payload = BytesMut::with_capacity(block.len() + 4);
-                payload.put_u32(*promised_id & 0x7fff_ffff);
-                payload.extend_from_slice(block);
                 encode_header(
-                    payload.len() as u32,
+                    (block.len() + 4) as u32,
                     kind::PUSH_PROMISE,
                     flags,
                     *stream_id,
                     out,
                 );
-                out.extend_from_slice(payload.as_slice());
+                out.put_u32(*promised_id & 0x7fff_ffff);
+                out.extend_from_slice(block);
             }
             Frame::Ping { ack, data } => {
                 let flags = if *ack { flag::ACK } else { 0 };
@@ -631,21 +624,17 @@ impl Frame {
                 error_code,
                 debug,
             } => {
-                let mut payload = BytesMut::with_capacity(debug.len() + 8);
-                payload.put_u32(*last_stream_id & 0x7fff_ffff);
-                payload.put_u32(error_code.as_u32());
-                payload.extend_from_slice(debug);
-                encode_header(payload.len() as u32, kind::GOAWAY, 0, 0, out);
-                out.extend_from_slice(payload.as_slice());
+                encode_header((debug.len() + 8) as u32, kind::GOAWAY, 0, 0, out);
+                out.put_u32(*last_stream_id & 0x7fff_ffff);
+                out.put_u32(error_code.as_u32());
+                out.extend_from_slice(debug);
             }
             Frame::WindowUpdate {
                 stream_id,
                 increment,
             } => {
-                let mut payload = BytesMut::with_capacity(4);
-                payload.put_u32(*increment & 0x7fff_ffff);
                 encode_header(4, kind::WINDOW_UPDATE, 0, *stream_id, out);
-                out.extend_from_slice(payload.as_slice());
+                out.put_u32(*increment & 0x7fff_ffff);
             }
             Frame::Continuation {
                 stream_id,
@@ -666,11 +655,15 @@ impl Frame {
                 prioritized_stream_id,
                 priority_field,
             } => {
-                let mut payload = BytesMut::with_capacity(priority_field.len() + 4);
-                payload.put_u32(*prioritized_stream_id & 0x7fff_ffff);
-                payload.extend_from_slice(priority_field);
-                encode_header(payload.len() as u32, kind::PRIORITY_UPDATE, 0, 0, out);
-                out.extend_from_slice(payload.as_slice());
+                encode_header(
+                    (priority_field.len() + 4) as u32,
+                    kind::PRIORITY_UPDATE,
+                    0,
+                    0,
+                    out,
+                );
+                out.put_u32(*prioritized_stream_id & 0x7fff_ffff);
+                out.extend_from_slice(priority_field);
             }
             Frame::Unknown {
                 kind,

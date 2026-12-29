@@ -11,7 +11,8 @@ use courierust::courierust_bytes::Bytes;
 use courierust::courierust_client::{Client, ClientConfig};
 use courierust::courierust_http::request::Request;
 use courierust::courierust_http::response::Response;
-use courierust::courierust_server::{Server, ServerConfig, TlsSettings as ServerTls};
+use courierust::courierust_server::{ServerConfig, TlsSettings as ServerTls};
+use courierust_benchmark::listener::Peer;
 use courierust_benchmark::metrics::{
     metric, run_concurrent, run_sequential, stats_fields, Timing, MAX_SAMPLES,
 };
@@ -45,8 +46,8 @@ struct Payload {
     bytes: usize,
 }
 
-struct ResultMetadata {
-    case: &'static str,
+struct ResultMetadata<'a> {
+    case: &'a str,
     layer: &'static str,
     protocol: Protocol,
     client: &'static str,
@@ -101,10 +102,8 @@ fn response_bytes(payload: Payload) -> Bytes {
     Bytes::from(vec![b'x'; payload.bytes])
 }
 
-/// Fixed-total-concurrency H2 sweep (connections × per-connection
-/// concurrency = 32): 1×32, 4×8, 8×4. Verifies the README guidance of
-/// 4–8 workers per H2 connection — scaling workers on a single driver
-/// serializes; scaling connections does not.
+/// Hold concurrency at 32 workers and vary the per-origin connection cap.
+/// The peer's SETTINGS and actual demand determine how many sockets open.
 fn compare_h2_connection_sweep(
     address: SocketAddr,
     payload: Payload,
@@ -127,9 +126,7 @@ fn compare_h2_connection_sweep(
         }
         print_result(
             ResultMetadata {
-                case: Box::leak(
-                    format!("courierust_h2_conn{connections}xw{per_conn}").into_boxed_str(),
-                ),
+                case: &format!("courierust_h2_conn{connections}xw{per_conn}"),
                 layer: "client",
                 protocol: Protocol::H2c,
                 client: "courierust",
@@ -146,36 +143,11 @@ fn compare_h2_connection_sweep(
     }
 }
 
-struct Peer {
-    address: SocketAddr,
-    stop: Option<Box<dyn FnOnce()>>,
-}
-
-impl Drop for Peer {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop();
-        }
-    }
-}
-
-/// Keep the server alive only for this comparison, including shutdown.
 fn serve_courierust(config: ServerConfig, payload: Payload) -> Peer {
-    let server = Server::bind_with_config("127.0.0.1:0", config).unwrap();
-    let address = server.local_addr().unwrap();
     let body = response_bytes(payload);
-    let handle = server
-        .serve_background(move |_request: Request<Body>| {
-            Response::<Body>::with_status(200.into()).with_body(Body::Bytes(body.clone()))
-        })
-        .unwrap();
-    Peer {
-        address,
-        stop: Some(Box::new(move || {
-            handle.stop();
-            handle.join().unwrap();
-        })),
-    }
+    Peer::courierust(config, move |_request: Request<Body>| {
+        Response::<Body>::with_status(200.into()).with_body(Body::Bytes(body.clone()))
+    })
 }
 
 fn courierust_server(protocol: Protocol, payload: Payload) -> Peer {
@@ -190,74 +162,19 @@ fn courierust_server(protocol: Protocol, payload: Payload) -> Peer {
 }
 
 fn hyper_server(protocol: Protocol, payload: Payload) -> Peer {
-    use http_body_util::{BodyExt, Full};
-    use hyper::body::{Bytes as HyperBytes, Incoming};
-    use hyper::service::service_fn;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder as AutoBuilder;
-    use std::convert::Infallible;
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap();
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let body = HyperBytes::from(response_bytes(payload).to_vec());
-
-    let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let thread = std::thread::spawn(move || {
-        runtime.block_on(async move {
-            loop {
-                let accepted = tokio::select! {
-                    _ = &mut stopped => break,
-                    accepted = listener.accept() => accepted,
-                };
-                let Ok((stream, _)) = accepted else {
-                    break;
-                };
-                stream.set_nodelay(true).unwrap();
-                let body = body.clone();
-                let service = service_fn(move |request: hyper::Request<Incoming>| {
-                    let body = body.clone();
-                    async move {
-                        let upload = request.uri().path() == "/large-body";
-                        let received = BodyExt::collect(request.into_body())
-                            .await
-                            .expect("complete HTTP request")
-                            .to_bytes();
-                        if upload {
-                            assert!(received
-                                .iter()
-                                .enumerate()
-                                .all(|(index, byte)| *byte == (index % 251) as u8));
-                        }
-                        Ok::<_, Infallible>(hyper::Response::new(Full::new(body)))
-                    }
-                });
-                let builder = match protocol {
-                    Protocol::H1 => AutoBuilder::new(TokioExecutor::new()).http1_only(),
-                    Protocol::H2c => AutoBuilder::new(TokioExecutor::new()).http2_only(),
-                    Protocol::H3 => unreachable!("H3 uses the Courierust H3 server"),
-                };
-                tokio::spawn(async move {
-                    let _ = builder
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-    });
-    Peer {
-        address,
-        stop: Some(Box::new(move || {
-            let _ = stop.send(());
-            thread.join().unwrap();
-        })),
-    }
+    assert!(!matches!(protocol, Protocol::H3));
+    let body = bytes::Bytes::from(vec![b'x'; payload.bytes]);
+    let upload_bytes = env_usize("BENCH_H2_LARGE_BODY_BYTES", 1024 * 1024);
+    Peer::hyper(protocol.uses_http2(), move |path, received| {
+        if path == "/large-body" {
+            assert_eq!(received.len(), upload_bytes);
+            assert!(received
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| *byte == (index % 251) as u8));
+        }
+        body.clone()
+    })
 }
 
 fn assert_courierust_response(response: Response<Body>, expected_bytes: usize, protocol: Protocol) {
@@ -519,7 +436,7 @@ fn compare_h2_large_body(
     );
 }
 
-fn print_result(metadata: ResultMetadata, mut timing: Timing) {
+fn print_result(metadata: ResultMetadata<'_>, mut timing: Timing) {
     let ResultMetadata {
         case,
         layer,
@@ -802,24 +719,26 @@ fn run_courierust_h3_client(address: SocketAddr, payload: Payload, requests: usi
     run_sequential(requests, MAX_SAMPLES, request)
 }
 
-/// quinn+h3 client: one long-lived QUIC connection, fresh H3 stream per request
-/// (same reuse model as Courierust). 0-RTT disabled. Err(reason) on an
-/// independent-handshake interop gap — reported, never faked.
+/// Use a fresh stream per request on one connection. The comparison uses
+/// the provider defaults. A separate diagnostic can specify a common group.
 fn run_quinn_h3_client(
     address: SocketAddr,
     payload: Payload,
     requests: usize,
     handle: &tokio::runtime::Handle,
+    group: Option<rustls::NamedGroup>,
 ) -> Result<Timing, String> {
-    let _ = rustls::crypto::CryptoProvider::install_default(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    );
-
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if let Some(group) = group {
+        provider.kx_groups.retain(|kx| kx.name() == group);
+    }
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls::pki_types::CertificateDer::from(H3_CA_DER.to_vec()))
         .expect("test CA parses");
-    let mut crypto = rustls::ClientConfig::builder()
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("rustls provider: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
@@ -941,7 +860,7 @@ fn compare_h3_clients(
         );
     }
     let courierust_timing = courierust_timing.expect("repetitions positive");
-    let mut quinn_timing = match run_quinn_h3_client(address, payload, requests, handle) {
+    let mut quinn_timing = match run_quinn_h3_client(address, payload, requests, handle, None) {
         Ok(timing) => Some(timing),
         Err(reason) => {
             print_quinn_not_available(payload, repetitions, reason);
@@ -950,7 +869,7 @@ fn compare_h3_clients(
     };
     if quinn_timing.is_some() {
         for _ in 1..repetitions {
-            let timing = run_quinn_h3_client(address, payload, requests, handle)
+            let timing = run_quinn_h3_client(address, payload, requests, handle, None)
                 .unwrap_or_else(|reason| panic!("quinn H3 interop regressed mid-run: {reason}"));
             merge_timing(&mut quinn_timing, timing);
         }
@@ -987,6 +906,24 @@ fn compare_h3_clients(
                 pool_value: 1,
             },
             quinn_timing,
+        );
+    }
+    if std::env::var("BENCH_H3_X25519").as_deref() == Ok("1") {
+        // Keep this functional check out of the default provider's timing
+        // row. Certificate, ALPN and payload validation are identical.
+        let outcome = match run_quinn_h3_client(
+            address,
+            payload,
+            2,
+            handle,
+            Some(rustls::NamedGroup::X25519),
+        ) {
+            Ok(_) => "ok".to_owned(),
+            Err(reason) => format!("not_available|reason={reason}"),
+        };
+        println!(
+            "DIAGNOSTIC|case=quinn_h3_x25519|payload={}|status={outcome}",
+            payload.name
         );
     }
 }

@@ -30,11 +30,11 @@ Families:
 
 ### Time: two fitted numbers, not one
 
-For every operation the bench measures the per-operation cost at several sizes
-spanning three orders of magnitude. Every point is the **minimum of three
-repeats**: cache effects and runner load only ever make a measurement slower,
-so the minimum is the right estimator, and a single noisy point would otherwise
-invent curvature that is not in the code. From those points the bench reports:
+For each input size, `measure` discards a warmup and runs three timed batches.
+The timing fit uses the shortest batch, which estimates the lower envelope
+under the current clock frequency, cache state and system load. Allocation
+calls and requested bytes come from the first timed batch. Each quantity
+is divided by the operation count. The timing fit has two components.
 
 - **the affine model** `cost = a + b·n`, least-squares over every measured point,
   with `R²`. `a` is the fixed per-operation cost (frame header, call overhead,

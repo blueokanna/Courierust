@@ -22,28 +22,25 @@
 //! module path collides with a third-party crate of the same short name
 //! (e.g. `h2`, `http`, `bytes`, `grpc`, `tls`).
 //!
-//! Design highlights:
+//! ## Scheduling and protocol state
 //!
 //! * **Multi-core parallelism** — [`courierust_pool::WorkQueue`] and
 //!   [`courierust_pool::PermitPool`] work without `std`. The threaded
 //!   pool uses one queue per worker for nested
-//!   jobs and a global FIFO for external submissions. Client pools
-//!   are shared per authority, and up to `max_connections_per_host` a
-//!   request opens a fresh HTTP/2 connection. At that cap the pool picks
-//!   the *least-loaded* connection — active streams plus in-flight
-//!   request-body bytes (64 KiB units) plus a capped EWMA of per-request
-//!   service time — and always prefers an idle connection for reuse
-//!   regardless of its history.
+//!   jobs and a global FIFO for external submissions. The HTTP/2 client
+//!   prefers connections with stream credit, then idle connections, then
+//!   lower weighted load. Opening a connection reserves a pool slot while
+//!   DNS and socket operations run outside the pool lock.
 //! * **RFC 9218 client priority frames** (`PRIORITY_UPDATE`, frame type
 //!   `0x10`) with a Weighted-Urgency Calendar Scheduler (WUCS): eight
 //!   urgency buckets combined with Deficit Round Robin anti-starvation
 //!   and round-robin interleaving for incremental streams — O(1)
 //!   scheduling decision.
-//! * **Batched Credit Reflow (BCR)** flow control — received data is
-//!   acknowledged in batches rather than one `WINDOW_UPDATE` per frame,
-//!   cutting control-frame overhead.
-//! * **Table-driven HPACK** — 8-bit two-level Huffman decode tables and a
-//!   hash-accelerated static/dynamic header index fast path.
+//! * **HTTP/2 receive credit** is returned in batches as the application
+//!   consumes or releases queued response data. The client tracks up to
+//!   256 KiB per stream and 1 MiB per connection.
+//! * **HPACK and QPACK** share immutable Huffman tables generated at
+//!   compile time. Each lookup consumes up to eight bits.
 //! * **WebSocket** — RFC 6455 framing, masking, UTF-8 validation, the
 //!   close handshake and RFC 7692 `permessage-deflate`, in
 //!   `courierust_ws`. Masking is XORed in 16-byte lanes (a 4-byte
@@ -55,10 +52,9 @@
 //!   place by both server drivers — in the event reactor an idle
 //!   WebSocket costs a poller slot, not a thread — and the client speaks
 //!   `ws://` / `wss://` over the crate's own TLS stack.
-//! * **HTTP/3 over QUIC v1** — `courierust_quic` (packet and frame
-//!   codecs, varints, header protection, key update) plus `courierust_h3`
-//!   (QPACK, H3 framing, and a poller-driven UDP reactor whose poll
-//!   timeout is an absolute protocol deadline rather than a fixed tick).
+//! * **HTTP/3 over QUIC v1** uses connection ID routing, a ready queue and
+//!   one scheduled timer per parked server connection. The client assigns
+//!   each request its own deadline. Both endpoints buffer message bodies.
 //! * **Fingerprint profiles** — exact Chrome HTTP/2 settings/header
 //!   ordering plus JA3/JA4 TLS `ClientHello` parameter profiles with
 //!   self-contained MD5/SHA-256, so a browser-shaped fingerprint can be
@@ -73,6 +69,13 @@
 //! the client and the server. The protocol core stays `no_std + alloc`
 //! with zero third-party dependencies; the transport traits let the same
 //! codecs also run over an externally supplied TLS stream.
+//!
+//! ## License
+//!
+//! The Courierust Public Attribution License incorporates Apache License,
+//! Version 2.0, and requires public attribution for external distribution
+//! and network services. [License](https://github.com/blueokanna/Courierust/blob/main/LICENSE)
+//! · [Notice](https://github.com/blueokanna/Courierust/blob/main/NOTICE)
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]

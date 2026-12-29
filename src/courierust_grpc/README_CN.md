@@ -1,30 +1,27 @@
 # courierust_grpc
 
-没有依赖树的 gRPC。gRPC 就是 HTTP/2 + 长度前缀二进制消息 + `grpc-status` 元数据——在这里实现于 crate 自己的客户端和服务端之上。没有 tonic、没有 prost、没有 tower。
+gRPC 客户端和服务端使用 Courierust 的 HTTP/2 实现、带长度前缀的消息和 `grpc-status` 元数据。
 
-## 里面有什么
+## 调用与服务
 
-- **全部四种调用形态**——unary、服务端流、客户端流、双向流，客户端服务端都有。
-- **Deadline**——客户端发送 `grpc-timeout`，服务端强制执行（畸形 → `INVALID_ARGUMENT`，过期 → `DEADLINE_EXCEEDED`）。
-- **元数据与拦截器**——任意元数据 + 客户端 `Interceptor` 钩子。
-- **负载均衡**——`dns:///` 目标对解析出的地址做轮询。
-- **健康**——`grpc.health.v1.Health` 的 `Check`（unary）和 `Watch`（服务端流）；无 reflection。
-- **压缩**——`gzip` 和 `identity` 消息压缩，完整协商（gRPC A6）。gzip codec **从零实现**（`compress`）：解压处理任意标准生产者的 DEFLATE（stored/fixed/dynamic），解压后大小在两端都被 `max_message_size` 约束，压缩炸弹绕不过大小限制。
+- 两端均支持一元调用、服务端流、客户端流和双向流。
+- 服务端校验 `grpc-timeout`。格式错误时返回 `INVALID_ARGUMENT`，超过截止时间时返回 `DEADLINE_EXCEEDED`。
+- 客户端支持元数据、`Interceptor` 拦截器以及对 `dns:///` 目标解析地址的轮询。
+- `grpc.health.v1.Health` 实现 `Check` 和 `Watch`。
+- `reflection::ReflectionService` 使用构建时生成的描述符，支持 v1alpha 的 `list_services`、`file_containing_symbol` 和 `file_by_filename`。扩展查询返回 `UNIMPLEMENTED`。
+- 两端协商使用 `gzip` 或 `identity`，通过 `max_message_size` 限制解压后的消息大小。单条消息默认上限为 4 MiB。
 
-## 电池全包的部分
+## Protobuf 与代码生成
 
-- **`proto`**——从零写的 protobuf 线上编解码（varint、定宽、length-delimited、packed repeated、ZigZag、有界嵌套）。零第三方 crate。
-- **`generated`**——构建期代码生成：`build.rs` 把每个 `proto/*.proto` 编译成类型安全、IDE 友好的 Rust 结构体 + 线上编解码 + 类型化 gRPC 客户端 stub。官方 `proto/helloworld.proto` 作为 `generated::helloworld` 随附；放你自己的 `.proto` 文件进去，自动生成。
+`proto` 支持变长整数、定宽值、长度分隔值、打包的重复字段、ZigZag 编码及有界嵌套。自定义消息类型可实现 `codec::EncodeMessage` 和 `codec::DecodeMessage`。
 
-如果你已经有 protobuf 生态，也不会被锁死——`EncodeMessage` / `DecodeMessage` 是接缝。为你的类型实现它们（或包一层 prost），其他一切都直接工作。
+`build.rs` 读取 Courierust 源码树中的 `proto/*.proto`，在 `generated` 模块下生成消息类型、编解码器、描述符，以及一元调用和服务端流的类型化客户端方法。支持的 proto3 子集包括标量、同一文件中声明的消息及重复字段。构建时拒绝 `import`。
 
-## 诚实的边界
+## 缓冲与调用完成
 
-响应可增量发送，但服务端目前先缓冲完整请求体，再调用服务。客户端流和双向流支持有限消息序列，尚未提供交互式请求流或有界的端到端背压。内部消息通道无界，评估并发准入与内存预算时必须计入这些限制。
+服务端先缓冲完整请求体，再调用服务，因此客户端流和双向流的请求必须是有限消息序列。响应可增量读取。内部消息通道无界，应用应限制待处理消息数量及并发调用数。
 
-Unary 调用会消费最终状态并拒绝多余响应消息。流式调用必须读到最终状态：收到一条消息不代表成功。首条消息后的错误和 deadline 通过最终 trailers 发送。超时序列化保留细分单位，仅在八位数字限制要求时向上取整。
-
-无 reflection 服务（需要 protobuf schema 注册表——外部职责）。服务端无拦截器。默认每消息 4 MiB 是硬上限——更大的载荷请显式设置 `max_message_size`。
+一元调用读取最终状态并拒绝多余的响应消息。流式调用应读到最终状态，以识别尾部字段中报告的错误或超时。
 
 ## 用法
 

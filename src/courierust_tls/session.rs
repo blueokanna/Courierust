@@ -1,749 +1,425 @@
-//! TLS 1.3 session resumption (RFC 8446 §4.6.1): server-issued
-//! `NewSessionTicket` with a resumption PSK, client reconnection via
-//! `pre_shared_key` (psk_dhe_ke), and the resumption binder.
-//!
-//! The server encrypts the resumption PSK inside the ticket with a
-//! server-held AEAD key (AES-256-GCM), so tickets are stateless and a
-//! connection can be resumed by any acceptor holding the same key. The
-//! client stores the decrypted PSK and offers it on reconnect.
+//! TLS 1.3 ticket issuance, storage and 1-RTT resumption (RFC 8446 §§4.2.11, 4.6.1).
 
-use crate::courierust_tls::crypto::hash::Digest;
-use crate::courierust_tls::crypto::hmac::hmac;
-use crate::courierust_tls::key_schedule::{self, CipherSuite};
-use crate::courierust_tls::TlsError;
+use super::handshake::{self, constant_time_eq, fill_entropy, HS_NEW_SESSION_TICKET};
+use super::key_schedule::{self, CipherSuite, KeySchedule, Transcript};
+use super::{record, TlsError, TlsResult};
 use alloc::string::String;
 use alloc::vec::Vec;
+use std::time::Instant;
 
-/// pre_shared_key extension (0x0029) — MUST be the last ClientHello
-/// extension (RFC 8446 §4.2.11).
-pub(crate) const EXT_PRE_SHARED_KEY: u16 = 0x0029;
-/// psk_key_exchange_modes extension (0x002d).
-pub(crate) const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002d;
-/// NewSessionTicket handshake message type.
-pub(crate) const HS_NEW_SESSION_TICKET: u8 = 4;
-/// Session lifetime the server advertises and enforces.
-pub(crate) const SESSION_LIFETIME_SECS: i64 = 7 * 24 * 3600;
+pub(super) const EXT_PRE_SHARED_KEY: u16 = 0x0029;
+pub(super) const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002d;
+const SESSION_LIFETIME_SECS: u32 = 7 * 24 * 3600;
 
-/// A resumable session cached by the client.
-#[derive(Debug, Clone)]
-pub(crate) struct ClientSession {
-    pub(crate) hostname: String,
-    pub(crate) ticket: Vec<u8>,
-    pub(crate) psk: Vec<u8>,
-    pub(crate) suite: CipherSuite,
-    pub(crate) issued_at: i64,
-    /// Validity window in seconds (the server's `ticket_lifetime`).
-    pub(crate) lifetime: i64,
+/// Ticket ages use the monotonic clock. The certificate verification time
+/// supplied by a connector can stay fixed for the connector's entire life.
+pub(super) struct ClientSession {
+    pub(super) hostname: String,
+    pub(super) ticket: Vec<u8>,
+    psk: Vec<u8>,
+    suite: CipherSuite,
+    received: Instant,
+    lifetime: u32,
+    age_add: u32,
 }
 
 impl ClientSession {
-    /// Whether the session is still within its validity window.
-    pub(crate) fn is_fresh(&self, now: i64) -> bool {
-        now >= self.issued_at && now.saturating_sub(self.issued_at) <= self.lifetime
+    pub(super) fn capture(
+        hostname: &str,
+        suite: CipherSuite,
+        master: &[u8],
+        body: &[u8],
+    ) -> TlsResult<Option<Self>> {
+        let mut fields = Fields(body);
+        let lifetime = fields.u32()?.min(SESSION_LIFETIME_SECS);
+        let age_add = fields.u32()?;
+        let nonce = fields.short()?;
+        let ticket = fields.long()?;
+        let mut extensions = Fields(fields.long()?);
+        if ticket.is_empty() || !fields.done() {
+            return Err(TlsError::Protocol("invalid session ticket".into()));
+        }
+        while !extensions.done() {
+            extensions.take(2)?; // ExtensionType
+            extensions.long()?; // no early data
+        }
+        if lifetime == 0 || ticket.len() >= record::MAX_PLAINTEXT {
+            return Ok(None);
+        }
+        let hash = suite.hash();
+        Ok(Some(Self {
+            hostname: hostname.into(),
+            ticket: ticket.to_vec(),
+            psk: key_schedule::expand_secret(hash, master, b"resumption", nonce, hash.hash_len()),
+            suite,
+            received: Instant::now(),
+            lifetime,
+            age_add,
+        }))
+    }
+
+    /// Append the final extension to the normal ClientHello. Keep the
+    /// original offer intact if the ticket expired or would require a
+    /// fragmented plaintext handshake record.
+    pub(super) fn offer(self, hello: &mut Vec<u8>, now: Instant) -> Option<(Vec<u8>, CipherSuite)> {
+        let age = now.checked_duration_since(self.received)?;
+        let hash_len = self.suite.hash().hash_len();
+        let identity_len = 2 + self.ticket.len() + 4;
+        let binders_len = 1 + hash_len;
+        let content_len = 2 + identity_len + 2 + binders_len;
+        let added = 4 + content_len;
+        if age.as_secs() >= u64::from(self.lifetime) || hello.len() + added > record::MAX_PLAINTEXT
+        {
+            return None;
+        }
+        let extensions = handshake::client_hello_fields(hello.get(4..)?)
+            .ok()?
+            .extensions;
+        let offset = hello.len() - extensions.len();
+        let ext_len = extensions.len().checked_sub(2)? + added;
+        let body_len = (hello.len() + added - 4) as u32;
+        let obfuscated_age = self.age_add.wrapping_add(age.as_millis() as u32);
+
+        // Truncate(ClientHello) includes the final lengths in all enclosing
+        // vectors and stops immediately before the binders vector.
+        hello.reserve(added);
+        hello[1..4].copy_from_slice(&body_len.to_be_bytes()[1..]);
+        hello[offset..offset + 2].copy_from_slice(&(ext_len as u16).to_be_bytes());
+        hello.extend_from_slice(&EXT_PRE_SHARED_KEY.to_be_bytes());
+        hello.extend_from_slice(&(content_len as u16).to_be_bytes());
+        hello.extend_from_slice(&(identity_len as u16).to_be_bytes());
+        hello.extend_from_slice(&(self.ticket.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&self.ticket);
+        hello.extend_from_slice(&obfuscated_age.to_be_bytes());
+        let mut transcript = Transcript::new(self.suite.hash());
+        transcript.update(hello);
+        let binder = resumption_binder(self.suite, &self.psk, &transcript);
+        hello.extend_from_slice(&(binders_len as u16).to_be_bytes());
+        hello.push(hash_len as u8);
+        hello.extend_from_slice(&binder);
+        Some((self.psk, self.suite))
     }
 }
 
-/// A parsed `NewSessionTicket` message.
-#[derive(Debug, Clone)]
-pub(crate) struct NewSessionTicket {
-    pub(crate) nonce: Vec<u8>,
-    pub(crate) ticket: Vec<u8>,
-    pub(crate) lifetime: u32,
+/// RFC 8446 §4.2.11.2 uses the Finished construction with the resumption
+/// binder key as the base key. The same transcript is used by the handshake.
+fn resumption_binder(suite: CipherSuite, psk: &[u8], transcript: &Transcript) -> Vec<u8> {
+    let key = key_schedule::binder_key(suite, psk);
+    handshake::verify_data(suite, &key, &transcript.current_hash())
 }
 
-/// Parse a `NewSessionTicket` handshake body.
-pub(crate) fn parse_new_session_ticket(body: &[u8]) -> Result<NewSessionTicket, TlsError> {
-    let mut p = 0usize;
-    let lifetime = take_u32(body, &mut p, "ticket lifetime")?;
-    // ticket_age_add is ignored (this client sends obfuscated age 0).
-    take_u32(body, &mut p, "ticket age add")?;
-    let nonce_len = take_u8(body, &mut p, "ticket nonce")? as usize;
-    let nonce = take(body, &mut p, nonce_len, "ticket nonce")?.to_vec();
-    let ticket_len = take_u16(body, &mut p, "ticket")? as usize;
-    if ticket_len == 0 {
-        return Err(TlsError::Protocol("empty session ticket".into()));
-    }
-    let ticket = take(body, &mut p, ticket_len, "ticket")?.to_vec();
-    // RFC 8446 §4.6.1 makes the extension block a mandatory field, so a
-    // conforming peer always sends the two-byte length prefix even when
-    // it carries nothing. A peer that omits it entirely is tolerated here
-    // (the block is walked for structure, never consumed); a *truncated*
-    // one is still a protocol error rather than something to skip past
-    // and mis-slice.
-    if p != body.len() {
-        let ext_len = take_u16(body, &mut p, "ticket extensions")? as usize;
-        let ext_bytes = take(body, &mut p, ext_len, "ticket extensions")?;
-        let mut e = 0usize;
-        while e + 4 <= ext_bytes.len() {
-            let len = u16::from_be_bytes([ext_bytes[e + 2], ext_bytes[e + 3]]) as usize;
-            e += 4;
-            if e + len > ext_bytes.len() {
-                return Err(TlsError::Protocol("truncated ticket extension".into()));
+/// The server considers identity zero. Check every entry and require a
+/// matching number of binders even when the other identities are ignored.
+pub(super) struct PskOffer<'a> {
+    ticket: &'a [u8],
+    binder: &'a [u8],
+    binders_size: usize,
+}
+
+impl<'a> PskOffer<'a> {
+    pub(super) fn parse(content: &'a [u8]) -> TlsResult<Self> {
+        let mut fields = Fields(content);
+        let mut identities = Fields(fields.long()?);
+        let mut binders = Fields(fields.long()?);
+        let binders_size = 2 + binders.0.len();
+        let mut first = None;
+        while !identities.done() {
+            let ticket = identities.long()?;
+            identities.take(4)?; // obfuscated_ticket_age, no 0-RTT
+            let binder = binders.short()?;
+            if ticket.is_empty() || binder.len() < 32 {
+                return Err(TlsError::Protocol("invalid PSK identity or binder".into()));
             }
-            e += len;
+            first.get_or_insert(Self {
+                ticket,
+                binder,
+                binders_size,
+            });
         }
-        if e != ext_bytes.len() {
-            return Err(TlsError::Protocol("malformed ticket extensions".into()));
+        if !fields.done() || !binders.done() {
+            return Err(TlsError::Protocol("extra PSK data or binders".into()));
         }
+        first.ok_or_else(|| TlsError::Protocol("empty PSK offer".into()))
     }
-    Ok(NewSessionTicket {
-        nonce,
-        ticket,
-        lifetime,
-    })
+
+    /// The transcript already includes message_hash and HelloRetryRequest
+    /// when this is the second ClientHello. Feed each byte exactly once.
+    pub(super) fn resume(
+        &self,
+        key: &[u8; 32],
+        now: i64,
+        suite: CipherSuite,
+        hello: &[u8],
+        transcript: &mut Transcript,
+    ) -> TlsResult<Option<Vec<u8>>> {
+        let Some((ticket_suite, psk)) =
+            decrypt_ticket(key, self.ticket, now).filter(|(s, _)| s.hash() == suite.hash())
+        else {
+            transcript.update(hello);
+            return Ok(None);
+        };
+        let end = hello
+            .len()
+            .checked_sub(self.binders_size)
+            .ok_or_else(|| TlsError::Protocol("truncated PSK offer".into()))?;
+        transcript.update(&hello[..end]);
+        let expected = resumption_binder(ticket_suite, &psk, transcript);
+        if !constant_time_eq(&expected, self.binder) {
+            return Err(TlsError::Alert {
+                level: 2,
+                description: 51,
+            }); // decrypt_error
+        }
+        transcript.update(&hello[end..]);
+        Ok(Some(psk))
+    }
 }
 
-/// Build a `NewSessionTicket` handshake message.
-///
-/// The message ends with the mandatory `Extension extensions<0..2^16-2>`
-/// field of RFC 8446 §4.6.1 — an empty block, but the field is a vector
-/// and a vector carries its two-byte length prefix whether or not it has
-/// elements. Dropping those two bytes truncates the message by exactly
-/// that much, which strict parsers reject outright (OpenSSL reports a
-/// length mismatch on the post-handshake flight).
-///
-/// The block is *empty* rather than absent-therefore-irrelevant: the only
-/// extension this stack could put in a ticket is `early_data`, and
-/// advertising an allowance is a promise to accept 0-RTT records — which
-/// this build does not implement, so it does not make the promise.
-pub(crate) fn build_new_session_ticket(lifetime: u32, nonce: &[u8], ticket: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(18 + nonce.len() + ticket.len());
-    body.extend_from_slice(&lifetime.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes()); // ticket_age_add
+/// A ticket carries the suite, Unix issue time and PSK under a server key.
+/// Generate independent bytes for the ticket nonce, age mask and AEAD nonce.
+pub(super) fn issue_ticket(
+    key: &[u8; 32],
+    ks: &KeySchedule,
+    transcript: &Transcript,
+    now: i64,
+) -> TlsResult<Vec<u8>> {
+    let mut random = [0u8; 24];
+    fill_entropy(&mut random)?;
+    let (nonce, rest) = random.split_at(8);
+    let (age_add, iv) = rest.split_at(4);
+    let psk = ks.resumption_psk(&transcript.current_hash(), nonce);
+    let ticket = encrypt_ticket(
+        key,
+        iv.try_into().expect("12-byte IV"),
+        ks.suite(),
+        &psk,
+        now,
+    )?;
+    let mut body = Vec::with_capacity(13 + nonce.len() + ticket.len());
+    body.extend_from_slice(&SESSION_LIFETIME_SECS.to_be_bytes());
+    body.extend_from_slice(age_add);
     body.push(nonce.len() as u8);
     body.extend_from_slice(nonce);
     body.extend_from_slice(&(ticket.len() as u16).to_be_bytes());
-    body.extend_from_slice(ticket);
-    body.extend_from_slice(&0u16.to_be_bytes()); // Extension extensions<0..2^16-2>
-    let mut msg = Vec::with_capacity(4 + body.len());
-    msg.push(HS_NEW_SESSION_TICKET);
-    msg.extend_from_slice(&[
-        (body.len() >> 16) as u8,
-        (body.len() >> 8) as u8,
-        body.len() as u8,
-    ]);
-    msg.extend_from_slice(&body);
-    msg
+    body.extend_from_slice(&ticket);
+    body.extend_from_slice(&[0, 0]); // mandatory empty extensions vector
+    Ok(handshake::encode_hs(HS_NEW_SESSION_TICKET, &body))
 }
 
-// ---------------------------------------------------------------------
-// Ticket protection (server side): AES-256-GCM with a server-held key.
-// ticket = nonce(12) || ciphertext+tag; the NST `ticket_nonce` (sent in
-// clear) is a separate protocol value used for PSK derivation.
-// ---------------------------------------------------------------------
-
-/// Encrypt a resumption PSK into a ticket value. The issue time is
-/// embedded so the server can enforce the session lifetime on resume.
-/// The AEAD nonce is 12 fresh random bytes (NIST SP 800-38D: 96-bit
-/// random GCM nonces); `ticket = nonce(12) || ciphertext+tag`.
-pub(crate) fn encrypt_ticket(key: &[u8; 32], suite: CipherSuite, psk: &[u8], now: i64) -> Vec<u8> {
-    let mut aead_nonce = [0u8; 12];
-    let _ = crate::courierust_tls::crypto::rng::fill_random(&mut aead_nonce);
+fn encrypt_ticket(
+    key: &[u8; 32],
+    iv: &[u8; 12],
+    suite: CipherSuite,
+    psk: &[u8],
+    now: i64,
+) -> TlsResult<Vec<u8>> {
     let mut plaintext = Vec::with_capacity(10 + psk.len());
     plaintext.extend_from_slice(&suite.wire().to_be_bytes());
     plaintext.extend_from_slice(&now.to_be_bytes());
     plaintext.extend_from_slice(psk);
     let sealed = CipherSuite::TlsAes256GcmSha384
-        .seal(key, &aead_nonce, &[], &plaintext)
-        .expect("AES-256-GCM seal cannot fail");
+        .seal(key, iv, &[], &plaintext)
+        .ok_or_else(|| TlsError::Internal("ticket encryption failed".into()))?;
     let mut ticket = Vec::with_capacity(12 + sealed.len());
-    ticket.extend_from_slice(&aead_nonce);
+    ticket.extend_from_slice(iv);
     ticket.extend_from_slice(&sealed);
-    ticket
+    Ok(ticket)
 }
 
-/// Decrypt and validate a ticket value, returning the suite and the
-/// resumption PSK. Expired tickets and tickets issued in the future are
-/// rejected.
-pub(crate) fn decrypt_ticket(
-    key: &[u8; 32],
-    ticket: &[u8],
-    now: i64,
-) -> Result<(CipherSuite, Vec<u8>), TlsError> {
-    if ticket.len() < 12 + 16 + 1 {
-        return Err(TlsError::Certificate("malformed session ticket".into()));
-    }
-    let mut aead_nonce = [0u8; 12];
-    aead_nonce.copy_from_slice(&ticket[..12]);
-    let sealed = &ticket[12..];
-    let plaintext = CipherSuite::TlsAes256GcmSha384
-        .open(key, &aead_nonce, &[], sealed)
-        .ok_or_else(|| TlsError::Certificate("invalid session ticket".into()))?;
-    if plaintext.len() < 10 {
-        return Err(TlsError::Certificate("malformed session ticket".into()));
-    }
-    let suite_wire = u16::from_be_bytes([plaintext[0], plaintext[1]]);
-    let issued = i64::from_be_bytes([
-        plaintext[2],
-        plaintext[3],
-        plaintext[4],
-        plaintext[5],
-        plaintext[6],
-        plaintext[7],
-        plaintext[8],
-        plaintext[9],
-    ]);
-    let suite = CipherSuite::from_wire(suite_wire)
-        .ok_or_else(|| TlsError::Certificate("unsupported ticket suite".into()))?;
-    if now < issued || now.saturating_sub(issued) > SESSION_LIFETIME_SECS {
-        return Err(TlsError::Certificate("expired session ticket".into()));
-    }
-    Ok((suite, plaintext[10..].to_vec()))
-}
-
-// ---------------------------------------------------------------------
-// ClientHello with pre_shared_key + binder (RFC 8446 §4.2.11).
-// ---------------------------------------------------------------------
-
-/// Build a TLS 1.3 ClientHello offering a resumption PSK. The
-/// `pre_shared_key` extension is emitted last; the binder is computed
-/// over the truncated ClientHello (binders removed) with the binder key
-/// derived from the PSK.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_client_hello_with_psk(
-    random: &[u8; 32],
-    key_share: &[u8; 32],
-    alpn: &[Vec<u8>],
-    server_name: Option<&str>,
-    suite: CipherSuite,
-    psk: &[u8],
-    ticket: &[u8],
-) -> Result<Vec<u8>, TlsError> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&[0x03, 0x03]); // legacy_version
-    body.extend_from_slice(random);
-    body.push(0); // empty legacy_session_id
-
-    // Cipher suites: the TLS 1.3 set (resumption is TLS 1.3 only).
-    let suites: [CipherSuite; 3] = [
-        CipherSuite::TlsChaCha20Poly1305Sha256,
-        CipherSuite::TlsAes128GcmSha256,
-        CipherSuite::TlsAes256GcmSha384,
-    ];
-    body.extend_from_slice(&(suites.len() as u16 * 2).to_be_bytes());
-    for s in suites {
-        body.extend_from_slice(&s.wire().to_be_bytes());
-    }
-    body.extend_from_slice(&[1, 0]); // legacy_compression_methods
-
-    // Extensions (pre_shared_key appended last, after computing the
-    // binder over the truncated message).
-    let mut exts: Vec<(u16, Vec<u8>)> = Vec::new();
-    if let Some(name) = server_name {
-        let name_bytes = name.as_bytes();
-        let mut server_name_ext = Vec::new();
-        let mut name_list = Vec::new();
-        name_list.push(0); // host_name
-        name_list.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
-        name_list.extend_from_slice(name_bytes);
-        server_name_ext.extend_from_slice(&(name_list.len() as u16).to_be_bytes());
-        server_name_ext.extend_from_slice(&name_list);
-        exts.push((0x0000, server_name_ext));
-    }
-    let mut groups = Vec::new();
-    groups.extend_from_slice(&[0x00, 0x04]);
-    groups.extend_from_slice(&0x001du16.to_be_bytes());
-    groups.extend_from_slice(&0x0017u16.to_be_bytes());
-    exts.push((0x000a, groups));
-    let sig_schemes: &[u16] = &[0x0804, 0x0403, 0x0807, 0x0401, 0x0503, 0x0501, 0x0805];
-    let mut sigs = Vec::new();
-    sigs.extend_from_slice(&(sig_schemes.len() as u16 * 2).to_be_bytes());
-    for s in sig_schemes {
-        sigs.extend_from_slice(&s.to_be_bytes());
-    }
-    exts.push((0x000d, sigs));
-    exts.push((0x002b, vec![0x02, 0x03, 0x04])); // supported_versions 1.3
-    let mut ks = Vec::new();
-    ks.extend_from_slice(&[0x00, 0x24]);
-    ks.extend_from_slice(&0x001du16.to_be_bytes());
-    ks.extend_from_slice(&[0x00, 0x20]);
-    ks.extend_from_slice(key_share);
-    exts.push((0x0033, ks));
-    if !alpn.is_empty() {
-        let mut alpn_body = Vec::new();
-        let mut proto_list = Vec::new();
-        for p in alpn {
-            proto_list.push(p.len() as u8);
-            proto_list.extend_from_slice(p);
-        }
-        alpn_body.extend_from_slice(&(proto_list.len() as u16).to_be_bytes());
-        alpn_body.extend_from_slice(&proto_list);
-        exts.push((0x0010, alpn_body));
-    }
-    // psk_key_exchange_modes: psk_dhe_ke only (0x01) — forward secrecy.
-    exts.push((EXT_PSK_KEY_EXCHANGE_MODES, vec![0x02, 0x01]));
-    let mut ext_bytes = Vec::new();
-    for (t, c) in exts {
-        ext_bytes.extend_from_slice(&t.to_be_bytes());
-        ext_bytes.extend_from_slice(&(c.len() as u16).to_be_bytes());
-        ext_bytes.extend_from_slice(&c);
-    }
-
-    // Identities: one PskIdentity { ticket, obfuscated_ticket_age }.
-    // The age is sent as 0; the server validates the ticket's own
-    // issue time, so obfuscation (which needs the ticket's age_add) is
-    // not required for correctness.
-    let mut identities = Vec::new();
-    identities.extend_from_slice(&(ticket.len() as u16).to_be_bytes());
-    identities.extend_from_slice(ticket);
-    identities.extend_from_slice(&0u32.to_be_bytes());
-
-    // Full pre_shared_key content: identities + binders-length + one
-    // placeholder binder (zeroed; spliced after the hash).
-    let mut binders = Vec::new();
-    binders.push(suite.hash().hash_len() as u8);
-    binders.extend_from_slice(&vec![0u8; suite.hash().hash_len()]);
-    let mut full_psk = Vec::new();
-    full_psk.extend_from_slice(&(identities.len() as u16).to_be_bytes());
-    full_psk.extend_from_slice(&identities);
-    full_psk.extend_from_slice(&(binders.len() as u16).to_be_bytes());
-    full_psk.extend_from_slice(&binders);
-
-    ext_bytes.extend_from_slice(&EXT_PRE_SHARED_KEY.to_be_bytes());
-    ext_bytes.extend_from_slice(&(full_psk.len() as u16).to_be_bytes());
-    ext_bytes.extend_from_slice(&full_psk);
-    body.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
-    body.extend_from_slice(&ext_bytes);
-
-    // Full ClientHello message (header + body with the placeholder binder).
-    let mut full_msg = Vec::with_capacity(4 + body.len());
-    full_msg.push(1);
-    full_msg.extend_from_slice(&[
-        (body.len() >> 16) as u8,
-        (body.len() >> 8) as u8,
-        body.len() as u8,
-    ]);
-    full_msg.extend_from_slice(&body);
-
-    // Truncated ClientHello: the full message with the binders and their
-    // length prefix removed, all length fields unchanged (RFC 8446
-    // §4.2.11.2; rustls encodes the full message then trims the tail).
-    let truncated_len = full_msg.len() - (2 + binders.len());
-    let truncated = &full_msg[..truncated_len];
-    let binder_key = key_schedule::binder_key(suite, psk);
-    let mut d = suite.hash().new_digest();
-    d.update(truncated);
-    let th = d.finalize();
-    let binder = hmac(suite.hash().new_digest().as_mut(), &binder_key, &th);
-    let expected_binder_len = suite.hash().hash_len();
-    if binder.len() != expected_binder_len {
-        return Err(TlsError::Internal("binder length mismatch".into()));
-    }
-
-    // Splice the real binder over the placeholder (binders-length field
-    // and PskBinderEntry length byte precede it).
-    let binder_start = full_msg.len() - binders.len() + 1;
-    full_msg[binder_start..binder_start + binder.len()].copy_from_slice(&binder);
-    Ok(full_msg)
-}
-
-// ---------------------------------------------------------------------
-// Server side: parse and verify a client's pre_shared_key offer.
-// ---------------------------------------------------------------------
-
-/// The client's PSK offer, extracted from a ClientHello.
-pub(crate) struct PskOffer {
-    /// The first identity's ticket bytes.
-    pub(crate) ticket: Vec<u8>,
-    /// The corresponding binder value.
-    pub(crate) binder: Vec<u8>,
-    /// Byte offset of the binders-length field in the ClientHello body
-    /// (the truncated message ends right before it).
-    binders_len_offset: usize,
-    binders_len: usize,
-}
-
-/// Extract the pre_shared_key offer. Returns None when the extension is
-/// absent (a full handshake). Malformed offers are rejected with an
-/// error rather than silently downgraded (a PSK-armed ClientHello must
-/// be well-formed).
-pub(crate) fn parse_pre_shared_key(ch_body: &[u8]) -> Result<Option<PskOffer>, TlsError> {
-    let mut c = Cursor::new(ch_body);
-    c.skip(2)?; // legacy_version
-    c.skip(32)?; // random
-    let sid_len = c.u8()? as usize;
-    c.skip(sid_len)?;
-    let suites_len = c.u16()? as usize;
-    c.skip(suites_len)?;
-    let comp_len = c.u8()? as usize;
-    c.skip(comp_len)?;
-    let ext_total = c.u16()? as usize;
-    let ext_bytes_start = c.pos;
-    let ext_bytes = c.take(ext_total)?;
-    let mut e = Cursor::new(ext_bytes);
-    let mut psk_ext: Option<(usize, usize)> = None; // (content_offset, content_len)
-    let mut last_end = 0usize;
-    while !e.done() {
-        let ext_type = e.u16()?;
-        let len = e.u16()? as usize;
-        let content_off = e.pos;
-        e.skip(len)?;
-        last_end = e.pos;
-        if ext_type == EXT_PRE_SHARED_KEY {
-            if psk_ext.is_some() {
-                return Err(TlsError::Protocol("duplicate pre_shared_key".into()));
-            }
-            psk_ext = Some((content_off, len));
-        }
-    }
-    // pre_shared_key MUST be the last extension (RFC 8446 §4.2.11).
-    let Some((content_off, content_len)) = psk_ext else {
-        return Ok(None);
-    };
-    if last_end != ext_bytes.len() {
-        return Err(TlsError::Protocol(
-            "pre_shared_key is not the last ClientHello extension".into(),
-        ));
-    }
-    let content = &ext_bytes[content_off..content_off + content_len];
-    let mut p = Cursor::new(content);
-    let identities_len = p.u16()? as usize;
-    let identities = p.take(identities_len)?;
-    let binders_len = p.u16()? as usize;
-    let binders = p.take(binders_len)?;
-    if !p.done() {
-        return Err(TlsError::Protocol(
-            "trailing bytes in pre_shared_key".into(),
-        ));
-    }
-    // First identity.
-    let mut id = Cursor::new(identities);
-    let ticket_len = id.u16()? as usize;
-    if ticket_len == 0 {
-        return Err(TlsError::Protocol("empty PSK identity".into()));
-    }
-    let ticket = id.take(ticket_len)?.to_vec();
-    id.skip(4)?; // obfuscated_ticket_age (this client sends 0)
-    if !id.done() {
-        return Err(TlsError::Protocol("trailing bytes in PSK identity".into()));
-    }
-    // First binder (must match the identity count).
-    let mut b = Cursor::new(binders);
-    let binder_len = b.u8()? as usize;
-    if !(32..=255).contains(&binder_len) {
-        return Err(TlsError::Protocol("invalid PSK binder length".into()));
-    }
-    let binder = b.take(binder_len)?.to_vec();
-    if !b.done() {
-        return Err(TlsError::Protocol("trailing bytes in PSK binders".into()));
-    }
-    // Absolute offset of the binders-length field in the CH body.
-    let binders_len_offset = ext_bytes_start + content_off + 2 + identities_len;
-    Ok(Some(PskOffer {
-        ticket,
-        binder,
-        binders_len_offset,
-        binders_len,
-    }))
-}
-
-/// Verify a first-flight binder over Truncate(ClientHello).
-pub(crate) fn verify_binder(
-    ch_body: &[u8],
-    offer: &PskOffer,
-    suite: CipherSuite,
-    psk: &[u8],
-) -> bool {
-    let Some(msg) = truncate_ch(ch_body, offer) else {
-        return false;
-    };
-    check_binder(&msg, suite, psk, &offer.binder)
-}
-
-/// Verify a second-flight binder over `ClientHello1 || HelloRetryRequest
-/// || Truncate(ClientHello2)` (RFC 8446 §4.2.11.2: the retried binder
-/// includes the initial ClientHello and the HelloRetryRequest, with
-/// ClientHello1 hashed directly — not as message_hash).
-pub(crate) fn verify_binder_hrr(
-    ch1: &[u8],
-    hrr: &[u8],
-    ch2_body: &[u8],
-    offer: &PskOffer,
-    suite: CipherSuite,
-    psk: &[u8],
-) -> bool {
-    let Some(msg) = truncate_ch(ch2_body, offer) else {
-        return false;
-    };
-    let mut transcript = Vec::with_capacity(ch1.len() + hrr.len() + msg.len());
-    transcript.extend_from_slice(ch1);
-    transcript.extend_from_slice(hrr);
-    transcript.extend_from_slice(&msg);
-    check_binder(&transcript, suite, psk, &offer.binder)
-}
-
-/// HMAC(binder_key, Transcript-Hash(transcript)) compared in constant time.
-fn check_binder(transcript: &[u8], suite: CipherSuite, psk: &[u8], binder: &[u8]) -> bool {
-    let binder_key = key_schedule::binder_key(suite, psk);
-    let mut d = suite.hash().new_digest();
-    d.update(transcript);
-    let th = d.finalize();
-    let expected = hmac(suite.hash().new_digest().as_mut(), &binder_key, &th);
-    constant_time_eq(&expected, binder)
-}
-
-/// Truncate a ClientHello: keep the original handshake header (length
-/// set as if the binders were present) and drop everything from the
-/// binders-length field onward.
-fn truncate_ch(ch_body: &[u8], offer: &PskOffer) -> Option<Vec<u8>> {
-    let start = offer.binders_len_offset;
-    if start + 2 + offer.binders_len > ch_body.len() {
+fn decrypt_ticket(key: &[u8; 32], ticket: &[u8], now: i64) -> Option<(CipherSuite, Vec<u8>)> {
+    let iv = ticket.get(..12)?.try_into().ok()?;
+    let plaintext = CipherSuite::TlsAes256GcmSha384.open(key, iv, &[], &ticket[12..])?;
+    let suite = CipherSuite::from_wire(u16::from_be_bytes(plaintext.get(..2)?.try_into().ok()?))?;
+    let issued = i64::from_be_bytes(plaintext.get(2..10)?.try_into().ok()?);
+    if now < issued
+        || now.saturating_sub(issued) >= i64::from(SESSION_LIFETIME_SECS)
+        || plaintext.len() != 10 + suite.hash().hash_len()
+    {
         return None;
     }
-    let mut out = Vec::with_capacity(4 + start);
-    out.push(1); // ClientHello
-    out.extend_from_slice(&[
-        (ch_body.len() >> 16) as u8,
-        (ch_body.len() >> 8) as u8,
-        ch_body.len() as u8,
-    ]);
-    out.extend_from_slice(&ch_body[..start]);
-    Some(out)
+    Some((suite, plaintext[10..].to_vec()))
 }
 
-/// Derive the per-ticket resumption PSK from the resumption master
-/// secret and the ticket nonce (RFC 8446 §7.1).
-pub(crate) fn derive_psk(suite: CipherSuite, res_master: &[u8], nonce: &[u8]) -> Vec<u8> {
-    use crate::courierust_tls::crypto::hmac::expand_label;
-    expand_label(
-        suite.hash().new_digest().as_mut(),
-        res_master,
-        b"resumption",
-        nonce,
-        suite.hash().hash_len(),
-    )
-}
+/// Length-prefixed fields shared by NewSessionTicket and pre_shared_key.
+struct Fields<'a>(&'a [u8]);
 
-/// Build a ServerHello that accepts a resumption (echoes selected
-/// identity 0 in the pre_shared_key extension).
-pub(crate) fn build_server_hello_psk(
-    random: &[u8; 32],
-    key_share: &[u8; 32],
-    suite: CipherSuite,
-    session_id: &[u8],
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&[0x03, 0x03]);
-    body.extend_from_slice(random);
-    body.push(session_id.len() as u8);
-    body.extend_from_slice(session_id);
-    body.extend_from_slice(&suite.wire().to_be_bytes());
-    body.push(0);
-    let mut ext_bytes = Vec::new();
-    let mut ks = Vec::new();
-    ks.extend_from_slice(&0x001du16.to_be_bytes());
-    ks.extend_from_slice(&[0x00, 0x20]);
-    ks.extend_from_slice(key_share);
-    ext_bytes.extend_from_slice(&0x0033u16.to_be_bytes());
-    ext_bytes.extend_from_slice(&(ks.len() as u16).to_be_bytes());
-    ext_bytes.extend_from_slice(&ks);
-    ext_bytes.extend_from_slice(&0x002bu16.to_be_bytes());
-    ext_bytes.extend_from_slice(&[0x00, 0x02, 0x03, 0x04]);
-    // pre_shared_key: selected identity 0.
-    ext_bytes.extend_from_slice(&EXT_PRE_SHARED_KEY.to_be_bytes());
-    ext_bytes.extend_from_slice(&[0x00, 0x02, 0x00, 0x00]);
-    body.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
-    body.extend_from_slice(&ext_bytes);
-    let mut msg = Vec::with_capacity(4 + body.len());
-    msg.push(2); // ServerHello
-    msg.extend_from_slice(&[
-        (body.len() >> 16) as u8,
-        (body.len() >> 8) as u8,
-        body.len() as u8,
-    ]);
-    msg.extend_from_slice(&body);
-    msg
-}
-
-/// Constant-time comparison.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// A minimal cursor for parsing untrusted handshake bytes.
-struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
+impl<'a> Fields<'a> {
     fn done(&self) -> bool {
-        self.pos >= self.buf.len()
+        self.0.is_empty()
     }
 
-    fn u8(&mut self) -> Result<u8, TlsError> {
-        let b = *self
-            .buf
-            .get(self.pos)
-            .ok_or_else(|| TlsError::Protocol("short read in ClientHello".into()))?;
-        self.pos += 1;
-        Ok(b)
+    fn take(&mut self, len: usize) -> TlsResult<&'a [u8]> {
+        let value = self
+            .0
+            .get(..len)
+            .ok_or_else(|| TlsError::Protocol("truncated TLS session field".into()))?;
+        self.0 = &self.0[len..];
+        Ok(value)
     }
 
-    fn u16(&mut self) -> Result<u16, TlsError> {
-        let hi = self.u8()? as u16;
-        let lo = self.u8()? as u16;
-        Ok((hi << 8) | lo)
+    fn u32(&mut self) -> TlsResult<u32> {
+        Ok(u32::from_be_bytes(
+            self.take(4)?.try_into().expect("four bytes"),
+        ))
     }
 
-    fn skip(&mut self, n: usize) -> Result<(), TlsError> {
-        self.take(n).map(|_| ())
+    fn short(&mut self) -> TlsResult<&'a [u8]> {
+        let len = self.take(1)?[0];
+        self.take(usize::from(len))
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], TlsError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| TlsError::Protocol("offset overflow in ClientHello".into()))?;
-        if end > self.buf.len() {
-            return Err(TlsError::Protocol("truncated ClientHello".into()));
-        }
-        let out = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(out)
+    fn long(&mut self) -> TlsResult<&'a [u8]> {
+        let len = self.take(2)?;
+        self.take(usize::from(u16::from_be_bytes([len[0], len[1]])))
     }
-}
-
-fn take_u8(buf: &[u8], p: &mut usize, what: &str) -> Result<u8, TlsError> {
-    let b = *buf
-        .get(*p)
-        .ok_or_else(|| TlsError::Protocol(format!("truncated {what}")))?;
-    *p += 1;
-    Ok(b)
-}
-
-fn take_u16(buf: &[u8], p: &mut usize, what: &str) -> Result<u16, TlsError> {
-    let end = p
-        .checked_add(2)
-        .ok_or_else(|| TlsError::Protocol("offset overflow".into()))?;
-    let b = buf
-        .get(*p..end)
-        .ok_or_else(|| TlsError::Protocol(format!("truncated {what}")))?;
-    *p = end;
-    Ok(u16::from_be_bytes([b[0], b[1]]))
-}
-
-fn take_u32(buf: &[u8], p: &mut usize, what: &str) -> Result<u32, TlsError> {
-    let end = p
-        .checked_add(4)
-        .ok_or_else(|| TlsError::Protocol("offset overflow".into()))?;
-    let b = buf
-        .get(*p..end)
-        .ok_or_else(|| TlsError::Protocol(format!("truncated {what}")))?;
-    *p = end;
-    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-fn take<'a>(buf: &'a [u8], p: &mut usize, n: usize, what: &str) -> Result<&'a [u8], TlsError> {
-    let end = p
-        .checked_add(n)
-        .ok_or_else(|| TlsError::Protocol("offset overflow".into()))?;
-    let b = buf
-        .get(*p..end)
-        .ok_or_else(|| TlsError::Protocol(format!("truncated {what}")))?;
-    *p = end;
-    Ok(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    const SUITE: CipherSuite = CipherSuite::TlsAes128GcmSha256;
+    const KEY: [u8; 32] = [7; 32];
+    const NOW: i64 = 1_800_000_000;
+
+    fn hello() -> Vec<u8> {
+        handshake::build_client_hello_negotiated(
+            &[1; 32],
+            Some(&[2; 32]),
+            &[b"h2".to_vec()],
+            Some("localhost"),
+            None,
+            true,
+            true,
+            None,
+        )
+    }
+
+    fn session() -> ClientSession {
+        let psk = vec![0x42; 32];
+        ClientSession {
+            hostname: "localhost".into(),
+            ticket: encrypt_ticket(&KEY, &[3; 12], SUITE, &psk, NOW).unwrap(),
+            psk,
+            suite: SUITE,
+            received: Instant::now(),
+            lifetime: 30,
+            age_add: u32::MAX - 2,
+        }
+    }
 
     #[test]
     fn ticket_roundtrip() {
-        let key = [7u8; 32];
-        let suite = CipherSuite::TlsAes128GcmSha256;
-        let psk = vec![0xabu8; 32];
-        let now = 1_800_000_000i64;
-        let ticket = encrypt_ticket(&key, suite, &psk, now);
-        let (dec_suite, dec_psk) = decrypt_ticket(&key, &ticket, now).unwrap();
-        assert_eq!(dec_suite, suite);
-        assert_eq!(dec_psk, psk);
-        // Expired ticket is rejected.
-        assert!(decrypt_ticket(&key, &ticket, now + SESSION_LIFETIME_SECS + 1).is_err());
-        // Tampering is rejected (flip a ciphertext byte past the nonce).
-        let mut bad = ticket.clone();
+        let ticket = session().ticket;
+        assert_eq!(
+            decrypt_ticket(&KEY, &ticket, NOW),
+            Some((SUITE, vec![0x42; 32]))
+        );
+        assert!(decrypt_ticket(&KEY, &ticket, NOW - 1).is_none());
+        assert!(decrypt_ticket(&KEY, &ticket, NOW + i64::from(SESSION_LIFETIME_SECS)).is_none());
+        assert!(decrypt_ticket(&[8; 32], &ticket, NOW).is_none());
+        let mut bad = ticket;
         bad[13] ^= 1;
-        assert!(decrypt_ticket(&key, &bad, now).is_err());
-        // A different key rejects.
-        let key2 = [8u8; 32];
-        assert!(decrypt_ticket(&key2, &ticket, now).is_err());
+        assert!(decrypt_ticket(&KEY, &bad, NOW).is_none());
     }
 
     #[test]
     fn new_session_ticket_roundtrip() {
-        let ticket = build_new_session_ticket(3600, &[1, 2, 3], &[0xdd; 40]);
-        // 4-byte handshake header + body: lifetime + age_add + nonce +
-        // ticket + the mandatory (empty) extension vector.
-        assert_eq!(ticket.len(), 4 + 4 + 4 + 1 + 3 + 2 + 40 + 2);
-        let parsed = parse_new_session_ticket(&ticket[4..]).unwrap();
-        assert_eq!(parsed.lifetime, 3600);
-        assert_eq!(parsed.nonce, vec![1, 2, 3]);
-        assert_eq!(parsed.ticket, vec![0xdd; 40]);
+        let mut ks = KeySchedule::handshake(SUITE, &[4; 32], &[5; 32]);
+        ks.application(&[6; 32]).unwrap();
+        let transcript = Transcript::new(SUITE.hash());
+        let master = ks.resumption_master(&transcript.current_hash());
+        let msg = issue_ticket(&KEY, &ks, &transcript, NOW).unwrap();
+        let parsed = handshake::parse_hs(&msg).unwrap();
+        assert_eq!(parsed.msg_type, HS_NEW_SESSION_TICKET);
+        let body = parsed.body;
+        assert_eq!(&body[..4], &SESSION_LIFETIME_SECS.to_be_bytes());
+        assert_eq!(body[8], 8);
+        let len = u16::from_be_bytes([body[17], body[18]]) as usize;
+        assert_eq!(&body[19 + len..], &[0, 0]);
+        let cached = ClientSession::capture("localhost", SUITE, &master, body)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&cached.age_add.to_be_bytes(), &body[4..8]);
+        assert_eq!(
+            decrypt_ticket(&KEY, &cached.ticket, NOW),
+            Some((SUITE, cached.psk))
+        );
     }
 
-    /// The wire format is walked field by field: a self-consistent
-    /// encoder/decoder pair proves nothing about a third-party parser,
-    /// and "the extension block is empty" is not the same message as
-    /// "there is no extension block".
     #[test]
-    fn new_session_ticket_wire_format_matches_rfc_8446() {
-        let msg = build_new_session_ticket(7, &[9, 9], &[0xaa, 0xbb]);
-        assert_eq!(msg[0], HS_NEW_SESSION_TICKET);
-        let body = &msg[4..];
-        assert_eq!(u32::from_be_bytes([body[0], body[1], body[2], body[3]]), 7);
-        // ticket_age_add is present and zero (this client sends age 0).
-        assert_eq!(u32::from_be_bytes([body[4], body[5], body[6], body[7]]), 0);
-        let nonce_len = body[8] as usize;
-        assert_eq!(nonce_len, 2);
-        let mut p = 9 + nonce_len;
-        let ticket_len = u16::from_be_bytes([body[p], body[p + 1]]) as usize;
-        assert_eq!(ticket_len, 2);
-        p += 2 + ticket_len;
-        // RFC 8446 §4.6.1: `Extension extensions<0..2^16-2>` is the last
-        // field, always present, empty here — and the body ends there.
-        assert_eq!(body.len() - p, 2, "extension vector must be serialized");
-        assert_eq!(&body[p..], &[0x00, 0x00]);
+    fn ticket_lifetime_and_extensions_are_checked_before_caching() {
+        let mut body = vec![0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 1, 42, 0, 0];
+        let capture = |bytes: &[u8]| ClientSession::capture("localhost", SUITE, &[9; 32], bytes);
+        assert!(capture(&body).unwrap().is_none());
+        body[..4].fill(0xff);
+        assert_eq!(
+            capture(&body).unwrap().unwrap().lifetime,
+            SESSION_LIFETIME_SECS
+        );
+        for n in 0..body.len() {
+            assert!(capture(&body[..n]).is_err());
+        }
+        body.push(0);
+        assert!(capture(&body).is_err());
+        body[13] = 1;
+        assert!(capture(&body).is_err());
+    }
+
+    #[test]
+    fn expired_or_oversized_tickets_leave_the_full_hello_unchanged() {
+        let original = hello();
+        let mut ch = original.clone();
+        let expired = session();
+        let now = expired.received + Duration::from_secs(30);
+        assert!(expired.offer(&mut ch, now).is_none());
+        let mut large = session();
+        large.ticket.resize(record::MAX_PLAINTEXT - 1, 0);
+        assert!(large.offer(&mut ch, Instant::now()).is_none());
+        assert_eq!(ch, original);
     }
 
     #[test]
     fn client_hello_with_psk_parses_and_binder_verifies() {
-        let suite = CipherSuite::TlsAes128GcmSha256;
-        let psk = vec![0x42u8; 32];
-        let ticket = vec![0x99u8; 40];
-        let random = [1u8; 32];
-        let key_share = [2u8; 32];
-        let ch = build_client_hello_with_psk(
-            &random,
-            &key_share,
-            &[b"h2".to_vec()],
-            Some("localhost"),
-            suite,
-            &psk,
-            &ticket,
-        )
-        .unwrap();
-        // The message is a ClientHello.
-        assert_eq!(ch[0], 1);
-        let body = &ch[4..];
-        let offer = parse_pre_shared_key(body).unwrap().expect("psk present");
-        assert_eq!(offer.ticket, ticket);
-        assert!(
-            verify_binder(body, &offer, suite, &psk),
-            "binder must verify"
+        let mut ch = hello();
+        let start = ch.len();
+        let cached = session();
+        let now = cached.received + Duration::from_millis(17);
+        let (psk, suite) = cached.offer(&mut ch, now).unwrap();
+        assert_eq!(handshake::parse_hs(&ch).unwrap().body.len(), ch.len() - 4);
+        assert_eq!(&ch[start..start + 2], &[0, 41]);
+        assert_eq!(&ch[ch.len() - 39..ch.len() - 35], &14u32.to_be_bytes());
+        let parse = |hello: &[u8]| handshake::parse_client_hello(&hello[4..], None).is_ok();
+        assert!(parse(&ch));
+        let offer = PskOffer::parse(&ch[start + 4..]).unwrap();
+        let mut transcript = Transcript::new(suite.hash());
+        assert_eq!(
+            offer
+                .resume(&KEY, NOW, suite, &ch, &mut transcript)
+                .unwrap(),
+            Some(psk)
         );
-        // A different PSK fails the binder.
-        assert!(!verify_binder(body, &offer, suite, &[0u8; 32]));
+        let mut full = Transcript::new(suite.hash());
+        full.update(&ch);
+        assert_eq!(transcript.current_hash(), full.current_hash());
+        let mut bad = ch.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let offer = PskOffer::parse(&bad[start + 4..]).unwrap();
+        assert!(offer
+            .resume(&KEY, NOW, suite, &bad, &mut Transcript::new(suite.hash()))
+            .is_err());
+        let mode = ch
+            .windows(6)
+            .position(|v| v == [0, 45, 0, 2, 1, 1])
+            .unwrap();
+        ch[mode + 4] = 2;
+        assert!(!parse(&ch));
+        ch[mode + 4] = 1;
+        ch[mode + 1] = 99;
+        assert!(!parse(&ch));
+        ch[mode + 1] = 45;
+        ch[mode..].rotate_left(start - mode);
+        assert!(!parse(&ch));
     }
 }

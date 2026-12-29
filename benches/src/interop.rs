@@ -1,27 +1,6 @@
-//! Real-world interop validation: Courierust against the mainstream Rust
-//! HTTP stack (hyper server, hyper-util client, reqwest client), plus
-//! HTTP/3 self-interop cases over QUIC v1 + TLS 1.3 on real UDP sockets.
-//!
-//! This is *not* a benchmark. Each case starts a real peer on a real
-//! socket and asserts correct end-to-end semantics:
-//!
-//! * request/response round-trips (status, body, path echo) over
-//!   HTTP/1.1 and HTTP/2 (h2c prior knowledge),
-//! * HTTP/2 multiplexing correctness (concurrent requests with distinct
-//!   paths must not be cross-wired),
-//! * large-body integrity over h1 and h2 (flow-control / framing),
-//! * keep-alive reuse and chunked framing against a foreign peer,
-//! * HTTP/3 (QUIC) round-trips, pooled connection reuse, large-body flow
-//!   control in both directions, and concurrent stream multiplexing
-//!   (self-interop: the H3 client and server are both this crate's).
-//!
-//! Run with `cargo bench --manifest-path benches/Cargo.toml --bench
-//! interop` (or `cargo run --release --manifest-path benches/Cargo.toml
-//! --bench interop`). Any failed case exits non-zero so CI fails on a
-//! real interop regression, not just on benchmark numbers.
-//!
-//! The mainstream crates are dev-only dependencies of this bench
-//! workspace; the `courierust` library itself stays zero-dependency.
+//! Loopback protocol checks with hyper, hyper-util, reqwest, rustls, Quinn/h3
+//! and Courierust peers. Run with `cargo bench --manifest-path
+//! benches/Cargo.toml --bench interop`. Any failed case exits non-zero.
 
 use courierust::courierust_body::Body;
 use courierust::courierust_bytes::Bytes;
@@ -30,9 +9,14 @@ use courierust::courierust_http::header::{HeaderName, HeaderValue};
 use courierust::courierust_http::method::Method;
 use courierust::courierust_http::request::Request;
 use courierust::courierust_http::response::Response;
-use courierust::courierust_server::{Server, ServerConfig, TlsSettings as ServerTls};
+use courierust::courierust_net::stats::Stats;
+use courierust::courierust_server::{ServerConfig, TlsSettings as ServerTls};
+use courierust_benchmark::listener::{CancellableListener, Peer};
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -101,89 +85,46 @@ fn chain(error: &dyn std::error::Error) -> String {
 
 /// A hyper server that echoes the request body, or the request path when
 /// the body is empty. Serving h1 (`http2 = false`) or h2 (`http2 = true`).
-fn hyper_server(http2: bool) -> std::net::SocketAddr {
-    use http_body_util::Full;
-    use hyper::body::{Bytes as HBytes, Incoming};
-    use hyper::service::service_fn;
-    use hyper_util::rt::TokioExecutor;
-    use hyper_util::rt::TokioIo;
-    use hyper_util::server::conn::auto::Builder as AutoBuilder;
-    use std::convert::Infallible;
+fn hyper_server(http2: bool) -> Peer {
+    Peer::hyper(http2, |path, body| {
+        if body.is_empty() {
+            bytes::Bytes::copy_from_slice(path.as_bytes())
+        } else {
+            body
+        }
+    })
+}
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap();
-    let listener = rt
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        rt.block_on(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let svc = service_fn(|req: hyper::Request<Incoming>| async move {
-                    let path = req.uri().path().to_string();
-                    let body = match http_body_util::BodyExt::collect(req.into_body()).await {
-                        Ok(b) => b.to_bytes(),
-                        Err(_) => HBytes::new(),
-                    };
-                    let payload = if body.is_empty() {
-                        path.into_bytes()
-                    } else {
-                        body.to_vec()
-                    };
-                    Ok::<_, Infallible>(hyper::Response::new(Full::new(HBytes::from(payload))))
-                });
-                let builder = if http2 {
-                    AutoBuilder::new(TokioExecutor::new()).http2_only()
-                } else {
-                    AutoBuilder::new(TokioExecutor::new()).http1_only()
-                };
-                tokio::spawn(async move {
-                    let _ = builder.serve_connection(io, svc).await;
-                });
-            }
-        });
-    });
-    addr
+fn echo(req: Request<Body>) -> Response<Body> {
+    let body = req.body.collect().expect("complete request body");
+    let payload = if body.is_empty() {
+        Bytes::from(req.uri.as_str().as_bytes().to_vec())
+    } else {
+        body
+    };
+    Response::<Body>::with_status(200.into()).with_body(Body::Bytes(payload))
 }
 
 /// A Courierust server echoing the request body, or the request path when
 /// the body is empty. Serves h1 only, or h1+h2 on the same port.
-fn courierust_server(http2: bool) -> std::net::SocketAddr {
-    let cfg = ServerConfig {
-        http2,
-        ..Default::default()
-    };
-    let server = Server::bind_with_config("127.0.0.1:0", cfg).unwrap();
-    let addr = server.local_addr().unwrap();
-    let handle = server
-        .serve_background(|req: Request<Body>| -> Response<Body> {
-            let path = req.uri.as_str().to_string();
-            let body = req.body.collect().unwrap_or_default();
-            let payload = if body.is_empty() {
-                path.into_bytes()
-            } else {
-                body.to_vec()
-            };
-            let mut resp = Response::with_status(200.into());
-            resp.body = Body::Bytes(Bytes::from(payload));
-            resp
-        })
-        .unwrap();
-    std::mem::forget(handle);
-    addr
+fn courierust_server(http2: bool) -> (Peer, std::sync::Arc<Stats>) {
+    let stats = Stats::new();
+    let peer = Peer::courierust(
+        ServerConfig {
+            http2,
+            stats: Some(stats.clone()),
+            ..Default::default()
+        },
+        echo,
+    );
+    (peer, stats)
 }
 
 fn courierust_client(http2: bool) -> Client {
     let cfg = ClientConfig {
         http2,
+        max_connections_per_host: 1,
+        stats: Some(Stats::new()),
         ..Default::default()
     };
     Client::with_config(cfg)
@@ -220,11 +161,10 @@ fn load_test_identity() -> (
 
 /// A Courierust HTTPS server echoing the request path; `alpn` is offered
 /// verbatim (so a test can force an h1-only or h2-only server).
-fn courierust_tls_server(alpn: Vec<Vec<u8>>) -> std::net::SocketAddr {
+fn courierust_tls_server(alpn: Vec<Vec<u8>>) -> Peer {
     let (identity, _) = load_test_identity();
     let http2 = alpn.iter().any(|p| p == b"h2");
-    let server = Server::bind_with_config(
-        "127.0.0.1:0",
+    Peer::courierust(
         ServerConfig {
             http2,
             tls: Some(ServerTls {
@@ -234,19 +174,8 @@ fn courierust_tls_server(alpn: Vec<Vec<u8>>) -> std::net::SocketAddr {
             }),
             ..Default::default()
         },
+        echo,
     )
-    .unwrap();
-    let addr = server.local_addr().unwrap();
-    let handle = server
-        .serve_background(|req: Request<Body>| -> Response<Body> {
-            let path = req.uri.as_str().to_string();
-            let mut resp = Response::with_status(200.into());
-            resp.body = Body::Bytes(Bytes::from(path.into_bytes()));
-            resp
-        })
-        .unwrap();
-    std::mem::forget(handle);
-    addr
 }
 
 /// A Courierust HTTPS client. `verify` toggles certificate/hostname
@@ -272,6 +201,150 @@ fn courierust_tls_client(
     })
 }
 
+fn rustls_server_config(alpn: &[u8]) -> rustls::ServerConfig {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(SERVER_CERT_DER)],
+            rustls::pki_types::PrivateKeyDer::try_from(SERVER_KEY_DER).unwrap(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls
+}
+
+fn tls_socket(socket: TcpStream) -> TcpStream {
+    let limit = Some(Duration::from_secs(5));
+    socket.set_read_timeout(limit).unwrap();
+    socket.set_write_timeout(limit).unwrap();
+    socket
+}
+
+fn check_handshake(state: &rustls::CommonState, resumed: bool) {
+    assert_eq!(
+        state.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(state.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    let kind = state.handshake_kind().expect("completed TLS handshake");
+    assert_eq!(kind == rustls::HandshakeKind::Resumed, resumed, "{kind:?}");
+}
+
+fn read_start_line_and_headers(reader: &mut impl BufRead) -> String {
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "truncated HTTP head"
+        );
+        if line == "\r\n" {
+            return first;
+        }
+    }
+}
+
+/// Both sides exchange a complete HTTP message on each distinct socket.
+/// Check the handshake kind at the independent peer in either direction.
+fn courierust_resumes_with_rustls() {
+    let config = Arc::new(rustls_server_config(b"http/1.1"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut listener, stop) = CancellableListener::new(listener).unwrap();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            for n in 0..2 {
+                let Some(socket) = listener.accept().unwrap() else {
+                    return;
+                };
+                let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tls_socket(socket));
+                let line = read_start_line_and_headers(&mut BufReader::new(&mut stream));
+                assert_eq!(line, format!("GET /{n} HTTP/1.1\r\n"));
+                check_handshake(&stream.conn, n == 1);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n/{n}"
+                )
+                .unwrap();
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            }
+        });
+        let _stop = stop;
+        let (_, roots) = load_test_identity();
+        let client = courierust_tls_client(false, roots, true, vec![b"http/1.1".to_vec()]);
+        for n in 0..2 {
+            let response = client.get(&format!("https://{addr}/{n}")).unwrap();
+            assert_eq!(response.status.as_u16(), 200);
+            assert_eq!(
+                response.body.collect().unwrap().as_ref(),
+                format!("/{n}").as_bytes()
+            );
+        }
+        server.join().unwrap();
+    });
+}
+
+fn rustls_resumes_with_courierust() {
+    let identity = courierust::courierust_tls::Identity::from_der(
+        vec![include_bytes!("../certs/h3_server.der").to_vec()],
+        include_bytes!("../certs/h3_server_key.der").to_vec(),
+    )
+    .unwrap();
+    let peer = Peer::courierust(
+        ServerConfig {
+            tls: Some(ServerTls {
+                identity,
+                alpn: vec![b"http/1.1".to_vec()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        echo,
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            &include_bytes!("../certs/h3_ca.der")[..],
+        ))
+        .unwrap();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = Arc::new(config);
+    for n in 0..2 {
+        let socket = tls_socket(TcpStream::connect(peer.address).unwrap());
+        let conn =
+            rustls::ClientConnection::new(config.clone(), "localhost".try_into().unwrap()).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, socket);
+        write!(
+            stream,
+            "GET /{n} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            peer.address
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let line = read_start_line_and_headers(&mut reader);
+        assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+        let mut body = [0; 2];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(&body, format!("/{n}").as_bytes());
+        check_handshake(&stream.conn, n == 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cases
 // ---------------------------------------------------------------------------
@@ -279,7 +352,8 @@ fn courierust_tls_client(
 /// Courierust h1 client against a real hyper h1 server: GET path echo,
 /// POST body echo, keep-alive reuse, large body integrity.
 fn courierust_client_h1_to_hyper_h1() {
-    let addr = hyper_server(false);
+    let peer = hyper_server(false);
+    let addr = peer.address;
     let client = courierust_client(false);
 
     let url = format!("http://{addr}/alpha");
@@ -327,7 +401,8 @@ fn courierust_client_h1_to_hyper_h1() {
 /// POST echo, and multiplexing (concurrent requests with distinct paths
 /// must not be cross-wired).
 fn courierust_client_h2c_to_hyper_h2() {
-    let addr = hyper_server(true);
+    let peer = hyper_server(true);
+    let addr = peer.address;
     let client = courierust_client(true);
 
     let url = format!("http://{addr}/h2-alpha");
@@ -370,6 +445,9 @@ fn courierust_client_h2c_to_hyper_h2() {
     for h in handles {
         h.join().unwrap();
     }
+    let counts = client.config().stats.as_ref().unwrap().snapshot();
+    assert_eq!(counts.h2_connections, 1);
+    assert_eq!(counts.h2_streams_total, 2 + 8 * 30);
 }
 
 /// A real hyper-util h1 client against the Courierust h1 server.
@@ -377,7 +455,8 @@ fn hyper_client_h1_to_courierust_h1() {
     use http_body_util::Empty;
     use hyper::body::Bytes as HBytes;
 
-    let addr = courierust_server(false);
+    let (peer, _) = courierust_server(false);
+    let addr = peer.address;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -435,51 +514,58 @@ fn hyper_client_h2c_to_courierust_h2() {
     use http_body_util::Empty;
     use hyper::body::Bytes as HBytes;
 
-    let addr = courierust_server(true);
-    let rt = std::sync::Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
-
-    for t in 0..4u32 {
-        let rt = rt.clone();
-        let base = addr.to_string();
-        std::thread::spawn(move || {
-            let client =
-                hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                    .http2_only(true)
-                    .build_http();
-            for i in 0..15u32 {
-                let tag = format!("hx-{t}-{i}");
-                let req = hyper::Request::builder()
-                    .uri(format!("http://{base}/{tag}"))
-                    .body(Empty::<HBytes>::new())
-                    .unwrap();
-                let resp = rt
-                    .block_on(client.request(req))
-                    .unwrap_or_else(|e| fail("hyper h2c->courierust", &e.to_string()));
-                assert_eq!(resp.status().as_u16(), 200, "hyper h2c status {tag}");
-                let body = rt.block_on(async {
-                    http_body_util::BodyExt::collect(resp.into_body())
-                        .await
-                        .unwrap()
-                        .to_bytes()
-                });
-                let expect = format!("/{tag}");
-                assert_eq!(&body[..], expect.as_bytes(), "hyper h2c path echo {tag}");
-            }
-        })
-        .join()
+    let (peer, stats) = courierust_server(true);
+    let addr = peer.address;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
         .unwrap();
-    }
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .http2_only(true)
+        .build_http();
+    let get = |tag: String| {
+        let client = client.clone();
+        async move {
+            let req = hyper::Request::builder()
+                .uri(format!("http://{addr}/{tag}"))
+                .body(Empty::<HBytes>::new())
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.version(), http::Version::HTTP_2);
+            assert_eq!(resp.status().as_u16(), 200, "hyper h2c status {tag}");
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(
+                &body[..],
+                format!("/{tag}").as_bytes(),
+                "hyper h2c path echo {tag}"
+            );
+        }
+    };
+    rt.block_on(async {
+        get("warmup".into()).await;
+        for batch in 0..15 {
+            let mut requests = tokio::task::JoinSet::new();
+            for worker in 0..4 {
+                requests.spawn(get(format!("hx-{worker}-{batch}")));
+            }
+            while let Some(result) = requests.join_next().await {
+                result.unwrap();
+            }
+        }
+    });
+    let counts = stats.snapshot();
+    assert_eq!(counts.h2_connections, 1);
+    assert_eq!(counts.h2_streams_total, 1 + 4 * 15);
 }
 
 /// reqwest (blocking, h1) against the Courierust server.
 fn reqwest_h1_to_courierust_h1() {
-    let addr = courierust_server(false);
+    let (peer, stats) = courierust_server(false);
+    let addr = peer.address;
     let client = courierust_benchmark::reqwest_loopback_blocking()
         .build()
         .unwrap();
@@ -498,12 +584,14 @@ fn reqwest_h1_to_courierust_h1() {
         .send()
         .unwrap_or_else(|e| fail("reqwest h1 POST", &e.to_string()));
     assert_eq!(resp.text().unwrap(), "reqwest-body", "reqwest h1 POST echo");
+    assert_eq!(stats.snapshot().connections_accepted, 1);
 }
 
 /// reqwest (blocking, h2c prior knowledge) against the Courierust h2
 /// server, with concurrent threads exercising multiplexing.
 fn reqwest_h2c_to_courierust_h2() {
-    let addr = courierust_server(true);
+    let (peer, stats) = courierust_server(true);
+    let addr = peer.address;
     let client = courierust_benchmark::reqwest_loopback_blocking()
         .http2_prior_knowledge()
         .build()
@@ -528,13 +616,15 @@ fn reqwest_h2c_to_courierust_h2() {
     for h in handles {
         h.join().unwrap();
     }
+    assert_eq!(stats.snapshot().h2_streams_total, 4 * 15);
 }
 
 /// 1 MiB POST over h2c against a real hyper h2 server: verifies
 /// flow-control window management and frame assembly against a foreign
 /// peer (the classic place multiplexing stacks break).
 fn courierust_h2c_large_body_to_hyper_h2() {
-    let addr = hyper_server(true);
+    let peer = hyper_server(true);
+    let addr = peer.address;
     let client = courierust_client(true);
     let big: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 253) as u8).collect();
     let resp = client
@@ -549,7 +639,8 @@ fn courierust_h2c_large_body_to_hyper_h2() {
 /// Courierust h1 client with a slow trickle against the hyper h1 server
 /// (a slow-sender sanity check against a foreign peer).
 fn courierust_h1_slow_reader_to_hyper_h1() {
-    let addr = hyper_server(false);
+    let peer = hyper_server(false);
+    let addr = peer.address;
     let client = courierust_client(false);
     let big: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 239) as u8).collect();
     let resp = client
@@ -567,7 +658,8 @@ fn courierust_h1_slow_reader_to_hyper_h1() {
 /// A self-signed server certificate that the client does not trust must
 /// be rejected at the handshake (failed-cert case).
 fn tls_rejects_untrusted_certificate() {
-    let addr = courierust_tls_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let peer = courierust_tls_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let addr = peer.address;
     // Empty trust store + verify=true: nothing is trusted.
     let client = courierust_tls_client(
         true,
@@ -593,7 +685,8 @@ fn tls_rejects_untrusted_certificate() {
 /// rejected when the peer's hostname does not match (hostname-mismatch
 /// case, RFC 6125).
 fn tls_rejects_hostname_mismatch() {
-    let addr = courierust_tls_server(vec![b"http/1.1".to_vec()]);
+    let peer = courierust_tls_server(vec![b"http/1.1".to_vec()]);
+    let addr = peer.address;
     let (_, roots) = load_test_identity();
     let stream = std::net::TcpStream::connect(addr).expect("tcp connect for hostname test");
     let connector =
@@ -621,7 +714,8 @@ fn tls_rejects_hostname_mismatch() {
 /// A client that only offers `http/1.1` must negotiate it (ALPN
 /// downgrade) and complete the request over HTTP/1.1.
 fn tls_alpn_downgrade_to_h1() {
-    let addr = courierust_tls_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let peer = courierust_tls_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let addr = peer.address;
     let (_, roots) = load_test_identity();
     let client = courierust_tls_client(false, roots, true, vec![b"http/1.1".to_vec()]);
     let resp = client
@@ -641,7 +735,8 @@ fn tls_alpn_downgrade_to_h1() {
 /// A client configured for HTTP/2 against a server that does not offer
 /// h2 must fail (ALPN rejection) instead of silently speaking h2.
 fn tls_h2_alpn_rejected() {
-    let addr = courierust_tls_server(vec![b"http/1.1".to_vec()]);
+    let peer = courierust_tls_server(vec![b"http/1.1".to_vec()]);
+    let addr = peer.address;
     let (_, roots) = load_test_identity();
     let client = courierust_tls_client(true, roots, true, vec![b"h2".to_vec()]);
     let err = client
@@ -662,7 +757,8 @@ fn tls_h2_alpn_rejected() {
 /// after the response and the client still reads it completely; a later
 /// request on the same client works on a fresh connection.
 fn h1_connection_close_honored() {
-    let addr = courierust_server(false);
+    let (peer, stats) = courierust_server(false);
+    let addr = peer.address;
     let client = courierust_client(false);
     let mut req = Request::new(Method::GET, "/close");
     req.headers.insert(
@@ -673,6 +769,7 @@ fn h1_connection_close_honored() {
         .execute(&format!("http://{addr}/close"), req)
         .expect("connection-close request must complete");
     assert_eq!(resp.status.as_u16(), 200, "close request status");
+    assert!(courierust::courierust_h1::wants_close(&resp.headers));
     assert_eq!(resp.body.collect().unwrap().as_ref(), b"/close");
 
     let resp = client
@@ -683,11 +780,12 @@ fn h1_connection_close_honored() {
         b"/after-close",
         "post-close request"
     );
+    assert_eq!(stats.snapshot().connections_accepted, 2);
 }
 
-/// A hyper h2 server that can be told to send GOAWAY (graceful shutdown)
-/// on demand. Returns the address and a shutdown signal.
-fn hyper_h2_server_graceful() -> (std::net::SocketAddr, tokio::sync::watch::Sender<bool>) {
+/// Replace a connection after GOAWAY without changing the origin or client.
+/// Closing the listener after the second GOAWAY also checks failure handling.
+fn courierust_h2_client_survives_peer_goaway() {
     use http_body_util::Full;
     use hyper::body::{Bytes as HBytes, Incoming};
     use hyper::service::service_fn;
@@ -704,104 +802,61 @@ fn hyper_h2_server_graceful() -> (std::net::SocketAddr, tokio::sync::watch::Send
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let addr = listener.local_addr().unwrap();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-    std::thread::spawn(move || {
-        rt.block_on(async move {
-            let builder = AutoBuilder::new(TokioExecutor::new()).http2_only();
-            let mut spawned: Option<tokio::task::JoinHandle<()>> = None;
-            let mut rx_outer = shutdown_rx.clone();
-            loop {
-                tokio::select! {
-                    _ = rx_outer.changed() => break,
-                    accepted = listener.accept() => {
-                        if let Ok((stream, _)) = accepted {
-                            if spawned.is_none() {
-                                let rx = shutdown_rx.clone();
-                                let svc = service_fn(
-                                    |_req: hyper::Request<Incoming>| async move {
-                                        Ok::<_, Infallible>(hyper::Response::new(Full::new(
-                                            HBytes::from_static(b"ok"),
-                                        )))
-                                    },
-                                );
-                                let conn = builder
-                                    .serve_connection(TokioIo::new(stream), svc)
-                                    .into_owned();
-                                spawned = Some(tokio::spawn(async move {
-                                    let mut conn = Box::pin(conn);
-                                    let mut rx = rx;
-                                    tokio::select! {
-                                        _ = conn.as_mut() => {}
-                                        _ = rx.changed() => {
-                                            conn.as_mut().graceful_shutdown();
-                                            let _ = conn.await;
-                                        }
-                                    }
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-            // Let the connection task finish flushing the GOAWAY before
-            // the runtime is dropped.
-            if let Some(handle) = spawned {
-                let _ = handle.await;
-            }
-        });
-    });
-    (addr, shutdown_tx)
-}
-
-/// A peer GOAWAY must make the old connection unusable (fast failure,
-/// not a hang) and must not poison the client for fresh connections.
-fn courierust_h2_client_survives_peer_goaway() {
-    let (addr, shutdown_tx) = hyper_h2_server_graceful();
     let client = courierust_client(true);
     let base = format!("http://{addr}/goaway");
-
-    let resp = client
-        .get(&base)
-        .map_err(|e| format!("request before GOAWAY failed: {e}"))
-        .unwrap();
-    assert_eq!(resp.status.as_u16(), 200, "pre-GOAWAY status");
-    assert_eq!(resp.body.collect().unwrap().as_ref(), b"ok");
-
-    shutdown_tx.send(true).expect("send shutdown signal");
-    std::thread::sleep(Duration::from_millis(600));
-
-    let result = client.get(&base);
-    assert!(
-        result.is_err(),
-        "request after peer GOAWAY must fail fast, got {result:?}"
+    let mut listener = listener;
+    for expected in [b"initial".as_slice(), b"recovered"] {
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let peer = rt.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |_: hyper::Request<Incoming>| async move {
+                Ok::<_, Infallible>(hyper::Response::new(Full::new(HBytes::from_static(
+                    expected,
+                ))))
+            });
+            let builder = AutoBuilder::new(TokioExecutor::new()).http2_only();
+            let conn = builder.serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = &mut conn => panic!("connection closed before GOAWAY"),
+                _ = stopped => conn.as_mut().graceful_shutdown(),
+            }
+            // The client may close TCP as soon as it processes GOAWAY.
+            let _ = conn.await;
+            listener
+        });
+        let resp = client.get(&base).unwrap();
+        assert_eq!(resp.status.as_u16(), 200);
+        assert_eq!(resp.body.collect().unwrap().as_ref(), expected);
+        shutdown.send(()).unwrap();
+        listener = rt.block_on(peer).unwrap();
+    }
+    assert_eq!(
+        client
+            .config()
+            .stats
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .h2_connections,
+        2
     );
-
-    let addr2 = hyper_server(true);
-    let resp = client
-        .get(&format!("http://{addr2}/recovered"))
-        .map_err(|e| format!("request after GOAWAY recovery failed: {e}"))
-        .unwrap();
-    assert_eq!(resp.status.as_u16(), 200, "recovery status");
+    drop(listener);
+    assert!(
+        client.get(&base).is_err(),
+        "closed peer still accepted a request"
+    );
 }
 
 // ---------------------------------------------------------------------------
-// HTTP/3 self-interop cases (QUIC v1 + TLS 1.3 over loopback)
-//
-// The H3 client and server are both Courierust's own (there is no
-// mainstream H3 peer in this workspace), so these cases are a loopback
-// regression gate for the H3 path — the `h3` bench measures it, this
-// validates correctness. They run on real UDP sockets through the whole
-// stack: Retry address validation, QUIC handshake, QPACK, connection
-// reuse, flow control and stream multiplexing.
+// HTTP/3 over QUIC v1 and TLS 1.3
 // ---------------------------------------------------------------------------
 
 /// A Courierust HTTP/3 server echoing the request body (or the request
 /// path when the body is empty), over QUIC v1 + TLS 1.3.
-fn courierust_h3_server() -> std::net::SocketAddr {
+fn courierust_h3_server() -> Peer {
     let (identity, _) = load_test_identity();
-    let server = Server::bind_with_config(
-        "127.0.0.1:0",
+    Peer::courierust(
         ServerConfig {
             http3: true,
             tls: Some(ServerTls {
@@ -811,22 +866,21 @@ fn courierust_h3_server() -> std::net::SocketAddr {
             }),
             ..Default::default()
         },
+        echo,
     )
-    .unwrap();
-    let addr = server.local_addr().unwrap();
-    let handle = server
-        .serve_background(|req: Request<Body>| -> Response<Body> {
-            let body = req.body.collect().unwrap_or_default();
-            let payload = if body.is_empty() {
-                Bytes::from(req.uri.as_str().to_string().into_bytes())
-            } else {
-                body
-            };
-            Response::<Body>::with_status(200.into()).with_body(Body::Bytes(payload))
-        })
-        .unwrap();
-    std::mem::forget(handle);
-    addr
+}
+
+fn h3_loopback(name: &str, run: impl FnOnce(std::net::SocketAddr, Client)) {
+    case(name, || {
+        let server = courierust_h3_server();
+        let client = courierust_h3_client();
+        let stats = client.config().stats.clone().unwrap();
+        run(server.address, client);
+        drop(server);
+        let counts = stats.snapshot();
+        assert_eq!(counts.h3_connections, 1);
+        assert_eq!(counts.h3_streams_active, 0);
+    });
 }
 
 /// A Courierust HTTP/3 client pinned to one pooled QUIC connection per
@@ -836,6 +890,7 @@ fn courierust_h3_client() -> Client {
     Client::with_config(ClientConfig {
         http3: true,
         max_connections_per_host: 1,
+        stats: Some(Stats::new()),
         connect_timeout: Some(Duration::from_secs(3)),
         read_timeout: Some(Duration::from_secs(10)),
         tls: Some(ClientTls {
@@ -849,11 +904,75 @@ fn courierust_h3_client() -> Client {
     })
 }
 
-/// GET path echo and POST body echo over HTTP/3.
-fn h3_self_roundtrip() {
-    let addr = courierust_h3_server();
-    let client = courierust_h3_client();
+/// Accept exactly one QUIC connection. A second request can only succeed
+/// when the client reuses it. Keep the HTTP/3 connection alive until the
+/// client has read the final response, including its last UDP datagram.
+fn courierust_h3_client_to_quinn() {
+    use bytes::Buf;
 
+    let tls = rustls_server_config(b"h3");
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let peer = runtime.spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let mut h3 = h3::server::builder()
+            .build::<_, bytes::Bytes>(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        for (method, path, size) in [
+            (http::Method::GET, "/path", 0),
+            (http::Method::POST, "/echo", 65536),
+        ] {
+            let request = h3.accept().await.unwrap().unwrap();
+            let (head, mut stream) = request.resolve_request().await.unwrap();
+            assert_eq!(head.method(), method);
+            assert_eq!(head.uri().path(), path);
+            let mut body = Vec::with_capacity(size);
+            while let Some(mut data) = stream.recv_data().await.unwrap() {
+                let n = data.remaining();
+                assert!(n <= size - body.len());
+                body.extend_from_slice(&data.copy_to_bytes(n));
+            }
+            assert_eq!(body.len(), size);
+            if body.is_empty() {
+                body.extend_from_slice(path.as_bytes());
+            }
+            stream.send_response(http::Response::new(())).await.unwrap();
+            stream.send_data(body.into()).await.unwrap();
+            stream.finish().await.unwrap();
+        }
+        (endpoint, h3)
+    });
+    let client = courierust_h3_client();
+    let data: Vec<_> = (0..65536).map(|i| (i % 251) as u8).collect();
+    for (path, expected) in [("/path", &b"/path"[..]), ("/echo", data.as_slice())] {
+        let url = format!("https://{addr}{path}");
+        let response = if path == "/path" {
+            client.get(&url)
+        } else {
+            client.post(&url, data.clone())
+        }
+        .unwrap();
+        assert_eq!(
+            response.version,
+            courierust::courierust_http::Version::HTTP_3
+        );
+        assert_eq!(response.status.as_u16(), 200);
+        assert_eq!(&response.body.collect().unwrap()[..], expected);
+    }
+    let _peer = runtime.block_on(peer).unwrap();
+}
+
+/// GET path echo and POST body echo over HTTP/3.
+fn h3_self_roundtrip(addr: std::net::SocketAddr, client: Client) {
     let resp = client
         .get(&format!("https://{addr}/h3hello"))
         .map_err(|e| format!("h3 GET failed: {e}"))
@@ -881,9 +1000,7 @@ fn h3_self_roundtrip() {
 /// Sequential requests over the pooled H3 connection: the QUIC/TLS
 /// handshake is paid once, and every later request rides a fresh stream
 /// on the same connection.
-fn h3_self_connection_reuse() {
-    let addr = courierust_h3_server();
-    let client = courierust_h3_client();
+fn h3_self_connection_reuse(addr: std::net::SocketAddr, client: Client) {
     for i in 0..20 {
         let path = format!("/reuse/{i}");
         let resp = client
@@ -903,9 +1020,7 @@ fn h3_self_connection_reuse() {
 /// the body is far larger than the initial congestion window (12 KiB),
 /// so it must be delivered in ACK-paced chunks in both directions (the
 /// classic place QUIC stacks break).
-fn h3_self_large_body_flow_control() {
-    let addr = courierust_h3_server();
-    let client = courierust_h3_client();
+fn h3_self_large_body_flow_control(addr: std::net::SocketAddr, client: Client) {
     let big: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 253) as u8).collect();
     let resp = client
         .post(&format!("https://{addr}/h3-big"), big.clone())
@@ -922,9 +1037,7 @@ fn h3_self_large_body_flow_control() {
 
 /// Concurrent requests multiplexed over one pooled H3 connection (the
 /// QUIC analog of h2's stream multiplexing).
-fn h3_self_multiplex_concurrent() {
-    let addr = courierust_h3_server();
-    let client = courierust_h3_client();
+fn h3_self_multiplex_concurrent(addr: std::net::SocketAddr, client: Client) {
     let mut handles = Vec::new();
     for i in 0..16 {
         let client = client.clone();
@@ -982,18 +1095,30 @@ fn main() {
     );
     case("tls_alpn_downgrade_to_h1", tls_alpn_downgrade_to_h1);
     case("tls_h2_alpn_rejected", tls_h2_alpn_rejected);
+    case(
+        "courierust_resumes_with_rustls",
+        courierust_resumes_with_rustls,
+    );
+    case(
+        "rustls_resumes_with_courierust",
+        rustls_resumes_with_courierust,
+    );
     case("h1_connection_close_honored", h1_connection_close_honored);
     case(
         "courierust_h2_client_survives_peer_goaway",
         courierust_h2_client_survives_peer_goaway,
     );
-    case("h3_self_roundtrip", h3_self_roundtrip);
-    case("h3_self_connection_reuse", h3_self_connection_reuse);
     case(
+        "courierust_h3_client_to_quinn",
+        courierust_h3_client_to_quinn,
+    );
+    h3_loopback("h3_self_roundtrip", h3_self_roundtrip);
+    h3_loopback("h3_self_connection_reuse", h3_self_connection_reuse);
+    h3_loopback(
         "h3_self_large_body_flow_control",
         h3_self_large_body_flow_control,
     );
-    case("h3_self_multiplex_concurrent", h3_self_multiplex_concurrent);
+    h3_loopback("h3_self_multiplex_concurrent", h3_self_multiplex_concurrent);
 
     let failures = FAILURES.load(Ordering::SeqCst);
     if failures == 0 {
@@ -1003,5 +1128,3 @@ fn main() {
         std::process::exit(1);
     }
 }
-
-const _: Duration = Duration::from_secs(0);

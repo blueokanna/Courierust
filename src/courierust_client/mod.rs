@@ -6,6 +6,7 @@ pub mod cookies;
 pub mod h1;
 pub mod h2;
 pub mod multipart;
+mod pool;
 pub mod ws;
 
 pub use builder::RequestBuilder;
@@ -23,10 +24,12 @@ use crate::courierust_http::request::Request;
 use crate::courierust_http::response::Response;
 use crate::courierust_http::status::StatusCode;
 use crate::courierust_http::uri::{PathAndQuery, Url};
+use crate::courierust_tls::TlsConnector;
+use pool::{Pool, Slot};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -135,17 +138,22 @@ fn connector_config(t: &TlsSettings) -> crate::courierust_tls::ClientConfig {
 /// Client configuration.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// Prefer HTTP/2 (h2c prior knowledge) when true; otherwise HTTP/1.1.
+    /// Select HTTP/2 over TCP. HTTPS requires ALPN `h2`. Cleartext uses
+    /// prior knowledge unless [`Self::h2c_upgrade`] is set.
     pub http2: bool,
     /// Use the built-in HTTP/3/QUIC path for HTTPS requests. When enabled,
     /// HTTP/3 is attempted directly and no TCP fallback is performed.
     pub http3: bool,
-    /// Maximum keep-alive connections cached per host (h1) / maximum h2
-    /// connections per host.
+    /// Per authority, the idle HTTP/1 cache limit and the number of HTTP/2
+    /// or HTTP/3 connections available for admission, including openings.
+    /// Zero disables HTTP/1 caching and uses one multiplexed connection.
     pub max_connections_per_host: usize,
     /// Connect timeout.
     pub connect_timeout: Option<Duration>,
-    /// Read timeout.
+    /// Default read timeout. HTTP/2 resets this interval after final response
+    /// headers and each nonempty DATA frame. A request override applies to
+    /// every such interval on that stream. HTTP/3 uses one deadline for
+    /// the request, defaulting to 60 seconds when no interval is set.
     pub read_timeout: Option<Duration>,
     /// TLS handshake timeout: a server that accepts and then stalls
     /// mid-handshake releases the caller after this long instead of
@@ -373,45 +381,17 @@ struct ClientInner {
     config: ClientConfig,
     /// Idle h1 keep-alive connections per authority.
     h1_pool: Mutex<HashMap<String, Vec<(SocketAddr, H1Connection)>>>,
-    /// Live h2 connections per authority, selected by dispatch reservations.
-    h2_pool: Mutex<HashMap<String, Vec<H2Conn>>>,
-    /// Signaled whenever an h2 connection open lands (or fails), so
-    /// callers waiting for the last connection slot wake instead of
-    /// polling.
-    h2_open_cv: std::sync::Condvar,
-    /// h2 connections currently being opened, keyed by authority. The
-    /// counters are protected independently from the pool map but are always
-    /// acquired after `h2_pool`; this keeps one slow authority from
-    /// blocking an unrelated host while the per-host cap remains exact.
-    pending_h2_opens: Mutex<HashMap<String, usize>>,
-    /// Live h3 (QUIC) connections per authority, selected by dispatch
-    /// reservations. Each entry is a driver thread that multiplexes every
-    /// request on one QUIC connection, so the TLS handshake is paid once
-    /// per pooled connection instead of once per request.
-    h3_pool: Mutex<HashMap<String, Vec<H3Conn>>>,
-    /// Signaled whenever an h3 connection open lands (or fails), so
-    /// callers waiting for the last connection slot wake instead of
-    /// polling.
-    h3_open_cv: std::sync::Condvar,
-    /// h3 connections currently being opened, keyed by authority.
-    pending_h3_opens: Mutex<HashMap<String, usize>>,
-    /// TLS connectors per authority. Each connector owns a resumption-session
-    /// store keyed by hostname, so a fresh connection to a host that already
-    /// handed us a session ticket resumes (1-RTT) instead of paying a full
-    /// handshake. The connector configuration (roots, verify, ALPN, version
-    /// window) is fixed per client — it all comes from `ClientConfig::tls`.
-    tls_connectors: Mutex<HashMap<String, Arc<crate::courierust_tls::TlsConnector>>>,
-    /// Global request sequence (instrumentation).
-    seq: AtomicUsize,
+    // Separate h2c and TLS origins even when the host and port match.
+    h2_pool: Pool<H2Conn>,
+    h2_tls_pool: Pool<H2Conn>,
+    h3_pool: Pool<H3Conn>,
+    /// Session tickets are scoped to one authority and client configuration.
+    tls_connectors: Mutex<HashMap<String, Arc<TlsConnector>>>,
 }
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
-        let drivers: Vec<H3Conn> = {
-            let pools = crate::lock(&self.h3_pool);
-            pools.values().flatten().cloned().collect()
-        };
-        for driver in drivers {
+        for driver in self.h3_pool.drivers_mut() {
             let _ = driver.send(H3Cmd::Shutdown);
         }
     }
@@ -436,8 +416,7 @@ impl Client {
     }
 
     /// A client with HTTPS enabled, trusting `roots` for server
-    /// certificate validation. HTTP/2 is preferred (ALPN `h2`, falling
-    /// back to `http/1.1` when the server only supports it).
+    /// certificate validation. HTTP/2 is enabled and requires ALPN `h2`.
     pub fn with_tls_roots(roots: crate::courierust_tls::RootStore) -> Self {
         Self::with_config(ClientConfig {
             http2: true,
@@ -452,8 +431,7 @@ impl Client {
         })
     }
 
-    /// A client for the public internet: HTTP/2 with HTTP/1.1 fallback
-    /// over TLS, trusting the platform's root store.
+    /// An HTTP/2 client over TLS using the platform's root store.
     ///
     /// [`Client::new`] leaves TLS unconfigured deliberately — silently
     /// trusting an implicit store is the kind of default that is only
@@ -470,18 +448,15 @@ impl Client {
 
     /// A client with custom settings.
     pub fn with_config(config: ClientConfig) -> Self {
+        let limit = config.max_connections_per_host;
         Self {
             inner: Arc::new(ClientInner {
                 config,
                 h1_pool: Mutex::new(HashMap::new()),
-                h2_pool: Mutex::new(HashMap::new()),
-                h2_open_cv: std::sync::Condvar::new(),
-                pending_h2_opens: Mutex::new(HashMap::new()),
-                h3_pool: Mutex::new(HashMap::new()),
-                h3_open_cv: std::sync::Condvar::new(),
-                pending_h3_opens: Mutex::new(HashMap::new()),
+                h2_pool: Pool::new(limit),
+                h2_tls_pool: Pool::new(limit),
+                h3_pool: Pool::new(limit),
                 tls_connectors: Mutex::new(HashMap::new()),
-                seq: AtomicUsize::new(0),
             }),
         }
     }
@@ -628,7 +603,7 @@ impl Client {
         req: Request<Body>,
         priority: Priority,
     ) -> Result<crate::courierust_client::h2::H2Response> {
-        let tls = self.tls_for_scheme(&url.scheme, &url.authority())?;
+        let tls = self.tls_for_scheme(&url.scheme)?;
         let (addr, proxy) = self.route(url)?;
         let authority = url.authority();
         self.execute_h2(
@@ -651,21 +626,29 @@ impl Client {
         timeout: Option<Duration>,
         depth: usize,
     ) -> Result<Response<Body>> {
-        let orig_method = req.method.clone();
         if depth == 0 {
             req = self.with_default_headers(req);
         }
-        let orig_headers = req.headers.clone();
-        let orig_had_body = !req.body.is_empty() || head_declares_body(&orig_headers);
-        self.offer_content_encodings(&mut req);
+        let redirect = (depth < self.inner.config.max_redirects).then(|| {
+            (
+                req.method.clone(),
+                req.headers.clone(),
+                !req.body.is_empty() || head_declares_body(&req.headers),
+            )
+        });
+        // HTTP/1 can write the default directly into its reusable head
+        // buffer. The other transports need it in the encoded field list.
+        if self.inner.config.http2 || self.inner.config.http3 {
+            self.offer_content_encodings(&mut req);
+        }
         self.attach_cookies(url, &mut req);
         let mut resp = self.execute_with_retry(url, req, priority, timeout)?;
         self.store_cookies(url, &resp);
         self.decode_content_encoding(&mut resp)?;
 
-        if depth >= self.inner.config.max_redirects {
+        let Some((orig_method, orig_headers, orig_had_body)) = redirect else {
             return Ok(resp);
-        }
+        };
         let is_redirect = resp.status.is_redirection() && resp.status != StatusCode::NOT_MODIFIED;
         if is_redirect {
             if let Some(loc) = resp.headers.get("location").and_then(|v| v.to_str().ok()) {
@@ -690,6 +673,7 @@ impl Client {
                 headers.remove("transfer-encoding");
                 new_req.headers = headers;
                 new_req.body = Body::Empty;
+                drop(resp);
                 return self.execute_with_redirects(&next, new_req, priority, timeout, depth + 1);
             }
         }
@@ -707,34 +691,36 @@ impl Client {
         let Some(policy) = &self.inner.config.retry else {
             return self.execute_inner(url, req, priority, timeout);
         };
-        if policy.attempts <= 1 || !(req.body.is_bytes() || req.body.is_empty()) {
+        if policy.attempts <= 1 || (!policy.retry_non_idempotent && !req.method.is_idempotent()) {
             return self.execute_inner(url, req, priority, timeout);
         }
-        let method = req.method.clone();
-        let uri = req.uri.clone();
-        let version = req.version;
-        let headers = req.headers.clone();
-        let body = req
-            .body
-            .as_bytes()
-            .map(crate::courierust_bytes::Bytes::from);
+        let body = match &req.body {
+            Body::Bytes(bytes) => Some(bytes),
+            Body::Empty => None,
+            Body::Stream(_) | Body::Channel(_) => {
+                return self.execute_inner(url, req, priority, timeout)
+            }
+        };
         let mut attempt = 1u32;
         loop {
-            let mut retry_req = Request::new(method.clone(), uri.clone());
-            retry_req.version = version;
-            retry_req.headers = headers.clone();
-            retry_req.body = match &body {
-                Some(bytes) => Body::Bytes(bytes.clone()),
-                None => Body::Empty,
+            let retry_req = Request {
+                method: req.method.clone(),
+                uri: req.uri.clone(),
+                version: req.version,
+                headers: req.headers.clone(),
+                body: body.cloned().map_or(Body::Empty, Body::Bytes),
             };
             match self.execute_inner(url, retry_req, priority, timeout) {
                 Ok(resp) => return Ok(resp),
                 Err(error) => {
-                    if !policy.should_retry(attempt, &method, &error) {
+                    if !policy.should_retry(attempt, &req.method, &error) {
                         return Err(error);
                     }
                     attempt += 1;
                     std::thread::sleep(policy.backoff(attempt));
+                    if attempt == policy.attempts {
+                        return self.execute_inner(url, req, priority, timeout);
+                    }
                 }
             }
         }
@@ -749,7 +735,7 @@ impl Client {
     fn with_default_headers(&self, mut req: Request<Body>) -> Request<Body> {
         for (name, value) in self.inner.config.default_headers.iter() {
             if !req.headers.contains_key(name.as_str()) {
-                req.headers.insert(name.clone(), value.clone());
+                req.headers.append(name.clone(), value.clone());
             }
         }
         req
@@ -793,73 +779,67 @@ impl Client {
         if !self.inner.config.accept_encoding || req.headers.contains_key("accept-encoding") {
             return;
         }
-        req.headers.insert(
+        req.headers.append(
             HeaderName::from_lowercase("accept-encoding"),
             HeaderValue::from_static(ACCEPT_ENCODING),
         );
     }
 
-    /// Decode a body that arrived under a coding this client understands.
-    ///
-    /// Every coding in [`ACCEPT_ENCODING`] is decoded whenever the response
-    /// is labelled with it — including when the caller picked its own
-    /// `accept-encoding` and the server ignored the choice, because
-    /// decoding is what the caller wanted and the alternative is handing
-    /// back bytes that look like garbage. A coding this client has no
-    /// decoder for is left completely alone: the response keeps its
-    /// `content-encoding`, so the caller sees what it is actually holding
-    /// instead of receiving data it cannot interpret.
-    ///
-    /// Decoding is bounded by [`ClientConfig::max_body`], which is the
-    /// whole reason this is not simply "call inflate": a small body that
-    /// expands without limit is how a peer turns a 8 KiB response into an
-    /// out-of-memory abort.
+    /// Check the entire coding list before decoding any layer. A repeated
+    /// field continues the list in wire order (RFC 9110 §8.4).
     fn decode_content_encoding(&self, resp: &mut Response<Body>) -> Result<()> {
         if !self.inner.config.accept_encoding {
             return Ok(());
         }
-        let Some(codings) = resp
-            .headers
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok())
-        else {
-            return Ok(());
-        };
-        let codings: Vec<String> = codings
-            .split(',')
-            .map(|c| c.trim().to_ascii_lowercase())
-            .filter(|c| !c.is_empty())
-            .collect();
-        if codings.iter().all(|c| c == "identity") {
-            // No transform was applied; the header is still noise.
-            resp.headers.remove("content-encoding");
-            return Ok(());
-        }
-        // Only a buffered body is decoded. The alternative — buffering a
-        // stream to decode it — would defeat the reason the caller asked
-        // for a stream.
-        let mut bytes = match &resp.body {
-            Body::Bytes(b) => b.to_vec(),
-            _ => return Ok(()),
-        };
-        if bytes.is_empty() {
-            resp.headers.remove("content-encoding");
-            resp.headers.remove("content-length");
-            return Ok(());
-        }
-        // Codings apply in the order listed, so they are undone in reverse.
-        for coding in codings.iter().rev() {
-            bytes = match coding.as_str() {
-                "gzip" | "x-gzip" => {
-                    crate::courierust_deflate::gunzip(&bytes, self.inner.config.max_body)?
-                }
-                "deflate" => inflate_deflate(&bytes, self.inner.config.max_body)?,
-                // No decoder for this one: leave the response exactly as it
-                // arrived instead of guessing at its contents.
-                _ => return Ok(()),
+        let mut present = false;
+        let mut encoded = false;
+        for field in resp.headers.get_all("content-encoding") {
+            present = true;
+            let Ok(value) = field.to_str() else {
+                return Ok(());
             };
+            for coding in value.split(',').map(str::trim) {
+                if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+                    continue;
+                }
+                if !coding.eq_ignore_ascii_case("gzip")
+                    && !coding.eq_ignore_ascii_case("x-gzip")
+                    && !coding.eq_ignore_ascii_case("deflate")
+                {
+                    return Ok(());
+                }
+                encoded = true;
+            }
         }
-        resp.body = Body::Bytes(crate::courierust_bytes::Bytes::from(bytes));
+        if !encoded {
+            if present {
+                resp.headers.remove("content-encoding");
+            }
+            return Ok(());
+        }
+        let Body::Bytes(wire) = &resp.body else {
+            return Ok(());
+        };
+        if !wire.is_empty() {
+            let limit = self.inner.config.max_body;
+            let mut decoded: Option<Vec<u8>> = None;
+            for field in resp.headers.get_all("content-encoding").rev() {
+                for coding in field.to_str()?.rsplit(',').map(str::trim) {
+                    if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+                        continue;
+                    }
+                    let input = decoded.as_deref().unwrap_or(wire.as_slice());
+                    decoded = Some(if coding.eq_ignore_ascii_case("deflate") {
+                        inflate_deflate(input, limit)?
+                    } else {
+                        crate::courierust_deflate::gunzip(input, limit)?
+                    });
+                }
+            }
+            if let Some(bytes) = decoded {
+                resp.body = Body::Bytes(bytes.into());
+            }
+        }
         resp.headers.remove("content-encoding");
         // The wire length described the compressed bytes; leaving it in
         // place would misdescribe the body the caller now holds.
@@ -882,21 +862,44 @@ impl Client {
             req
         };
         let authority = url.authority();
-        let tls = self.tls_for_scheme(&url.scheme, &authority)?;
-        self.inner.seq.fetch_add(1, Ordering::Relaxed);
-        let (addr, proxy) = self.route(url)?;
         if self.inner.config.http3 {
             if url.scheme != "https" {
                 return Err(Error::protocol("HTTP/3 requires an https:// URL"));
             }
-            if self.inner.config.tls.is_none() {
+            let Some(tls) = self.inner.config.tls.as_ref() else {
                 return Err(Error::protocol("HTTP/3 requires TLS settings"));
+            };
+            if tls.max_version < crate::courierust_tls::TlsVersion::Tls13 {
+                return Err(Error::protocol("HTTP/3 requires TLS 1.3"));
             }
+            let (addr, _) = self.route(url)?;
             return self.execute_h3(url, &authority, addr, req, timeout);
         }
+        let tls = self.tls_for_scheme(&url.scheme)?;
+        let (addr, proxy) = self.route(url)?;
         if self.inner.config.http2 {
             if self.inner.config.h2c_upgrade && url.scheme == "http" {
-                return self.execute_h2c_upgrade(url, &authority, addr, req, timeout);
+                // A close option precludes upgrading or reusing an h2c driver.
+                if crate::courierust_h1::wants_close(&req.headers) {
+                    return self.execute_h1(
+                        url,
+                        &authority,
+                        addr,
+                        None,
+                        proxy.as_ref(),
+                        req,
+                        timeout,
+                    );
+                }
+                return self.execute_h2c_upgrade(
+                    url,
+                    &authority,
+                    addr,
+                    proxy.as_ref(),
+                    req,
+                    priority,
+                    timeout,
+                );
             }
             let raw = self.execute_h2(
                 url,
@@ -920,45 +923,32 @@ impl Client {
         }
     }
 
-    /// Resolve the TLS connector for a scheme, or reject unsupported /
-    /// unconfigured `https`.
-    ///
-    /// Connectors are cached per authority (bounded), so the resumption
-    /// sessions captured on one connection to a host are offered on the
-    /// next fresh connection to the same host — a full TLS handshake is
-    /// paid once per authority, not once per connection. Past the cache
-    /// cap a new connector is created without caching (a defensive bound
-    /// against unbounded growth for a client touching thousands of hosts).
-    fn tls_for_scheme(
-        &self,
-        scheme: &str,
-        authority: &str,
-    ) -> Result<Option<crate::courierust_tls::TlsConnector>> {
+    /// Validate the scheme before DNS. Pooled connections need no connector
+    /// lookup, session-cache lock or copy of the TLS configuration.
+    fn tls_for_scheme(&self, scheme: &str) -> Result<Option<&TlsSettings>> {
         match scheme {
             "http" => Ok(None),
-            "https" => match &self.inner.config.tls {
-                Some(t) => {
-                    let mut cache = crate::lock(&self.inner.tls_connectors);
-                    if cache.len() >= TLS_CONNECTOR_CACHE_MAX && !cache.contains_key(authority) {
-                        return Ok(Some(crate::courierust_tls::TlsConnector::new(
-                            connector_config(t),
-                        )));
-                    }
-                    let connector = cache.entry(authority.to_string()).or_insert_with(|| {
-                        Arc::new(crate::courierust_tls::TlsConnector::new(connector_config(
-                            t,
-                        )))
-                    });
-                    Ok(Some((**connector).clone()))
-                }
-                None => Err(Error::protocol(
-                    "https requires TLS settings (set ClientConfig.tls)",
-                )),
-            },
+            "https" => self.inner.config.tls.as_ref().map(Some).ok_or_else(|| {
+                Error::protocol("https requires TLS settings (set ClientConfig.tls)")
+            }),
             other => Err(Error::protocol(format!(
                 "scheme {other} not supported by the built-in connector"
             ))),
         }
+    }
+
+    /// The caller holds no pool lock. Release the connector lock before
+    /// starting the handshake. Excess authorities use uncached connectors.
+    fn tls_connector(&self, authority: &str, settings: &TlsSettings) -> Arc<TlsConnector> {
+        let mut cache = crate::lock(&self.inner.tls_connectors);
+        if let Some(connector) = cache.get(authority) {
+            return Arc::clone(connector);
+        }
+        let connector = Arc::new(TlsConnector::new(connector_config(settings)));
+        if cache.len() < TLS_CONNECTOR_CACHE_MAX {
+            cache.insert(authority.to_owned(), Arc::clone(&connector));
+        }
+        connector
     }
 
     /// The proxy to use for `url`, if the client is configured with one.
@@ -1030,7 +1020,7 @@ impl Client {
         addr: SocketAddr,
         proxy: Option<&Proxy>,
         authority: &str,
-        tls: Option<&crate::courierust_tls::TlsConnector>,
+        tls: Option<&TlsSettings>,
         hostname: &str,
     ) -> Result<crate::courierust_net::ConnStream> {
         let cfg = &self.inner.config;
@@ -1057,12 +1047,13 @@ impl Client {
             None => crate::courierust_net::connect(&addr, cfg.connect_timeout)?,
         };
         match tls {
-            Some(c) => {
+            Some(settings) => {
                 crate::courierust_net::configure(
                     &stream,
                     cfg.handshake_timeout.or(cfg.read_timeout),
                 )?;
-                crate::courierust_net::ConnStream::tls_client(stream, c, hostname)
+                let connector = self.tls_connector(authority, settings);
+                crate::courierust_net::ConnStream::tls_client(stream, &connector, hostname)
             }
             None => {
                 crate::courierust_net::configure(&stream, cfg.read_timeout)?;
@@ -1080,13 +1071,13 @@ impl Client {
         url: &Url,
         authority: &str,
         addr: SocketAddr,
-        tls: Option<crate::courierust_tls::TlsConnector>,
+        tls: Option<&TlsSettings>,
         proxy: Option<&Proxy>,
         req: Request<Body>,
         timeout: Option<Duration>,
     ) -> Result<Response<Body>> {
         let key = format!("{}://{authority}", url.scheme);
-        let hostname = url.host.clone();
+        let hostname = &url.host;
         let mut reused = false;
         let mut owned = loop {
             let pooled = {
@@ -1109,8 +1100,7 @@ impl Client {
                 }
                 Some(_) => continue,
                 None => {
-                    let stream =
-                        self.open_transport(addr, proxy, authority, tls.as_ref(), &hostname)?;
+                    let stream = self.open_transport(addr, proxy, authority, tls, hostname)?;
                     break H1Connection::from_stream_seeded(stream, &self.inner.config, &[])?;
                 }
             }
@@ -1132,7 +1122,13 @@ impl Client {
             if let Some(d) = deadline {
                 owned.set_read_deadline(Some(d))?;
             }
-            match owned.send(&req, &self.inner.config, host_header, to_proxy) {
+            match owned.send_inner(
+                &req,
+                &self.inner.config,
+                host_header,
+                to_proxy,
+                self.inner.config.accept_encoding,
+            ) {
                 Ok(response) => {
                     if deadline.is_none()
                         || owned
@@ -1148,8 +1144,7 @@ impl Client {
                 {
                     // Retry at most once, only before any response bytes.
                     reused = false;
-                    let stream =
-                        self.open_transport(addr, proxy, authority, tls.as_ref(), &hostname)?;
+                    let stream = self.open_transport(addr, proxy, authority, tls, hostname)?;
                     owned = H1Connection::from_stream_seeded(stream, &self.inner.config, &[])?;
                 }
                 Err(error) => return Err(error),
@@ -1179,19 +1174,7 @@ impl Client {
         req: Request<Body>,
         priority: Priority,
     ) -> Result<crate::courierust_client::h2::H2Response> {
-        let tls = self.tls_for_scheme(&url.scheme, &url.authority())?;
-        let (addr, proxy) = self.route(url)?;
-        let authority = url.authority();
-        self.execute_h2(
-            url,
-            &authority,
-            addr,
-            tls,
-            proxy.as_ref(),
-            req,
-            priority,
-            None,
-        )
+        self.execute_h2_raw(url, req, priority)
     }
 
     // Kept flat for the same reason as `send_h2_cmd`: the retry path
@@ -1203,34 +1186,24 @@ impl Client {
         url: &Url,
         authority: &str,
         addr: SocketAddr,
-        tls: Option<crate::courierust_tls::TlsConnector>,
+        tls: Option<&TlsSettings>,
         proxy: Option<&Proxy>,
         req: Request<Body>,
         priority: Priority,
         timeout: Option<Duration>,
     ) -> Result<crate::courierust_client::h2::H2Response> {
         let body_bytes = req.body.len().unwrap_or(0);
-        let conn = self.get_h2_conn(authority, addr, tls.as_ref(), proxy, &url.host, body_bytes)?;
+        let conn = self.get_h2_conn(authority, addr, tls, proxy, &url.host, body_bytes)?;
         let fields = h2::request_fields(&req, &url.scheme, authority);
         let (tx, rx) = std::sync::mpsc::channel();
         let cmd = build_h2_cmd(fields, req.body, priority, timeout, tx);
         self.send_h2_cmd(
-            conn,
-            authority,
-            addr,
-            tls.as_ref(),
-            proxy,
-            &url.host,
-            cmd,
-            rx,
-            body_bytes,
+            conn, authority, addr, tls, proxy, &url.host, cmd, rx, body_bytes,
         )
     }
 
-    /// Perform a request over a pooled h3 (QUIC) connection. The first
-    /// request for an authority opens a connection (QUIC handshake + TLS);
-    /// subsequent requests multiplex over the pooled connection, so the
-    /// per-request cost drops to a single QUIC round trip.
+    /// Each command carries its own deadline. A timeout override on the
+    /// opening request must not become the pooled driver's default.
     fn execute_h3(
         &self,
         url: &Url,
@@ -1239,29 +1212,54 @@ impl Client {
         req: Request<Body>,
         timeout: Option<Duration>,
     ) -> Result<Response<Body>> {
-        let tls = self
-            .inner
-            .config
-            .tls
-            .as_ref()
-            .ok_or_else(|| Error::protocol("HTTP/3 requires TLS settings"))?;
-        let options = crate::courierust_h3::runtime::ClientRequestOptions {
-            roots: tls.roots.clone(),
-            verify: tls.verify,
-            now: tls.now,
-            max_header_list: self.inner.config.max_header_list,
-            max_body: self.inner.config.max_body,
-            timeout: timeout.or(self.inner.config.read_timeout),
-            stats: self.inner.config.stats.clone(),
+        let interval = timeout
+            .or(self.inner.config.read_timeout)
+            .unwrap_or(Duration::from_secs(60));
+        let deadline = Instant::now()
+            .checked_add(interval)
+            .ok_or_else(|| Error::overflow("HTTP/3 timeout exceeds clock range"))?;
+        // QUIC needs a buffered request. A producer waiting for application
+        // input must never park the driver shared by unrelated streams.
+        let body = req
+            .body
+            .collect_until(self.inner.config.max_body, deadline)
+            .map_err(|e| match e.kind {
+                ErrorKind::Overflow => {
+                    Error::protocol("HTTP/3 request body exceeds configured limit")
+                }
+                _ => e,
+            })?;
+        let req = Request {
+            body: Body::from(body),
+            ..req
         };
-        let conn = self.get_h3_conn(authority, addr, &url.host, &options)?;
+        let mut conn = self.get_h3_conn(authority, addr, &url.host, deadline)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let cmd = H3Cmd::Request {
             request: req,
-            timeout,
+            deadline,
             reply: tx,
         };
-        self.send_h3_cmd(conn, authority, addr, &url.host, options, cmd, rx)
+        if let Err(std::sync::mpsc::SendError(unsent)) = conn.send(cmd) {
+            conn.accepting.store(false, Ordering::Release);
+            conn.release();
+            conn = self.get_h3_conn(authority, addr, &url.host, deadline)?;
+            if conn.send(unsent).is_err() {
+                conn.accepting.store(false, Ordering::Release);
+                conn.release();
+                return Err(Error::canceled("h3 driver is gone"));
+            }
+        }
+        let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        conn.release();
+        result.map_err(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                Error::timeout("HTTP/3 request timed out")
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                Error::canceled("h3 driver closed the channel")
+            }
+        })?
     }
 
     /// Select (or open) a pooled h3 connection for `authority`. Mirrors
@@ -1273,149 +1271,35 @@ impl Client {
         authority: &str,
         addr: SocketAddr,
         hostname: &str,
-        options: &crate::courierust_h3::runtime::ClientRequestOptions,
+        deadline: Instant,
     ) -> Result<H3Conn> {
-        let max_connections = self.inner.config.max_connections_per_host.max(1);
-        loop {
-            let mut open = false;
-            let mut should_wait = false;
-            {
-                let mut pools = crate::lock(&self.inner.h3_pool);
-                let mut pending = crate::lock(&self.inner.pending_h3_opens);
-                let list = pools.entry(authority.to_string()).or_default();
-                list.retain(|c| c.accepting.load(Ordering::Acquire));
-                let least_loaded = list
-                    .iter()
-                    .filter(|c| c.accepting.load(Ordering::Acquire))
-                    .min_by_key(|c| c.reservations())
-                    .cloned();
-                if let Some(conn) = least_loaded {
-                    if conn.reservations() == 0 || list.len() >= max_connections {
-                        conn.reserve();
-                        return Ok(conn);
-                    }
-                }
-                let pending_count = pending.get(authority).copied().unwrap_or(0);
-                if list.len() + pending_count < max_connections {
-                    *pending.entry(authority.to_string()).or_default() += 1;
-                    open = true;
-                } else if pending_count > 0 {
-                    should_wait = true;
-                }
-            }
-            if !open {
-                if should_wait {
-                    let guard = crate::lock(&self.inner.h3_pool);
-                    let (guard, _) = self
-                        .inner
-                        .h3_open_cv
-                        .wait_timeout(guard, Duration::from_millis(200))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    drop(guard);
-                    continue;
-                }
-                break;
-            }
-
-            let opened = (|| -> Result<H3Conn> {
-                let conn = crate::courierust_h3::runtime::start_h3_driver(
-                    addr,
-                    hostname.to_string(),
-                    authority.to_string(),
-                    options.clone(),
-                    self.inner.config.h3_idle_timeout,
-                )?;
-                let mut pools = crate::lock(&self.inner.h3_pool);
-                let mut pending = crate::lock(&self.inner.pending_h3_opens);
-                let list = pools.entry(authority.to_string()).or_default();
-                list.retain(|c| c.accepting.load(Ordering::Acquire));
-                decrement_pending_h3_open(&mut pending, authority);
-                if list.len() < max_connections {
-                    list.push(conn.clone());
-                }
-                self.inner.h3_open_cv.notify_all();
-                Ok(conn)
-            })();
-            match opened {
-                Ok(conn) => {
-                    conn.reserve();
-                    return Ok(conn);
-                }
-                Err(e) => {
-                    let pools = crate::lock(&self.inner.h3_pool);
-                    let mut pending = crate::lock(&self.inner.pending_h3_opens);
-                    decrement_pending_h3_open(&mut pending, authority);
-                    self.inner.h3_open_cv.notify_all();
-                    drop(pools);
-                    return Err(e);
-                }
-            }
-        }
-
-        let mut pools = crate::lock(&self.inner.h3_pool);
-        let list = pools.entry(authority.to_string()).or_default();
-        let conn = list
-            .iter()
-            .filter(|c| c.accepting.load(Ordering::Acquire))
-            .min_by_key(|c| c.reservations())
-            .cloned()
-            .ok_or_else(|| Error::canceled("no accepting h3 connection"))?;
+        let opening = match self.inner.h3_pool.acquire(authority, 0, Some(deadline))? {
+            Slot::Reuse(conn) => return Ok(conn),
+            Slot::Open(opening) => opening,
+        };
+        let cfg = &self.inner.config;
+        let tls = cfg
+            .tls
+            .as_ref()
+            .ok_or_else(|| Error::protocol("HTTP/3 requires TLS settings"))?;
+        let options = crate::courierust_h3::runtime::ClientRequestOptions {
+            roots: &tls.roots,
+            verify: tls.verify,
+            now: tls.now,
+            max_header_list: cfg.max_header_list,
+            max_body: cfg.max_body,
+            stats: cfg.stats.clone(),
+        };
+        let conn = crate::courierust_h3::runtime::start_h3_driver(
+            addr,
+            hostname,
+            authority,
+            options,
+            cfg.h3_idle_timeout,
+        )?;
         conn.reserve();
+        opening.publish(conn.clone());
         Ok(conn)
-    }
-
-    /// Send a driver command, retrying once on a fresh connection if the
-    /// driver is gone, then wait for the reply.
-    //
-    // The `authority`/`addr`/`hostname`/`options` bundle is deliberately
-    // kept flat here (and in `get_h3_conn`) so the retry path can re-open
-    // a fresh connection with exactly the same parameters.
-    #[allow(clippy::too_many_arguments)]
-    fn send_h3_cmd(
-        &self,
-        conn: H3Conn,
-        authority: &str,
-        addr: SocketAddr,
-        hostname: &str,
-        options: crate::courierust_h3::runtime::ClientRequestOptions,
-        cmd: H3Cmd,
-        rx: std::sync::mpsc::Receiver<Result<Response<Body>>>,
-    ) -> Result<Response<Body>> {
-        match conn.send(cmd) {
-            Ok(()) => {
-                let result = rx
-                    .recv()
-                    .map_err(|_| Error::canceled("h3 driver closed the channel"))
-                    .and_then(|result| result);
-                conn.release();
-                result
-            }
-            Err(std::sync::mpsc::SendError(cmd)) => {
-                conn.accepting.store(false, Ordering::Release);
-                conn.release();
-                let fresh = self.get_h3_conn(authority, addr, hostname, &options)?;
-                let (tx2, rx2) = std::sync::mpsc::channel();
-                let cmd2 = match cmd {
-                    H3Cmd::Request {
-                        request, timeout, ..
-                    } => H3Cmd::Request {
-                        request,
-                        timeout,
-                        reply: tx2,
-                    },
-                    H3Cmd::Shutdown => H3Cmd::Shutdown,
-                };
-                let result = match fresh.send(cmd2) {
-                    Ok(()) => rx2
-                        .recv()
-                        .map_err(|_| Error::canceled("h3 driver is gone"))
-                        .and_then(|result| result),
-                    Err(_) => Err(Error::canceled("h3 driver is gone")),
-                };
-                fresh.release();
-                result
-            }
-        }
     }
 
     /// Perform a request over an h2 connection established with the RFC
@@ -1423,56 +1307,37 @@ impl Client {
     /// pooled, already-upgraded connection is reused when available;
     /// otherwise a fresh socket is upgraded. If the server declines the
     /// upgrade, its HTTP/1.1 connection uses the regular keep-alive pool.
+    #[allow(clippy::too_many_arguments)]
     fn execute_h2c_upgrade(
         &self,
         url: &Url,
         authority: &str,
         addr: SocketAddr,
+        proxy: Option<&Proxy>,
         req: Request<Body>,
+        priority: Priority,
         timeout: Option<Duration>,
     ) -> Result<Response<Body>> {
-        let req_method = req.method.clone();
         let body_bytes = req.body.len().unwrap_or(0);
-        let pooled = {
-            let mut pools = crate::lock(&self.inner.h2_pool);
-            pools.get_mut(authority).and_then(|list| {
-                list.retain(|c| c.accepting.load(Ordering::Acquire));
-                let max_connections = self.inner.config.max_connections_per_host.max(1);
-                let idle = list
-                    .iter()
-                    .filter(|c| c.accepting.load(Ordering::Acquire))
-                    .find(|c| c.is_idle())
-                    .cloned();
-                let conn = idle.or_else(|| {
-                    list.iter()
-                        .filter(|c| c.accepting.load(Ordering::Acquire))
-                        .min_by_key(|c| c.load())
-                        .cloned()
-                })?;
-                if conn.is_idle() || list.len() >= max_connections {
-                    conn.reserve(body_bytes);
-                    Some(conn)
-                } else {
-                    None
-                }
-            })
+        let opening = match self.inner.h2_pool.acquire(authority, body_bytes, None)? {
+            Slot::Open(opening) => opening,
+            Slot::Reuse(conn) => {
+                let fields = h2::request_fields(&req, &url.scheme, authority);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let cmd = build_h2_cmd(fields, req.body, priority, timeout, tx);
+                return self
+                    .send_h2_cmd(
+                        conn, authority, addr, None, proxy, &url.host, cmd, rx, body_bytes,
+                    )
+                    .map(|raw| Response {
+                        status: raw.head.status,
+                        version: raw.head.version,
+                        headers: raw.head.headers,
+                        body: raw.body,
+                        trailers: None,
+                    });
+            }
         };
-        if let Some(conn) = pooled {
-            let fields = h2::request_fields(&req, &url.scheme, authority);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let cmd = build_h2_cmd(fields, req.body, Priority::default(), timeout, tx);
-            return self
-                .send_h2_cmd(
-                    conn, authority, addr, None, None, &url.host, cmd, rx, body_bytes,
-                )
-                .map(|raw| Response {
-                    status: raw.head.status,
-                    version: raw.head.version,
-                    headers: raw.head.headers,
-                    body: raw.body,
-                    trailers: None,
-                });
-        }
 
         let fallback_key = format!("{}://{authority}", url.scheme);
         let has_fallback = {
@@ -1481,55 +1346,35 @@ impl Client {
                 .is_some_and(|entry| entry.iter().any(|(peer, _)| *peer == addr))
         };
         if has_fallback {
-            return self.execute_h1(url, authority, addr, None, None, req, timeout);
+            drop(opening);
+            return self.execute_h1(url, authority, addr, None, proxy, req, timeout);
         }
 
-        let stream = crate::courierust_net::connect(&addr, self.inner.config.connect_timeout)?;
-        crate::courierust_net::configure(&stream, self.inner.config.read_timeout)?;
-        let settings_b64 = h2::upgrade_settings_b64(&self.inner.config);
-        let wire = h2::build_upgrade_request(
-            &req,
-            authority,
-            &settings_b64,
-            self.inner.config.user_agent.as_deref(),
-        )?;
-        match h2::h2c_upgrade_handshake(&stream, &wire)? {
-            h2::UpgradeOutcome::Upgraded(seed) => {
-                let cs = crate::courierust_net::ConnStream::plain(stream);
-                let (tx, rx) = std::sync::mpsc::channel();
-                let conn = h2::start_upgraded(cs, &self.inner.config, seed, tx)?;
-                conn.reserve(body_bytes);
-                {
-                    let mut pools = crate::lock(&self.inner.h2_pool);
-                    let list = pools.entry(authority.to_string()).or_default();
-                    list.retain(|c| c.accepting.load(Ordering::Acquire));
-                    if list.len() < self.inner.config.max_connections_per_host.max(1) {
-                        list.push(conn.clone());
-                    }
-                }
-                let raw = rx
-                    .recv()
-                    .map_err(|_| Error::canceled("h2 driver closed the channel"))
-                    .and_then(|result| result);
-                conn.release(body_bytes);
-                let raw = raw?;
-                Ok(Response {
-                    status: raw.head.status,
-                    version: raw.head.version,
-                    headers: raw.head.headers,
-                    body: raw.body,
-                    trailers: None,
-                })
-            }
-            h2::UpgradeOutcome::Declined(head, leftover) => {
-                let cs = crate::courierust_net::ConnStream::plain(stream);
-                let mut owned =
-                    H1Connection::from_stream_seeded(cs, &self.inner.config, &leftover)?;
-                let resp = owned.finish_response(&self.inner.config, &req_method, head)?;
-                self.pool_h1(fallback_key, addr, owned);
-                Ok(resp)
-            }
+        let cfg = &self.inner.config;
+        let stream = self.open_transport(addr, proxy, authority, None, &url.host)?;
+        let mut owned = H1Connection::from_stream_seeded(stream, cfg, &[])?;
+        let deadline = timeout.filter(|d| Some(*d) != cfg.read_timeout);
+        if let Some(interval) = deadline {
+            owned.set_read_deadline(Some(interval))?;
         }
+        let head = owned.request_upgrade(&req, cfg, authority)?;
+        if head.status != StatusCode::SWITCHING_PROTOCOLS {
+            drop(opening);
+            let resp = owned.finish_response(cfg, &req.method, head)?;
+            if deadline.is_none() || owned.set_read_deadline(cfg.read_timeout).is_ok() {
+                self.pool_h1(fallback_key, addr, owned);
+            }
+            return Ok(resp);
+        }
+        drop(req);
+        let (stream, seed) = owned.into_upgraded()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conn = h2::start_upgraded(stream, cfg, seed, tx, timeout)?;
+        opening.publish(conn);
+        let raw = rx
+            .recv()
+            .map_err(|_| Error::canceled("h2 driver closed the channel"))??;
+        Ok(raw.head.with_body(raw.body))
     }
 
     /// Send a driver command, retrying once on a fresh connection if the
@@ -1543,147 +1388,58 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     fn send_h2_cmd(
         &self,
-        conn: H2Conn,
+        mut conn: H2Conn,
         authority: &str,
         addr: SocketAddr,
-        tls: Option<&crate::courierust_tls::TlsConnector>,
+        tls: Option<&TlsSettings>,
         proxy: Option<&Proxy>,
         hostname: &str,
         cmd: H2Cmd,
         rx: std::sync::mpsc::Receiver<Result<crate::courierust_client::h2::H2Response>>,
         body_bytes: usize,
     ) -> Result<crate::courierust_client::h2::H2Response> {
-        match conn.send(cmd) {
-            Ok(()) => {
-                let started = Instant::now();
-                let result = rx
-                    .recv()
-                    .map_err(|_| Error::canceled("h2 driver closed the channel"))
-                    .and_then(|result| result);
-                conn.note_service_us(started.elapsed().as_micros() as u64);
-                conn.release(body_bytes);
-                result
-            }
-            Err(std::sync::mpsc::SendError(cmd)) => {
+        let mut started = Instant::now();
+        if let Err(std::sync::mpsc::SendError(unsent)) = conn.send(cmd) {
+            conn.accepting.store(false, Ordering::Release);
+            conn.release(body_bytes);
+            conn = self.get_h2_conn(authority, addr, tls, proxy, hostname, body_bytes)?;
+            started = Instant::now();
+            // A failed send returns the whole command, including the original
+            // reply channel. The first driver never observed this request.
+            if conn.send(unsent).is_err() {
                 conn.accepting.store(false, Ordering::Release);
                 conn.release(body_bytes);
-                let fresh = self.get_h2_conn(authority, addr, tls, proxy, hostname, body_bytes)?;
-                let (tx2, rx2) = std::sync::mpsc::channel();
-                let cmd2 = retarget_reply(cmd, tx2);
-                let started = Instant::now();
-                let result = match fresh.send(cmd2) {
-                    Ok(()) => rx2
-                        .recv()
-                        .map_err(|_| Error::canceled("h2 driver closed the channel"))
-                        .and_then(|result| result),
-                    Err(_) => Err(Error::canceled("h2 driver is gone")),
-                };
-                fresh.note_service_us(started.elapsed().as_micros() as u64);
-                fresh.release(body_bytes);
-                result
+                return Err(Error::canceled("h2 driver is gone"));
             }
         }
+        let result = rx.recv();
+        conn.note_service_us(started.elapsed().as_micros() as u64);
+        conn.release_body(body_bytes);
+        result.map_err(|_| Error::canceled("h2 driver closed the channel"))?
     }
 
     fn get_h2_conn(
         &self,
         authority: &str,
         addr: SocketAddr,
-        tls: Option<&crate::courierust_tls::TlsConnector>,
+        tls: Option<&TlsSettings>,
         proxy: Option<&Proxy>,
         hostname: &str,
         body_bytes: usize,
     ) -> Result<H2Conn> {
-        let max_connections = self.inner.config.max_connections_per_host.max(1);
-        loop {
-            let mut open = false;
-            let mut should_wait = false;
-            {
-                let mut pools = crate::lock(&self.inner.h2_pool);
-                let mut pending = crate::lock(&self.inner.pending_h2_opens);
-                let list = pools.entry(authority.to_string()).or_default();
-                list.retain(|c| c.accepting.load(Ordering::Acquire));
-                if let Some(conn) = list
-                    .iter()
-                    .filter(|c| c.accepting.load(Ordering::Acquire))
-                    .find(|c| c.is_idle())
-                    .cloned()
-                {
-                    conn.reserve(body_bytes);
-                    return Ok(conn);
-                }
-                let least_loaded = list
-                    .iter()
-                    .filter(|c| c.accepting.load(Ordering::Acquire))
-                    .min_by_key(|c| c.load())
-                    .cloned();
-                if let Some(conn) = least_loaded {
-                    if list.len() >= max_connections {
-                        conn.reserve(body_bytes);
-                        return Ok(conn);
-                    }
-                }
-
-                let pending_count = pending.get(authority).copied().unwrap_or(0);
-                if list.len() + pending_count < max_connections {
-                    *pending.entry(authority.to_string()).or_default() += 1;
-                    open = true;
-                } else if pending_count > 0 {
-                    should_wait = true;
-                }
-            }
-            if !open {
-                if should_wait {
-                    let guard = crate::lock(&self.inner.h2_pool);
-                    let (guard, _) = self
-                        .inner
-                        .h2_open_cv
-                        .wait_timeout(guard, Duration::from_millis(200))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    drop(guard);
-                    continue;
-                }
-                break;
-            }
-
-            let opened = (|| -> Result<H2Conn> {
-                let stream = self.open_h2_stream(addr, proxy, authority, tls, hostname)?;
-                let conn = h2::start(stream, &self.inner.config)?;
-                let mut pools = crate::lock(&self.inner.h2_pool);
-                let mut pending = crate::lock(&self.inner.pending_h2_opens);
-                let list = pools.entry(authority.to_string()).or_default();
-                list.retain(|c| c.accepting.load(Ordering::Acquire));
-                decrement_pending_h2_open(&mut pending, authority);
-                if list.len() < max_connections {
-                    list.push(conn.clone());
-                }
-                self.inner.h2_open_cv.notify_all();
-                Ok(conn)
-            })();
-            match opened {
-                Ok(conn) => {
-                    conn.reserve(body_bytes);
-                    return Ok(conn);
-                }
-                Err(e) => {
-                    let pools = crate::lock(&self.inner.h2_pool);
-                    let mut pending = crate::lock(&self.inner.pending_h2_opens);
-                    decrement_pending_h2_open(&mut pending, authority);
-                    self.inner.h2_open_cv.notify_all();
-                    drop(pools);
-                    return Err(e);
-                }
-            }
-        }
-        let mut pools = crate::lock(&self.inner.h2_pool);
-        let list = pools.entry(authority.to_string()).or_default();
-        let conn = list
-            .iter()
-            .filter(|c| c.accepting.load(Ordering::Acquire))
-            .min_by_key(|c| c.load())
-            .cloned()
-            .ok_or_else(|| Error::canceled("no accepting h2 connection"))?;
+        let pool = if tls.is_some() {
+            &self.inner.h2_tls_pool
+        } else {
+            &self.inner.h2_pool
+        };
+        let opening = match pool.acquire(authority, body_bytes, None)? {
+            Slot::Reuse(conn) => return Ok(conn),
+            Slot::Open(opening) => opening,
+        };
+        let stream = self.open_h2_stream(addr, proxy, authority, tls, hostname)?;
+        let conn = h2::start(stream, &self.inner.config)?;
         conn.reserve(body_bytes);
+        opening.publish(conn.clone());
         Ok(conn)
     }
 
@@ -1694,7 +1450,7 @@ impl Client {
         addr: SocketAddr,
         proxy: Option<&Proxy>,
         authority: &str,
-        tls: Option<&crate::courierust_tls::TlsConnector>,
+        tls: Option<&TlsSettings>,
         hostname: &str,
     ) -> Result<crate::courierust_net::ConnStream> {
         let conn = self.open_transport(addr, proxy, authority, tls, hostname)?;
@@ -1720,32 +1476,6 @@ impl Client {
             }
             None => Ok(conn),
         }
-    }
-}
-
-fn decrement_pending_h2_open(pending: &mut HashMap<String, usize>, authority: &str) {
-    let remove = match pending.get_mut(authority) {
-        Some(count) => {
-            *count = count.saturating_sub(1);
-            *count == 0
-        }
-        None => false,
-    };
-    if remove {
-        pending.remove(authority);
-    }
-}
-
-fn decrement_pending_h3_open(pending: &mut HashMap<String, usize>, authority: &str) {
-    let remove = match pending.get_mut(authority) {
-        Some(count) => {
-            *count = count.saturating_sub(1);
-            *count == 0
-        }
-        None => false,
-    };
-    if remove {
-        pending.remove(authority);
     }
 }
 
@@ -1792,45 +1522,6 @@ fn build_h2_cmd(
     }
 }
 
-/// Rebuild a driver command with a fresh reply channel (used when
-/// retrying on a new connection).
-fn retarget_reply(
-    cmd: H2Cmd,
-    reply: std::sync::mpsc::Sender<Result<crate::courierust_client::h2::H2Response>>,
-) -> H2Cmd {
-    match cmd {
-        H2Cmd::Request {
-            fields,
-            body,
-            end_stream,
-            priority,
-            timeout,
-            ..
-        } => H2Cmd::Request {
-            fields,
-            body,
-            end_stream,
-            priority,
-            timeout,
-            reply,
-        },
-        H2Cmd::RequestStream {
-            fields,
-            body,
-            priority,
-            timeout,
-            ..
-        } => H2Cmd::RequestStream {
-            fields,
-            body,
-            priority,
-            timeout,
-            reply,
-        },
-        H2Cmd::Shutdown => H2Cmd::Shutdown,
-    }
-}
-
 fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
@@ -1838,22 +1529,14 @@ fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr> {
     let mut addrs = (host, port)
         .to_socket_addrs()
         .map_err(|e| Error::io(format!("resolve {host}: {e}")))?;
-    let mut first_v4 = None;
-    for a in addrs.by_ref() {
-        if a.is_ipv4() {
-            first_v4 = Some(a);
-            break;
-        }
-    }
-    if let Some(a) = first_v4 {
-        return Ok(a);
-    }
-    let _ = addrs;
-    let mut it = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| Error::io(format!("resolve {host}: {e}")))?;
-    it.next()
-        .ok_or_else(|| Error::io(format!("no address for {host}")))
+    let first = addrs
+        .next()
+        .ok_or_else(|| Error::io(format!("no address for {host}")))?;
+    Ok(if first.is_ipv4() {
+        first
+    } else {
+        addrs.find(SocketAddr::is_ipv4).unwrap_or(first)
+    })
 }
 
 /// What kind of proxy [`ClientConfig::proxy`] names.
@@ -2465,6 +2148,41 @@ mod tests {
     use crate::courierust_tls::testdata;
 
     #[test]
+    fn repeated_content_encodings_are_decoded_in_reverse_wire_order() {
+        use crate::courierust_deflate::{deflate, gzip};
+        let original = b"decoded payload";
+        let wire = deflate(&gzip(original));
+        let mut response = Response::ok().with_body(Body::from(wire));
+        for value in ["X-GZip, identity", "DEFLATE"] {
+            response.headers.append(
+                HeaderName::from_lowercase("content-encoding"),
+                HeaderValue::from_static(value),
+            );
+        }
+        Client::new()
+            .decode_content_encoding(&mut response)
+            .unwrap();
+        assert_eq!(response.body.as_bytes(), Some(original.as_slice()));
+        assert!(!response.headers.contains_key("content-encoding"));
+    }
+
+    #[test]
+    fn unsupported_inner_coding_preserves_outer_encoding_and_wire_bytes() {
+        let mut response = Response::ok().with_body(Body::from("opaque"));
+        for value in ["br", "gzip"] {
+            response.headers.append(
+                HeaderName::from_lowercase("content-encoding"),
+                HeaderValue::from_static(value),
+            );
+        }
+        Client::new()
+            .decode_content_encoding(&mut response)
+            .unwrap();
+        assert_eq!(response.body.as_bytes(), Some(b"opaque".as_slice()));
+        assert_eq!(response.headers.get_all("content-encoding").count(), 2);
+    }
+
+    #[test]
     fn failed_h1_connects_do_not_leave_empty_authority_entries() {
         let client = Client::with_config(ClientConfig {
             connect_timeout: Some(Duration::ZERO),
@@ -2606,6 +2324,28 @@ mod tests {
         let response = client.post(&format!("http://{addr}/two"), "body").unwrap();
         assert_eq!(response.body.as_bytes(), Some(&b"second"[..]));
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn connector_lookup_is_lazy_and_scoped_to_the_authority() {
+        let client = Client::with_tls_roots(testdata::root_store());
+        let settings = client.tls_for_scheme("https").unwrap().unwrap();
+        assert!(crate::lock(&client.inner.tls_connectors).is_empty());
+        let first = client.tls_connector("localhost:443", settings);
+        assert!(Arc::ptr_eq(
+            &first,
+            &client.tls_connector("localhost:443", settings)
+        ));
+        let second = client.tls_connector("localhost:8443", settings);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(core::ptr::eq(
+            first.config().roots.roots(),
+            second.config().roots.roots()
+        ));
+        assert!(core::ptr::eq(
+            first.config().roots.roots(),
+            settings.roots.roots()
+        ));
     }
 
     /// TLS session resumption, wired through the public client: the first

@@ -39,7 +39,7 @@ use crate::courierust_http::response::Response;
 use crate::courierust_net::stats::Stats;
 use crate::courierust_pool::{Permit, PermitPool, ThreadPool};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// Server-side TLS settings. When set, the server speaks HTTPS on its
@@ -48,8 +48,8 @@ use std::time::Duration;
 pub struct TlsSettings {
     /// The server's certificate chain and private key.
     pub identity: crate::courierust_tls::Identity,
-    /// ALPN protocols offered (the first client match wins; `h2` selects
-    /// HTTP/2, anything else falls back to HTTP/1.1).
+    /// ALPN protocols offered. `h3` is reserved for QUIC. On TCP, `h2`
+    /// selects HTTP/2 when enabled, otherwise the server uses HTTP/1.1.
     pub alpn: Vec<Vec<u8>>,
     /// Lowest TLS version the server will negotiate.
     pub min_version: crate::courierust_tls::TlsVersion,
@@ -167,8 +167,7 @@ pub struct ServerConfig {
     /// and the self-pipe (a worker or the accept thread queuing a control
     /// message) both interrupt the poll immediately, so this value only
     /// bounds the wait when *nothing* is happening — it is not in the
-    /// request-latency path. Larger values cut idle wakeups; 0 falls back
-    /// to the 50 ms default.
+    /// request-latency path. Defaults to 50 ms and is clamped to 1..=1000.
     pub event_poll_timeout_ms: u64,
     /// Per-listener connection limit. TCP sockets count from admission
     /// through queueing, processing and upgrades, including TLS and HTTP/2.
@@ -428,14 +427,17 @@ impl Server {
                 message,
             ));
         }
-        let threads = if config.threads == 0 {
-            recommended_workers()
-        } else {
-            config.threads
-        };
+        let threads = worker_count(config.threads);
+        let pool = ThreadPool::with_size(threads).or_else(|error| {
+            if threads > 2 {
+                ThreadPool::with_size(2)
+            } else {
+                Err(error)
+            }
+        })?;
         Ok(Self {
             listener,
-            pool: pool_for(threads),
+            pool: Arc::new(pool),
             config,
             h3_socket,
         })
@@ -478,29 +480,12 @@ impl Server {
         stop: ServerStop,
     ) -> std::io::Result<()> {
         let handler = Arc::new(handler);
-        let config = self.config;
+        let mut config = self.config;
         let pool = self.pool;
         let h3_socket = self.h3_socket;
         let setup: std::io::Result<Option<_>> = (|| {
             if !config.http3 {
                 return Ok(None);
-            }
-            let tls = config.tls.as_ref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "ServerConfig.http3 requires a TLS identity",
-                )
-            })?;
-            if tls.client_auth.is_some() {
-                // QUIC has its own handshake driver, and it does not
-                // implement client authentication: refuse at startup
-                // rather than serve QUIC connections that bypass the
-                // policy the operator asked for.
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "ServerConfig.http3 cannot enforce client authentication \
-                     (mTLS is implemented for TLS 1.3 over TCP)",
-                ));
             }
             let socket = h3_socket.ok_or_else(|| {
                 std::io::Error::new(
@@ -511,31 +496,50 @@ impl Server {
             Ok(Some(
                 crate::courierust_h3::runtime::spawn_server_with_socket(
                     socket,
-                    tls,
                     handler.clone(),
                     config.clone(),
+                    stop.clone(),
                 )?,
             ))
         })();
         if let Some(ready) = ready {
-            // Propagate a setup failure (e.g. an un-bindable HTTP/3 UDP
-            // port) so a background caller never waits forever.
+            // Report HTTP/3 initialization errors before returning a handle.
             let _ = ready.send(match &setup {
                 Ok(_) => Ok(()),
                 Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
             });
         }
-        let _http3 = setup?;
-        if config.event_driven {
-            return event::serve_event(self.listener, handler, config, pool, stop);
+        let mut http3 = setup?;
+        if let Some(tls) = &mut config.tls {
+            // The UDP reactor owns its own ALPN list. Never negotiate h3 on TCP.
+            tls.alpn.retain(|p| p != b"h3");
         }
+        if config.event_driven {
+            event::serve_event(self.listener, handler, config, pool, stop)?;
+        } else {
+            Self::serve_blocking(self.listener, handler, config, pool, stop)?;
+        }
+        if let Some(reactor) = &mut http3 {
+            reactor.shutdown()?;
+        }
+        Ok(())
+    }
+
+    fn serve_blocking<H: Handler>(
+        listener: TcpListener,
+        handler: Arc<H>,
+        config: ServerConfig,
+        pool: Arc<ThreadPool>,
+        stop: ServerStop,
+    ) -> std::io::Result<()> {
         let admission = Admission::new(&config);
         let config = Arc::new(config);
-        // A stop request has to reach a thread parked in `accept`: the
-        // handle keeps a second reference to the listener and connects to
-        // it, which makes the blocked accept return one throwaway socket.
-        stop.install_listener(self.listener.try_clone()?);
-        for stream in self.listener.incoming() {
+        // Connect to this address on shutdown to interrupt a blocking accept.
+        stop.install_listener(listener.local_addr()?);
+        if stop.is_requested() {
+            return Ok(());
+        }
+        for stream in listener.incoming() {
             if stop.is_requested() {
                 break;
             }
@@ -549,7 +553,7 @@ impl Server {
                     pool.spawn(move || {
                         let _permit = permit;
                         // TLS handshakes (blocking) also run on the pool.
-                        let _ = serve_connection(stream, h.as_ref(), &c);
+                        let _ = serve_tcp(stream, h.as_ref(), &c);
                     });
                 }
                 Err(_) => continue,
@@ -558,11 +562,9 @@ impl Server {
         Ok(())
     }
 
-    /// Serve in the background. The returned handle is only produced once
-    /// the server is actually listening: the TCP listener is bound eagerly
-    /// in `bind_with_config`, and an HTTP/3 server's UDP socket is bound
-    /// in the server thread before this returns — so callers may connect
-    /// to `local_addr()` immediately without racing the reactor.
+    /// Serve in the background. Binding reserves both the TCP listener and,
+    /// when HTTP/3 is enabled, the UDP socket. HTTP/3 worker and reactor
+    /// startup errors are reported before this method returns a handle.
     ///
     /// [`ServerHandle::stop`] shuts the server down; [`ServerHandle::join`]
     /// waits for it. A server is never stopped by dropping the handle, so a
@@ -579,27 +581,20 @@ impl Server {
                 let res = self.serve_inner(handler, Some(&ready_tx), thread_stop);
                 let _ = tx.send(res);
             })?;
-        ready_rx.recv().unwrap_or(Ok(()))?;
+        ready_rx
+            .recv()
+            .map_err(|_| std::io::Error::other("server stopped during startup"))??;
         Ok(ServerHandle { done: rx, stop })
     }
 }
 
-fn recommended_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
-        .unwrap_or(4)
-}
-
-/// The worker pool a server starts with.
-///
-/// `ThreadPool::with_size` fails only when the OS refuses the thread, and
-/// a server that cannot spawn its pool cannot serve at all: fall back to
-/// the smallest pool that still makes progress instead of panicking in a
-/// constructor that is called before anything is listening.
-fn pool_for(threads: usize) -> Arc<ThreadPool> {
-    Arc::new(
-        ThreadPool::with_size(threads).unwrap_or_else(|_| ThreadPool::with_size(2).expect("pool")),
-    )
+pub(crate) fn worker_count(configured: usize) -> usize {
+    match configured {
+        0 => std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4),
+        n => n,
+    }
 }
 
 /// Why a configuration cannot serve TLS at all.
@@ -666,87 +661,80 @@ impl Drop for ConnectionPermit {
 
 /// A stop signal for a running server.
 ///
-/// Cloning shares one signal. It is separate from [`ServerHandle`] because
-/// the two paths that have to observe it — the event reactor and the
-/// blocking accept loop — live below the handle, and a caller that runs its
-/// own accept thread (`serve_with_stop`) needs the same type.
-#[derive(Clone)]
+/// Clones share a signal for the TCP accept loop, the HTTP/1 event loop
+/// and the HTTP/3 UDP reactor. It also works with [`Server::serve_with_stop`].
+#[derive(Clone, Default)]
 pub struct ServerStop {
-    requested: Arc<std::sync::atomic::AtomicBool>,
-    /// The reactor's self-pipe writer; nudged so a parked poll returns.
-    reactor_wake: Arc<std::sync::Mutex<Option<TcpStream>>>,
-    /// A second reference to the listening socket, used to wake a thread
-    /// blocked in `accept` (the blocking path has no poller to wake).
-    listener: Arc<std::sync::Mutex<Option<TcpListener>>>,
+    inner: Arc<StopState>,
+}
+
+#[derive(Default)]
+struct StopState {
+    requested: std::sync::atomic::AtomicBool,
+    wake: Mutex<WakeTargets>,
+}
+
+#[derive(Default)]
+struct WakeTargets {
+    event: Weak<TcpStream>,
+    http3: Weak<TcpStream>,
+    // The stop signal can outlive the server without retaining an OS handle.
+    listener: Option<SocketAddr>,
 }
 
 impl ServerStop {
     /// A fresh, unrequested signal.
     pub fn new() -> Self {
-        Self {
-            requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            reactor_wake: Arc::new(std::sync::Mutex::new(None)),
-            listener: Arc::new(std::sync::Mutex::new(None)),
-        }
+        Self::default()
     }
 
     /// Request a shutdown. Idempotent.
     pub fn request(&self) {
-        if !self
+        if self
+            .inner
             .requested
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            self.wake();
+            return;
+        }
+        let targets = std::mem::take(&mut *crate::lock(&self.inner.wake));
+        for writer in [targets.event, targets.http3] {
+            if let Some(writer) = writer.upgrade() {
+                crate::courierust_net::wake::wake_nudge(&writer);
+            }
+        }
+        if let Some(mut addr) = targets.listener {
+            if addr.ip().is_unspecified() {
+                addr.set_ip(if addr.is_ipv4() {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                });
+            }
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
         }
     }
 
     /// Whether a shutdown has been requested.
     pub fn is_requested(&self) -> bool {
-        self.requested.load(std::sync::atomic::Ordering::Relaxed)
+        self.inner
+            .requested
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Wake whatever the server is parked on: the reactor's poll, or a
-    /// blocking `accept`.
-    fn wake(&self) {
-        if let Ok(guard) = self.reactor_wake.lock() {
-            if let Some(writer) = guard.as_ref() {
-                event::wake_nudge(writer);
-            }
-        }
-        if let Ok(guard) = self.listener.lock() {
-            if let Some(listener) = guard.as_ref() {
-                if let Ok(addr) = listener.local_addr() {
-                    let target = match addr.ip() {
-                        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
-                            SocketAddr::from(([127, 0, 0, 1], addr.port()))
-                        }
-                        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
-                            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
-                        }
-                        _ => addr,
-                    };
-                    let _ = TcpStream::connect_timeout(&target, Duration::from_millis(200));
-                }
-            }
-        }
+    pub(crate) fn install_reactor_wake(&self, writer: &Arc<TcpStream>) {
+        crate::lock(&self.inner.wake).event = Arc::downgrade(writer);
     }
 
-    pub(crate) fn install_reactor_wake(&self, writer: TcpStream) {
-        if let Ok(mut guard) = self.reactor_wake.lock() {
-            *guard = Some(writer);
-        }
+    pub(crate) fn install_http3_wake(&self, writer: &Arc<TcpStream>) {
+        crate::lock(&self.inner.wake).http3 = Arc::downgrade(writer);
     }
 
-    pub(crate) fn install_listener(&self, listener: TcpListener) {
-        if let Ok(mut guard) = self.listener.lock() {
-            *guard = Some(listener);
+    fn install_listener(&self, addr: SocketAddr) {
+        let mut targets = crate::lock(&self.inner.wake);
+        if !self.is_requested() {
+            targets.listener = Some(addr);
         }
-    }
-}
-
-impl Default for ServerStop {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -772,9 +760,12 @@ impl ServerHandle {
         self.stop.clone()
     }
 
-    /// Wait for the server to stop.
+    /// Wait for the server to release its listeners, including the HTTP/3
+    /// socket. A synchronous HTTP/3 handler already running can finish later.
     pub fn join(self) -> std::io::Result<()> {
-        self.done.recv().unwrap_or(Ok(()))
+        self.done
+            .recv()
+            .map_err(|_| std::io::Error::other("server thread panicked"))?
     }
 }
 
@@ -825,12 +816,21 @@ pub fn serve_connection(
              serve_connection drives TCP only",
         ));
     }
+    serve_tcp(stream, handler, config)
+}
+
+/// A `Server` has already validated the identity and started any QUIC
+/// reactor. The standalone entry point checks those preconditions above.
+fn serve_tcp(stream: TcpStream, handler: &dyn Handler, config: &ServerConfig) -> crate::Result<()> {
     // A TLS handshake runs under `handshake_timeout` (short) so a
     // client that connects and then stalls mid-handshake releases its
     // pool worker instead of holding it for the full application read
     // timeout. The application timeout is restored before serving.
     if config.tls.is_some() {
-        crate::courierust_net::configure(&stream, config.handshake_timeout)?;
+        crate::courierust_net::configure(
+            &stream,
+            config.handshake_timeout.or(config.read_timeout),
+        )?;
     } else {
         crate::courierust_net::configure(&stream, config.read_timeout)?;
     }

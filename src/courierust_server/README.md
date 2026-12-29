@@ -1,146 +1,70 @@
 # courierust_server
 
-The HTTP server, and the home of the event-driven scheduler. By default, idle / partial / slow connections park on a readiness poller and consume **zero workers**; ready ones are dispatched to event workers in batches. TLS and HTTP/2 connections run on the blocking work-stealing pool. `ServerConfig::event_driven` defaults to `true`.
+`Server` serves HTTP/1.1 and HTTP/2 over TCP. Enabling HTTP/3 adds a QUIC endpoint on the same numeric port over UDP. Both transports call the same `Handler`. Implement `handle_connected` to read the peer address and the `secure` flag. Its default implementation delegates to `handle`.
 
-## The architecture
+## Binding and shutdown
 
-```mermaid
-flowchart LR
-    A[accept Threads] --> B[Event loop<br/>poller + Classification]
-    B --> C[event worker<br/>By batch]
+`Server::bind_with_config` reserves the configured sockets. With HTTP/3 and port `0`, the server chooses a UDP port first and retries up to 16 times to find a port available on both transports. `Server::from_listener` adopts an existing TCP listener and must use that exact port for UDP. `serve_connection` accepts a single TCP stream and rejects `http3 = true` because it has no UDP listener.
 
-    B -->|TLS / h2| D[Blocking pool]
-    C -->|h1| E[h1]
-```
+`serve_background` starts the server and reports HTTP/3 configuration and startup errors. Dropping the returned handle leaves the server running. Call `stop()` to wake the accept loop and the enabled reactors, then `join()` to wait for the listeners to be released. When running `serve_with_stop` on an application thread, retain a clone of `ServerStop` and call `request()` on it. Repeated requests are safe, including a request made before the accept loop starts.
 
-- **Accept thread** only accepts — it never reads, peeks, sleeps, or classifies, so a slow client can never stall the accept path.
-- **Event loop** parks plain-HTTP connections on Winsock `WSAPoll` or POSIX `poll`. It consumes matching fragments of the HTTP/2 preface and stores only their length. This lets an incomplete preface expire under `idle_timeout` without repeated wakeups. If the bytes turn out to start an HTTP/1 method such as `POST`, the parser receives the original prefix exactly once.
-- **Event workers** run an incremental request parser that resumes where it left off, so a partial request is parked again, not held.
-- **TLS and HTTP/2** go to the blocking pool, bounded by `handshake_timeout` / `h2_idle_timeout` / worker count.
+Shutdown can interrupt responses. A blocking TCP connection or synchronous TCP handler can delay `join()`. The HTTP/3 reactor discards queued work and late results. A worker already executing a handler or collecting its response body can finish after `join()` returns. Applications should bound those operations.
 
-The whole thing is held together by a **self-pipe** — a loopback socket pair whose read end is registered in the poller, so a queued control message interrupts a blocking poll *the instant* it's queued. Poll timeout never sits in the request-latency path. The full story, with the 5 ms P99 spike that motivated it, is in `blogs/03-self-pipe-event-scheduler.md`.
+## Scheduling and limits
 
-## The close-ordering invariant (why one connection ending cannot park the rest)
+| Transport | Scheduling |
+|---|---|
+| Cleartext HTTP/1.1 | With `event_driven = true` (default), the reactor dispatches up to 16 ready IDs per batch. Partial requests, idle connections and response bodies waiting for a chunk return to the poller. |
+| TLS and HTTP/2 | A blocking worker drives each connection. HTTP/2 multiplexes streams on that worker. A synchronous handler can delay other streams on the connection. |
+| HTTP/3 | A UDP reactor routes datagrams by connection ID. A separate pool handles complete requests in round-robin order across connections. The reactor admits up to twice the worker count in outstanding tasks. |
 
-A closed descriptor sitting in a wait set is not a harmless stale entry: POSIX `poll` reports `POLLNVAL` for that one entry, but Winsock's `select` fails the **whole** wait with `WSAENOTSOCK`. So:
+`event_driven = false` assigns each TCP connection a blocking worker. Both modes support HTTP/2 prior knowledge on cleartext TCP. For the HTTP/1.1 `Upgrade: h2c` handshake, select the blocking driver. `threads` sets the size of each blocking and HTTP/3 pool. `event_workers` controls the cleartext event workers. Zero selects the available parallelism capped at eight for each pool.
 
-- On close or tunnel handoff, the worker sends `EventMsg::Unregister` with a live socket handle. The event loop removes the id from the poller **before** dropping the handle.
-- Every close that happens inside the event loop itself (idle reap, failed classification, dropped dispatch) unregisters before it closes, in the same order.
-- A wait can still fail (a reused descriptor, a close from elsewhere). The event loop then **rebuilds** the whole wait set from its registries (`pending` / h1 / WebSocket), which drops whatever no longer exists, and backs off instead of spinning if the rebuilt set still cannot be waited on. Recoveries are counted in `Stats::event_wait_errors`; a healthy run leaves it at zero.
+| Setting | Default | Scope |
+|---|---|---|
+| `max_connections` | 1,024 | Per TCP listener, with a separate UDP limit of the same size. Zero disables the limit. TCP admission covers queued sockets, active connections, upgrades and tunnels. |
+| `max_header_list`, `max_body` | 1 MiB, 16 MiB | Header list and message body limits. HTTP/3 also applies [connection buffer limits](../courierust_h3/README.md). |
+| `request_header_timeout` | 15 s | Absolute deadline for the HTTP/1 request line and headers. Partial reads do not extend it. |
+| `handshake_timeout`, `read_timeout` | 10 s, 120 s | TCP TLS handshake and subsequent reads. With no handshake timeout, the handshake uses `read_timeout`. |
+| `idle_timeout`, `h2_idle_timeout` | 300 s each | Parked TCP connections and HTTP/2 connections without active requests, respectively. |
+| `h2_max_concurrent_streams` | 1,024 | Concurrent peer streams per HTTP/2 connection. Zero prevents new streams. |
 
-## The protection, before workers are involved
+## Transport policy
 
-- An incomplete request parks on the poller (zero workers).
-- A streaming response body parks between chunks too: the worker returns as soon as the producer stops feeding it, and the producer's own `send` wakes the reactor (a raw `Body::Channel` without that wake handle is polled instead). Waiting for the next chunk no longer holds a worker.
-- Streaming responses to a `Connection: close` request are written in full before the connection closes.
-- Connections idle for `idle_timeout` are reaped.
-- `max_connections` defaults to 1024 per TCP listener. Both accept loops reserve a slot before queueing a socket. HTTP/1.1, WebSocket, tunnels and queued or running TLS and HTTP/2 connections share this limit. Excess sockets close immediately. `0` disables the cap. HTTP/3 uses a separate UDP limit of the same size.
-- `Stats::connections_accepted` includes rejected TCP accepts. `connections_active` counts admitted connections through their lifetime. Multiple listeners can share stats without sharing capacity.
-- A herd of keep-alive / SSE / slow-loris connections cannot consume the pool — the concurrency benchmark proves it: 200 idle half-open connections + 2 workers still serve a probe in ~300 µs, while the legacy one-pool-job-per-connection model blocks entirely.
+Set `ServerConfig::tls` to require HTTPS on TCP. The listener rejects cleartext HTTP on that port. Configure ALPN `h2` for HTTP/2 and `http/1.1` for HTTP/1.1. With `http3 = true`, include `h3` and allow TLS 1.3. The UDP endpoint negotiates `h3` and the TCP endpoint excludes it. A TLS configuration with an empty identity is rejected at server creation.
 
-## Scope notes
+Client certificate authentication requires TLS 1.3 over TCP. Set `min_version` to `TlsVersion::Tls13` and configure `TlsSettings::client_auth` with the client trust anchors and required or optional authentication. A missing required certificate produces `certificate_required` (116). The server rejects `client_auth` with HTTP/3 at startup.
 
-- The event path serves HTTP/1.1. TLS and h2 run on the blocking pool by design.
-- `event_driven: false` restores the legacy model — one pool job per connection — for comparison and debugging. Not recommended for production: idle/slow herds will exhaust the pool.
-- A long-blocking synchronous handler occupies a worker (event-driven or not) — any synchronous server's disease. Use channel bodies for streaming: waiting for a chunk parks the connection instead of the worker.
-- Both h2c prior knowledge and `h2c` Upgrade are served.
-- **Client certificates (mTLS)** — `TlsSettings::client_auth` takes a `ClientAuth` (client-auth roots + `required`/`optional`) and this server then asks every client to authenticate: the certificate is validated against those roots, the validity window and the `clientAuth` EKU, and possession is proven by `CertificateVerify`. A client that declines while authentication is required is answered with `certificate_required` (116). Two boundaries are enforced rather than documented away: a config that combines `client_auth` with TLS 1.2 is refused when the handshake is set up, and `client_auth` + `http3` is refused at startup — mTLS here is TLS 1.3 over TCP.
+`Handler::websocket` can accept, refuse or pass an HTTP/1.1 upgrade. Both drivers apply the same `WsConfig` for origin checks, subprotocols, frame and message limits, send queues and keepalive. On the cleartext event path, `WsConn::sender()` queues outgoing messages and wakes the reactor. See [WebSocket](../courierust_ws/README.md) for the protocol API. `Handler::tunnel` can transfer a connection and any bytes already read after the request to a `TunnelService`.
 
-## Embedding: who owns the accept loop
+## Readiness and diagnostics
 
-Two entry points, one engine:
+The TCP reactor uses Winsock `WSAPoll` or POSIX `poll`. A loopback socket pair carries wakeups for accepted connections, worker completions and shutdown. The reactor unregisters sockets before closing or transferring them. A failed wait increments `Stats::event_wait_errors` and triggers a rebuild of the wait set. The reactor backs off after 64 consecutive failures.
 
-- `Server` binds — or adopts, via `Server::from_listener`, a listener you
-  bound yourself (a process that drops privileges after binding, systemd
-  socket activation, a port shared between services) — and runs the
-  scheduler itself.
-- `courierust_server::serve_connection(stream, handler, config)` drives
-  **one** accepted connection: TLS handshake, ALPN, HTTP/1.1 / HTTP/2,
-  WebSocket upgrades, tunnels. That is the shape a proxy needs — the
-  socket (and its `peer_addr`) is yours before the engine sees it, so
-  per-connection policy (address allow-lists, rate limits, your own
-  accounting) stays yours, while the protocol work stays the engine's.
-  The socket is configured exactly as `Server` would: `TCP_NODELAY`,
-  `handshake_timeout` during the TLS handshake, then `read_timeout`.
+Use `courierust_body::channel()` for a streaming response whose producer can wake the event loop. A raw `Body::Channel` without wake support is polled at intervals increasing from 1 to 16 ms. `Connection: close` takes effect after the response body finishes.
 
-Two boundaries worth knowing. `serve_connection` refuses a config with
-`http3` set: QUIC belongs to the server's own UDP reactor, which only
-`Server::serve*` owns, and quietly serving TCP only would be a half
-service. And a TLS config with an empty identity is refused wherever a
-server or a connection is created — at startup, not once per client.
+Attach `ServerConfig::stats` to observe connections, streams and wakeups. `connections_accepted` includes TCP accepts rejected by the limit and admitted QUIC connections. `connections_active` counts admitted connections until release. Sharing a `Stats` instance aggregates counts while each listener enforces its own limit.
 
-## WebSocket upgrades
+Set `COURIERUST_H1_TRACE=1` before startup for `H1SEG` lines on standard error. The event path reports registration (`accept_us`), worker pickup (`fresh_wait_us`, `handoff_us`), and per-batch dispatch, parsing, handler, serialization and write times in microseconds. `reqs` gives the number of requests in the batch.
 
-A handler owns WebSocket routes the same way it owns HTTP routes:
-`Handler::websocket(&self, req) -> WsUpgradeReply` returns
-`Accept(service)` for the paths it serves and `Pass` for everything else,
-so plain HTTP and WebSockets share one port and one handler.
+## Background server
 
-The upgrade happens **in place, on both drivers**:
-
-- **Blocking driver** (`event_driven: false`) — `courierust_server::ws::serve_blocking`
-  drives the connection with a blocking loop, arming the socket's read
-  deadline only while it waits for the next frame (Windows charges for a
-  deadline on every blocking operation, writes included).
-- **Event driver** (the default) — the HTTP connection becomes a
-  `WsEventConn` that stays in the reactor: frames are read only when the
-  socket is readable and queued application sends are flushed only when it
-  is writable, so an idle WebSocket costs **a poller slot, not a thread**.
-  A service callback runs on an event worker; fan-out from another thread
-  goes through `WsConn::sender()` (`WsSender`), which queues and nudges the
-  reactor instead of blocking it.
-
-`WsConfig` (origin policy, subprotocols, frame/message/fragment caps, the
-bounded send queue, Ping/Pong keepalive, `trusted_proxies`) is shared by
-both drivers, so a policy decision can never depend on which one is
-active — and `tests/ws.rs` runs the same scenarios through both. See
-[`courierust_ws`](../courierust_ws/README.md) for the engine itself and
-its protocol-level guarantees.
-
-## H1 per-request stage timing
-
-`COURIERUST_H1_TRACE=1` turns on per-request segment timing, emitted as
-`H1SEG|...` lines — a connection-setup line (`event=newconn|accept_us`) and
-one line per served request batch with the full nine-stage decomposition
-of a 1 KiB keep-alive request:
-
-```text
-accept_us    accept → registered with the poller            (connection setup)
-fresh_wait_us registered → first worker pickup              (first request only)
-handoff_us   release → next pickup (keep-alive round trip   = last_write_to_reregistered
-             + poll_ready_to_worker_dispatch)
-dispatch_us  worker pickup → first byte read
-parse_us     first byte read → request complete
-handler_us   headers complete → response ready
-build_us     response → first write (serialization)
-write_us     first write → all written
-```
-
-The output is deliberately raw `key=value` pairs so a benchmark or shell
-can bucket them. On loopback the dominant terms are `handoff_us` and
-`write_us` — the reactor round trip and the socket write — while
-`parse_us` / `handler_us` are single-digit microseconds, which is exactly
-the answer to "is the time in the parser or in the handoff". Everything
-is gated behind the env var; with it unset the hot path pays no
-`Instant::now()` at all.
-
-## Usage
-
-```rust,no_run
+```rust
 use courierust::courierust_body::Body;
+use courierust::courierust_client::Client;
 use courierust::courierust_http::{Request, Response};
-use courierust::courierust_server::{Server, ServerConfig};
+use courierust::courierust_server::Server;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut cfg = ServerConfig::default();
-cfg.http2 = true; // h2c + h1.1 on the same port
-let server = Server::bind_with_config("127.0.0.1:8080", cfg)?;
-
-server.serve(|_req: Request<Body>| -> Response<Body> {
-    Response::with_status(200.into())
-})?;
-# Ok(())
-# }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = Server::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/health", server.local_addr()?);
+    let handle = server.serve_background(|_: Request<Body>| {
+        Response::<Body>::with_status(200.into()).with_body(Body::from("ok"))
+    })?;
+    let response = Client::new().get(&url);
+    handle.stop();
+    handle.join()?;
+    assert_eq!(response?.text()?, "ok");
+    Ok(())
+}
 ```
-
-Add `ServerConfig::tls` with an `Identity` + ALPN and the same server speaks HTTPS — see `examples/https.rs`.

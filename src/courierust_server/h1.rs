@@ -1,6 +1,6 @@
 //! HTTP/1.1 connection serving.
 
-use crate::courierust_body::Body;
+use crate::courierust_body::{Body, ChannelStream};
 use crate::courierust_bytes::Bytes;
 use crate::courierust_error::{Error, Result};
 use crate::courierust_h1;
@@ -12,7 +12,7 @@ use crate::courierust_http::version::Version;
 use crate::courierust_io::{BufReader, BufWriter, Scratch};
 use crate::courierust_net::ConnStream;
 use crate::courierust_server::{ws, Handler, ServerConfig};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -97,7 +97,8 @@ pub(crate) fn serve(
             .map(|reason| error_response(400, reason));
         let refuses_early = early.is_some();
 
-        let upgrade = early.is_none() && is_h2c_upgrade(&headers);
+        let upgrade =
+            config.http2 && !connection_info.secure && early.is_none() && is_h2c_upgrade(&headers);
         let body = if early.is_some() {
             Body::Empty
         } else {
@@ -132,7 +133,7 @@ pub(crate) fn serve(
                 }
             }
         };
-        let request_close = courierust_h1::wants_close(&headers);
+        let request_close = !courierust_h1::keep_alive_requested(rl.version, &headers);
         let req = Request {
             method: rl.method,
             uri: rl.target,
@@ -232,7 +233,7 @@ pub(crate) fn serve(
             None => handler.handle_connected(&connection_info, req),
         };
 
-        if upgrade && config.http2 {
+        if upgrade {
             let out =
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
             writer.write_all(out)?;
@@ -258,10 +259,10 @@ pub(crate) fn serve(
                 writer.write_all(&b)?;
             }
             Body::Channel(rx) => {
-                stream_response(&mut writer, rx, config.read_timeout)?;
+                stream_response(&mut writer, ChannelStream::raw(rx), config.read_timeout)?;
             }
             Body::Stream(stream) => {
-                stream_response(&mut writer, stream.into_receiver(), config.read_timeout)?;
+                stream_response(&mut writer, stream, config.read_timeout)?;
             }
         }
         writer.flush()?;
@@ -480,33 +481,32 @@ fn write_early_error(
     Ok(())
 }
 
-/// Whether the request is an RFC 7540 §3.2 `h2c` Upgrade: `Upgrade: h2c`
-/// plus a `Connection` token of `upgrade` and an `HTTP2-Settings` header.
+/// RFC 7540 §3.2.1 requires one HTTP2-Settings field and both
+/// hop-by-hop field names in the Connection token list.
 fn is_h2c_upgrade(headers: &HeaderMap) -> bool {
-    let upgrade = headers
+    if !headers
         .get("upgrade")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if upgrade != "h2c" {
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"h2c"))
+        || headers.get_all("http2-settings").count() != 1
+    {
         return false;
     }
-    if !headers.contains_key("http2-settings") {
-        return false;
+    let mut upgrade = false;
+    let mut settings = false;
+    for token in courierust_h1::connection_tokens(headers) {
+        if token.eq_ignore_ascii_case("close") {
+            return false;
+        }
+        upgrade |= token.eq_ignore_ascii_case("upgrade");
+        settings |= token.eq_ignore_ascii_case("http2-settings");
     }
-    headers
-        .get("connection")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .split(',')
-        .any(|t| t.trim() == "upgrade")
+    upgrade && settings
 }
 
 /// Stream a channel body as chunked encoding.
 fn stream_response(
     writer: &mut BufWriter<Arc<ConnStream>>,
-    rx: Receiver<Result<Bytes>>,
+    rx: ChannelStream,
     timeout: Option<std::time::Duration>,
 ) -> Result<()> {
     let mut buf = Vec::new();
@@ -539,6 +539,29 @@ fn stream_response(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn upgrade_combines_connection_tokens_and_requires_exactly_one_settings_field() {
+        use crate::courierust_http::header::{HeaderName, HeaderValue};
+        let mut fields = HeaderMap::new();
+        let append = |headers: &mut HeaderMap, name, value| {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        };
+        append(&mut fields, "upgrade", "h2c");
+        append(&mut fields, "connection", "keep-alive, Upgrade");
+        append(&mut fields, "http2-settings", "AAMAAABk");
+        assert!(!is_h2c_upgrade(&fields));
+        append(&mut fields, "connection", "HTTP2-Settings");
+        assert!(is_h2c_upgrade(&fields));
+        let mut closing = fields.clone();
+        append(&mut closing, "connection", "CLOSE");
+        assert!(!is_h2c_upgrade(&closing));
+        append(&mut fields, "http2-settings", "AAMAAABk");
+        assert!(!is_h2c_upgrade(&fields));
+    }
 
     /// The header budget must be armed with **deadline** semantics.
     ///

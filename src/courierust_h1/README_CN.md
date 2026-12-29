@@ -1,28 +1,19 @@
 # courierust_h1
 
-客户端和服务端共享的 HTTP/1.x 线上辅助：请求行解析、头块读取、body 分帧（Content-Length / chunked）、头序列化。这是 HTTP/1.1 真正被*解析*的地方，而不是被建模的地方（那是 `courierust_http`）。
+HTTP/1.x 编解码器解析起始行和首部字段，确定消息边界，序列化请求头与响应头，并提供分块编码。模块支持 `no_std + alloc`，使用 `courierust_http` 定义的消息类型。
 
-## 必须严格的那部分
+## 解析与限制
 
-**请求行解析**严格按 RFC 9112 §3：恰好三个 token（`METHOD SP target SP HTTP/x.y`）、版本必须有、尾随垃圾拒绝。原因不是学究气——是走私。如果代理和你的服务器对消息边界理解不一致，攻击者就能走私请求。严格的 token 解析是让"不一致"变得不可能的廉价方式。
+- `parse_request_line` 要求请求行由三个以空格分隔的部分组成，格式为 `METHOD SP target SP HTTP/x.y`。仅 `CONNECT` 接受 authority 形式的目标。主机使用 ASCII 名称或方括号包围的 IPv6 地址，必须显式指定 1 至 65535 的十进制端口，例如 `example.test:443` 或 `[::1]:443`。
+- `read_headers_scratch` 在不同请求间复用行缓冲区。每行含行尾符须小于 64 KiB，每个首部块最多包含 1,024 个字段，默认大小上限为 1 MiB。HTTP 客户端通过 `max_header_list` 限制每个响应首部块的大小。
+- `body_length` 先识别没有正文的响应，包括 HEAD 请求的响应、信息响应、204 和 304 响应。在确定正文边界时，若多个 `Content-Length` 值不一致，或同时存在 `Transfer-Encoding` 与 `Content-Length`，解析器将拒绝消息。传输编码列表中的 `chunked` 必须恰好出现一次且位于末尾。
+- `read_body_fixed_scratch` 和 `read_body_chunked_scratch` 按传入的上限读取正文。阻塞式和事件驱动式服务端共用块大小解析器。块大小至少包含一个十六进制数字，不允许符号或前导空白。
+- `keep_alive_requested` 和 `wants_close` 在所有 `Connection` 字段中匹配完整令牌。`close` 优先于 `keep-alive`。HTTP/1.0 请求须显式声明 `keep-alive` 才能保持连接。
 
-**Chunked 分帧**是同一个故事。块大小、CRLF 终止符、trailer 段——都由*同一个*共享解析器解析，事件驱动的增量服务器路径复用这个精确的解析器（见 `courierust_server::event`）。两个代码路径对同一个请求理解不一致，正是代理背后走私发生的成因，所以只能有一个权威。
+## 序列化与连接复用
 
-## 里面有什么
+HTTP/1 请求指定 `Connection: close` 时，客户端只发送一个 `close` 选项。即使对端声明 `keep-alive`，客户端也会在读完响应后关闭连接。在 h2c Upgrade 模式下，该请求使用 HTTP/1.1，已有的 HTTP/2 连接仍可用于其他请求。
 
-- `parse_request_line` 要求请求行恰好有三个字段。仅 `CONNECT` 接受 authority 形式，主机部分可用 ASCII 字母、数字、点、连字符和下划线，或方括号包围的 IPv6 地址。端口必须是 1 到 65535 的十进制数，例如 `example.test:443` 或 `[::1]:443`。
-- `read_headers_scratch`——带上限（行/头数/块大小）的头块读取，复用 `Scratch`，因此 keep-alive 稳态不会为暂存再分配缓冲区（字段本身仍然会进入 `HeaderMap`）。
-- `body_length`——按 method + headers 判定 `None` / `Content-Length` / `chunked`。同时带**两种分帧**的消息会被**拒绝**而不是被裁决（RFC 9112 §6.1，CWE-444）：两个对端把同一串字节读成两条不同的消息，正是请求走私 desync 的构造方式，所以这一层绝不替邻居选一个它可能不选的赢家。数值不一致的重复 `Content-Length`、重复的 `chunked`、以及不是最后一个编码的 `chunked` 出于同样理由被拒绝。`HTTP/2` 与 `HTTP/3` 直接禁止 `transfer-encoding`，在那里按连接/流错误拒绝。
-- `read_body_fixed_scratch` / `read_body_chunked_scratch`——有界 body 读取（巨大的声明长度当场拒绝，而不是干等）。
-- `parse_chunk_size`——块大小的唯一权威，阻塞与事件驱动两条路径共享。大小严格按 `1*HEXDIG`（RFC 9112 §7.1）解析：符号、前导空格或非十六进制字符一律拒绝，而不是宽松地解析。
-- `write_request_head` / `write_response_head`——序列化。
-- `keep_alive_requested` / `wants_close`——精确 token 的 `Connection` 语义（`closex` token *不会*关闭），两条服务器路径永不分歧。
-- `is_hop_by_hop`——RFC 9110 逐跳字段表。
+`write_request_head` 和 `write_response_head` 将数据追加到调用方提供的缓冲区。序列化时按顺序借用字段，保留重复项，跳过伪首部，并在写入每个字段前校验名称和值。出错时应丢弃本次写入的不完整内容。`encode_chunk` 写入数据块，`CHUNKED_END` 用于结束不含尾部字段的分块正文。
 
-## 上限
-
-每行 64 KiB、1024 个头、1 MiB 头块、body 上限来自配置。Slowloris 投喂在变成问题之前就被封顶。
-
-## 用法
-
-客户端和服务端直接调用这些。如果你在写自己的 h1 传输，这是该复用的解析层——它共享是有原因的。
+普通 HTTP/1.1 请求和 h2c Upgrade 共用请求序列化和响应解析流程，均要求提供完整请求体。显式声明的 `Content-Length` 必须与正文长度一致。最终响应前最多接受 32 个信息响应。收到有效的 `101 Switching Protocols` 后，HTTP/2 驱动接管套接字以及已预读的后续字节。服务端拒绝升级时，客户端按本次请求的超时设置读完 HTTP/1 响应，恢复原有超时设置后可复用连接。

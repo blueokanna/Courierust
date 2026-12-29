@@ -216,11 +216,8 @@ struct Sample {
 
 /// Timed repeats per measured point.
 ///
-/// Cache effects, loopback jitter and host load can inflate a single run by
-/// a factor of two or more. Noise only ever makes a measurement *slower*, so
-/// the minimum of several repeats is the right estimator for "how fast does
-/// this operation actually go" — and it is the quantity an asymptotic fit
-/// needs, because a noisy point invents curvature that is not in the code.
+/// Timing uses the shortest batch. Allocation counts use the first timed
+/// batch so a timing fluctuation cannot change which counts are reported.
 const REPEATS: usize = 3;
 
 /// Run `ops` iterations of `f` after a discarded warmup and report the

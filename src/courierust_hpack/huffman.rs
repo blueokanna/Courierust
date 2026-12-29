@@ -2,14 +2,13 @@
 //!
 //! * Encoding uses a u64 bit accumulator with whole-byte drains — one
 //!   table lookup plus a shift per symbol.
-//! * Decoding uses lazily-built two-level tables: the first 8 bits index
+//! * Decoding uses shared compile-time tables. The first 8 bits index
 //!   a 256-entry root table; codes longer than 8 bits descend through
 //!   additional 256-entry levels (max code length is 30 bits, so at most
 //!   four levels). A symbol is resolved by a single indexed read per 8
 //!   consumed bits, with no backtracking.
 
 use crate::courierust_hpack::huffman_table::{EOS_SYMBOL, HUFFMAN};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// Errors produced while decoding a Huffman string.
@@ -28,27 +27,21 @@ pub enum DecodeError {
 
 #[derive(Clone, Copy)]
 enum Entry {
-    /// A complete symbol (`u16`) with its code length.
+    /// Symbol and number of bits to consume in this final lookup.
     Leaf(u16, u8),
     /// Descend into another 256-entry level.
-    Next(usize),
+    Next(u8),
     /// No code starts here.
     Empty,
 }
 
-/// A table-driven Huffman decoder. The tables (up to four 256-entry
-/// levels) are built once per instance and then decode with a single
-/// indexed read per 8 consumed bits, no backtracking.
-pub struct HuffmanDecoder {
-    levels: Vec<Box<[Entry; 256]>>,
-}
+/// A stateless decoder sharing the RFC 7541 tables with HPACK and QPACK.
+pub struct HuffmanDecoder {}
 
 impl HuffmanDecoder {
-    /// Build the decode tables from the RFC 7541 code.
-    pub fn new() -> Self {
-        Self {
-            levels: build_levels(),
-        }
+    /// Construct a decoder without allocating.
+    pub const fn new() -> Self {
+        Self {}
     }
 
     /// Decode `src` into `out`, returning the number of bytes appended.
@@ -63,7 +56,7 @@ impl HuffmanDecoder {
         max_out: usize,
     ) -> Result<usize, DecodeError> {
         let start = out.len();
-        decode_with(&self.levels, src, out, max_out)?;
+        decode_with(src, out, max_out)?;
         Ok(out.len() - start)
     }
 }
@@ -74,22 +67,31 @@ impl Default for HuffmanDecoder {
     }
 }
 
-fn build_levels() -> Vec<Box<[Entry; 256]>> {
-    let mut levels: Vec<Box<[Entry; 256]>> = vec![Box::new([Entry::Empty; 256])];
-    for (sym, &(code, len)) in HUFFMAN.iter().enumerate() {
+// The root and the 14 distinct proper prefixes ending on octet boundaries
+// in Appendix B. A change to the codebook is checked at compile time.
+const TABLE_COUNT: usize = 15;
+type Tables = [[Entry; 256]; TABLE_COUNT];
+static LEVELS: Tables = build_levels();
+
+const fn build_levels() -> Tables {
+    let mut levels = [[Entry::Empty; 256]; TABLE_COUNT];
+    let mut used = 1;
+    let mut sym = 0;
+    while sym < HUFFMAN.len() {
+        let (code, len) = HUFFMAN[sym];
         let mut node = 0usize;
         let mut consumed = 0usize;
         while (len as usize) - consumed > 8 {
             let shift = (len as usize) - consumed - 8;
             let idx = ((code >> shift) & 0xFF) as usize;
             match levels[node][idx] {
-                Entry::Next(n) => node = n,
-                _ => {
-                    let n = levels.len();
-                    levels.push(Box::new([Entry::Empty; 256]));
-                    levels[node][idx] = Entry::Next(n);
-                    node = n;
+                Entry::Next(n) => node = n as usize,
+                Entry::Empty => {
+                    levels[node][idx] = Entry::Next(used as u8);
+                    node = used;
+                    used += 1;
                 }
+                Entry::Leaf(..) => panic!("Huffman prefix collision"),
             }
             consumed += 8;
         }
@@ -97,16 +99,36 @@ fn build_levels() -> Vec<Box<[Entry; 256]>> {
         let shift = 8 - rem;
         let idx_base = ((code & ((1u32 << rem) - 1)) << shift) as usize;
         let span = 1usize << shift;
-        for i in 0..span {
-            levels[node][idx_base + i] = Entry::Leaf(sym as u16, len);
+        let mut i = 0;
+        while i < span {
+            assert!(matches!(levels[node][idx_base + i], Entry::Empty));
+            levels[node][idx_base + i] = Entry::Leaf(sym as u16, rem as u8);
+            i += 1;
         }
+        sym += 1;
     }
+    assert!(used == TABLE_COUNT);
     levels
+}
+
+/// Length including padding, only when a literal benefits from compression.
+pub(crate) fn shorter_len(src: &[u8]) -> Option<usize> {
+    let bits = src.iter().try_fold(0usize, |sum, &b| {
+        sum.checked_add(HUFFMAN[b as usize].1 as usize)
+    })?;
+    let len = bits.div_ceil(8);
+    (len < src.len()).then_some(len)
 }
 
 /// Encode `src` with the static Huffman code, appending EOS-compatible
 /// padding, into `out`. Returns the number of bytes appended.
 pub fn encode(src: &[u8], out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    encode_into(src, |byte| out.push(byte));
+    out.len() - start
+}
+
+pub(super) fn encode_into(src: &[u8], mut emit: impl FnMut(u8)) {
     let mut acc: u64 = 0;
     let mut nbits: u32 = 0;
     for &b in src {
@@ -115,75 +137,53 @@ pub fn encode(src: &[u8], out: &mut Vec<u8>) -> usize {
         nbits += len as u32;
         while nbits >= 8 {
             nbits -= 8;
-            out.push((acc >> nbits) as u8);
+            emit((acc >> nbits) as u8);
         }
     }
     if nbits > 0 {
         let pad = 8 - nbits;
         // EOS's most significant bits are all ones, so padding is ones.
         let v = ((acc << pad) | ((1u64 << pad) - 1)) as u8;
-        out.push(v);
-        nbits = 0;
+        emit(v);
     }
-    let _ = nbits;
-    src.len()
 }
 
 /// Decode a Huffman string into `out`. Validates padding per RFC 7541
 /// §5.2. Returns the number of bytes appended.
 ///
-/// Convenience wrapper that builds a fresh decoder; the hot path should
-/// hold a [`HuffmanDecoder`] and call it directly.
+/// Use [`HuffmanDecoder::decode`] to limit the total output size.
 pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<usize, DecodeError> {
     // Safe default cap: RFC 7541 Huffman expands by at most ~1.6× (each
     // output symbol is ≥ 5 bits, codes ≤ 30 bits), so 2× the encoded
     // length bounds any valid decode. Callers with a tighter budget pass
     // their own cap via [`HuffmanDecoder::decode`].
-    let max_out = src.len().saturating_mul(2).max(1024);
+    let max_out = out.len().saturating_add(src.len().saturating_mul(2));
     HuffmanDecoder::new().decode(src, out, max_out)
 }
 
-fn decode_with(
-    levels: &[Box<[Entry; 256]>],
-    src: &[u8],
-    out: &mut Vec<u8>,
-    max_out: usize,
-) -> Result<(), DecodeError> {
-    let total_bits = src.len() * 8;
-    let mut br = BitReader::new(src);
-    let mut consumed = 0usize; // bits consumed from the stream
-    let mut code_start = 0usize; // stream position where the current code began
+fn decode_with(src: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<(), DecodeError> {
+    let mut src = src.iter();
+    // The low `bits` bits are unread. At most seven remain before refill.
+    let mut window = 0u16;
+    let mut bits = 0u8;
     let mut node = 0usize;
     loop {
-        let remaining = total_bits - consumed;
-        if remaining == 0 {
-            // A clean end is only valid at a symbol boundary.
-            if node != 0 {
-                return Err(DecodeError::InvalidCode);
+        if bits < 8 {
+            if let Some(&byte) = src.next() {
+                window = (window << 8) | byte as u16;
+                bits += 8;
+            } else if node == 0 && window & ((1 << bits) - 1) == (1 << bits) - 1 {
+                // Padding is at most seven ones starting at a code boundary.
+                return Ok(());
             }
-            break;
         }
-        // Read as much of an 8-bit window as is available (fewer bits at
-        // the tail, zero-filled below).
-        let window_bits = if remaining < 8 { remaining as u32 } else { 8 };
-        let v = (br.peek(window_bits) as usize) << (8 - window_bits as usize);
-        match levels[node][v] {
-            Entry::Leaf(sym, len) => {
-                // The code ends at `code_start + len`. The window may
-                // contain trailing padding bits (the tail), so validity is
-                // decided by whether the code fits inside the stream.
-                let code_end = code_start + len as usize;
-                if code_end > total_bits {
-                    // Truncated code. If fewer than 8 bits remain this is
-                    // the tail: it must be all-ones padding (MSBs of EOS).
-                    if remaining < 8 {
-                        let bits = br.peek(remaining as u32) as u32;
-                        if bits == (1u32 << remaining) - 1 {
-                            break;
-                        }
-                    }
-                    return Err(DecodeError::InvalidCode);
-                }
+        let index = if bits >= 8 {
+            window >> (bits - 8)
+        } else {
+            window << (8 - bits)
+        };
+        match LEVELS[node][index as u8 as usize] {
+            Entry::Leaf(sym, len) if len <= bits => {
                 if sym as usize == EOS_SYMBOL {
                     return Err(DecodeError::Eos);
                 }
@@ -191,88 +191,15 @@ fn decode_with(
                     return Err(DecodeError::OutputLimit);
                 }
                 out.push(sym as u8);
-                if code_end > consumed {
-                    br.skip((code_end - consumed) as u32);
-                    consumed = code_end;
-                }
+                bits -= len;
                 node = 0;
-                code_start = code_end;
             }
-            Entry::Next(n) => {
-                if remaining < 8 {
-                    // The code cannot complete in the remaining bits; the
-                    // only legal tail is all-ones padding.
-                    let bits = br.peek(remaining as u32) as u32;
-                    if bits == (1u32 << remaining) - 1 {
-                        break;
-                    }
-                    return Err(DecodeError::InvalidCode);
-                }
-                br.skip(8);
-                consumed += 8;
-                node = n;
+            Entry::Next(n) if bits >= 8 => {
+                bits -= 8;
+                node = n as usize;
             }
-            Entry::Empty => {
-                // No code starts here. At the tail this is legal only if
-                // the remaining bits are all-ones padding.
-                if remaining < 8 {
-                    let bits = br.peek(remaining as u32) as u32;
-                    if bits == (1u32 << remaining) - 1 {
-                        break;
-                    }
-                }
-                return Err(DecodeError::InvalidCode);
-            }
+            _ => return Err(DecodeError::InvalidCode),
         }
-    }
-    Ok(())
-}
-
-/// MSB-first bit reader over a byte slice. `peek` does not advance;
-/// `skip` advances without interpreting.
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    bit: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            pos: 0,
-            bit: 0,
-        }
-    }
-
-    /// Read up to 8 bits starting at the current position without
-    /// advancing. Assumes `n` bits are available.
-    fn peek(&self, n: u32) -> u16 {
-        debug_assert!((1..=8).contains(&n));
-        let mut v = 0u16;
-        let mut have = 0u32;
-        let mut p = self.pos;
-        let mut b = self.bit;
-        while have < n {
-            let byte = self.data[p] as u16;
-            let take = core::cmp::min(8 - b, n - have);
-            let shift = 8 - b - take;
-            v = (v << take) | ((byte >> shift) & ((1u16 << take) - 1));
-            have += take;
-            b += take;
-            if b == 8 {
-                b = 0;
-                p += 1;
-            }
-        }
-        v
-    }
-
-    /// Advance `n` bits.
-    fn skip(&mut self, n: u32) {
-        self.bit += n;
-        self.pos += (self.bit / 8) as usize;
-        self.bit %= 8;
     }
 }
 
@@ -282,7 +209,9 @@ mod tests {
 
     fn roundtrip(data: &[u8]) {
         let mut enc = Vec::new();
-        encode(data, &mut enc);
+        let written = encode(data, &mut enc);
+        assert_eq!(written, enc.len());
+        assert_eq!(shorter_len(data), (written < data.len()).then_some(written));
         let mut dec = Vec::new();
         if let Err(e) = decode(&enc, &mut dec) {
             panic!("data={data:?} enc={enc:02x?} err={e:?}");
@@ -356,6 +285,21 @@ mod tests {
         // A single byte 0xff has 8 leading ones: prefix of EOS => InvalidCode
         let mut out2 = Vec::new();
         assert!(decode(&[0xff], &mut out2).is_err());
+        // 'a' followed by eleven ones crosses a table boundary. Only the
+        // three padding bits in the first byte are allowed.
+        assert_eq!(decode(&[0x1f], &mut Vec::new()), Ok(1));
+        assert!(decode(&[0x1f, 0xff], &mut Vec::new()).is_err());
+        assert!(decode(&[0x1f, 0xff, 0xff], &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn append_counts_exclude_the_prefix_and_decoder_has_no_storage() {
+        assert_eq!(core::mem::size_of::<HuffmanDecoder>(), 0);
+        let mut out = vec![1; 4096];
+        let mut encoded = vec![2; 7];
+        assert_eq!(encode(b"www.example.com", &mut encoded), 12);
+        assert_eq!(decode(&encoded[7..], &mut out), Ok(15));
+        assert_eq!(&out[4096..], b"www.example.com");
     }
 
     #[test]

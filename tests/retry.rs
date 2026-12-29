@@ -133,6 +133,46 @@ fn a_transport_failure_is_retried_within_the_budget() {
 }
 
 #[test]
+fn large_put_replays_the_same_slice_after_a_lost_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/put", listener.local_addr().unwrap());
+    let data = Bytes::from(
+        (0..(1 << 20) + 64)
+            .map(|n| (n % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let payload = data.slice(17..17 + (1 << 20));
+    let expected = payload.clone();
+    let server = std::thread::spawn(move || {
+        let mut buf = vec![0; expected.len()];
+        for attempt in 1..=3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert!(read_head(&mut stream) > 0);
+            stream.read_exact(&mut buf).unwrap();
+            assert!(
+                buf.as_slice() == expected.as_slice(),
+                "PUT changed on attempt {attempt}"
+            );
+            if attempt == 3 {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+            }
+        }
+    });
+    let mut req = Request::new(Method::PUT, "/put");
+    req.body = Body::Bytes(payload);
+    let response = client(policy(3, false), false).execute(&url, req).unwrap();
+    assert_eq!(response.text().unwrap(), "ok");
+    server.join().unwrap();
+}
+
+#[test]
 fn a_post_is_not_retried_by_default() {
     let server = FlakyServer::start(1, Answer::Ok("never reached"));
     let client = client(policy(3, false), false);

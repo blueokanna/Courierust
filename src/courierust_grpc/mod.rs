@@ -34,7 +34,9 @@
 //! * **Load balancing** — `dns:///` targets round-robin over resolved
 //!   addresses.
 //! * **Health** — `grpc.health.v1.Health` with `Check` (unary) and
-//!   `Watch` (server-streaming); no reflection.
+//!   `Watch` (server-streaming).
+//! * [`reflection::ReflectionService`] supports v1alpha service listing
+//!   and descriptor lookup by filename or symbol.
 //! * **Message size** — the maximum accepted gRPC message size is
 //!   configurable and enforced on both ends:
 //!   [`DEFAULT_MAX_MESSAGE_SIZE`] (4 MiB, the gRPC default) via

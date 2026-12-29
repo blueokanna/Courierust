@@ -3,6 +3,7 @@ name = "courierust-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
+license-file = "../LICENSE"
 
 [package.metadata]
 cargo-fuzz = true

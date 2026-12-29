@@ -1,48 +1,44 @@
 # courierust_client
 
-The multi-core HTTP client: an HTTP/1.1 keep-alive pool grouped by authority, HTTP/2 connections multiplexed by a dedicated driver thread, and HTTP/3 through the built-in runtime — all over the crate's own TLS when you ask for `https://`.
+`Client` provides synchronous HTTP requests and streaming HTTP/2 responses. Clones share the configuration, connection pools and TLS connector cache. Reuse a client across requests to keep established connections available.
 
-## The model
+## Protocol selection
 
-- **HTTP/1.1** — a keep-alive pool per authority. Each connection owns persistent read/write buffers and a `Scratch`. Before reuse, the client rejects connections with buffered input and probes socket readiness; a probe failure discards the connection. A reused connection that fails before any response bytes arrive may be retried once on a fresh connection, only for an idempotent method (RFC 9110 §9.2.2). `POST` is never automatically replayed. The probe reduces stale-socket failures but cannot prevent a peer from closing immediately afterwards.
-- **HTTP/2** — each connection is driven by a dedicated driver thread that serializes wire access while multiplexing streams. Requests arrive over a channel; responses stream back over per-stream channels. `max_connections_per_host` caps live connections per authority; the h2 pool is shared by authority.
-- **HTTP/3** — `http3://` (and ALPN `h3`) routes into the H3 runtime's UDP reactor, with pooled connection reuse.
-- **WebSocket** — `courierust_client::ws::WebSocket` upgrades over `ws://` or TLS (`wss://`) and exposes `send_text` / `send_binary` / `send_ping` / `read_message` / `close` with subprotocols, an Origin header, a compression preference and a read deadline, all from the same `ClientConfig`. It shares the framing / UTF-8 / close-handshake engine (`courierust_ws`) with the server, so both ends enforce the same rules.
-- **TLS** — `https://` is a first-class citizen: `TlsSettings { roots, verify, alpn, now, min_version, max_version, identity }` against the crate's own TLS stack. `identity` is the certificate the client presents when a server asks for one (mTLS); without one the mandated empty certificate list is sent, and the server decides whether that is acceptable.
-- **HTTP proxies** — `ClientConfig::proxy` takes a `Proxy` (`host:port`, optional Basic credentials, password-redacting `Debug`). A secure target is reached through a `CONNECT` tunnel (RFC 9110 §9.3.6) so the proxy sees no plaintext, and a plaintext one is sent *to* the proxy in the absolute request form (RFC 9112 §3.2.2) instead — tunnelling it would hide from the proxy the request it exists to see. The `Proxy-Authorization` field belongs to that hop — it is sent on a plaintext proxied request (a request's own field wins over the configured credentials, and only one is ever sent) and is filtered out everywhere else, so a proxy credential can never reach an origin, directly or inside a tunnel. `http://` proxies only (an `https://` proxy would need a nested TLS handshake, and the scheme is refused with that reason rather than downgraded); `http3` + proxy is refused because QUIC is UDP and the tunnel is TCP, and h2c (plaintext HTTP/2) + proxy for the same reason in reverse: the proxy routes plaintext by reading HTTP/1.1, not by parsing frames. HTTP/2 over TLS goes through the tunnel untouched.
+| Configuration | Transport | Pool limit per authority |
+|---|---|---|
+| Default | HTTP/1.1 over TCP, with TLS for HTTPS when configured | Idle connections |
+| `http2 = true` | HTTP/2 with prior knowledge for HTTP or ALPN `h2` for HTTPS | Established drivers accepting work plus connections being opened |
+| `http2 = true`, `h2c_upgrade = true` | HTTP/1.1 Upgrade for cleartext requests | A successful upgrade enters the cleartext HTTP/2 pool. A declined upgrade can enter the HTTP/1 pool. |
+| `http3 = true` | HTTPS over QUIC v1 and TLS 1.3 with ALPN `h3` | Established drivers accepting work plus connections being opened |
 
-## The details that matter
+`max_connections_per_host` defaults to four. Zero disables HTTP/1 idle caching and permits one connection per multiplexed pool. Cleartext and TLS connections are pooled separately. Opening a connection releases the pool lock while retaining a slot. Success and failure both wake callers waiting for a slot. HTTP/3 requires TLS settings and takes precedence over HTTP/2. It has no automatic TCP fallback.
 
-- **Redirects** (301/302/303 → GET) never forward `Authorization` / `Cookie` / `Proxy-Authorization` across origins (RFC 9110 §15.4). The body-less follow-up also drops `Content-Length` / `Content-Type` / `Transfer-Encoding`: a length with no bytes behind it is how a request desynchronises the connection it is written on. A 307/308 that would have to replay the body is **handed back** instead of followed — the body is gone (a streaming body cannot be replayed), so following it would send a different request than the caller wrote.
-- **Priorities** — `execute_priority(url, req, Priority { urgency, incremental })` drives the WUCS scheduler (see `blogs/01`).
-- **Worker occupancy is per connection, not per stream** — a single h2 connection with many streams holds exactly one worker, so streams never multiply worker usage and never block each other.
-- **Timeouts** — `ClientConfig` configures connect, TLS handshake and read timeouts; `RequestBuilder::timeout` overrides the read timeout for one request. For HTTP/1 this is a socket I/O timeout, not an overall wall-clock budget: successive successful reads can extend the total duration. Each retry or redirect applies its own timeout. Socket configuration errors propagate; after a successful response, a connection is pooled only if its configured timeout can be restored. An armed timeout expires as `ErrorKind::Timeout` on every platform.
-- **Response limits** — HTTP/1 uses `max_header_list` for each response header block and allows at most 32 informational responses before the final response. Unsolicited `101` upgrades are errors. Close-delimited HTTPS bodies require TLS `close_notify`; a transport close without it is `UnexpectedEof`.
-- **Declined h2c upgrades** — when the server keeps HTTP/1.1, subsequent requests reuse the regular HTTP/1 pool. Setting `max_connections_per_host` to zero disables that idle pool, including connections returned from an upgrade attempt.
-- **Request building** — `Client::request(url, method)` returns a `RequestBuilder`: headers, body, `query` / `form` (WHATWG `application/x-www-form-urlencoded`, in `courierust_http::form`), `basic_auth` / `bearer_auth`, an RFC 9218 `priority`, and a per-request `timeout`. `Client::{put, delete, head, patch, options}` are the shorthands. It builds the same `Request` a hand-written call sends and hands it to the same `execute` path, so redirects, pools and all three protocols behave identically either way.
-- **Default headers** — `ClientConfig::default_headers` are merged into the request the client initiates, with a field on the request itself always winning. They are merged on that first hop only: a cross-origin redirect drops `authorization`, `proxy-authorization` and `cookie` however they were set, and re-merging would put a default credential back on the hop the rule exists to protect.
-- **A WebSocket read deadline is a socket deadline.** `ClientConfig::read_timeout` (60 s by default) is the right liveness mechanism for interactive traffic, but on Windows it is charged on every blocking operation: a 256 KiB WebSocket bulk push runs roughly **2× slower** with it armed. A bulk-transfer client should set `read_timeout: None` and use application-level liveness instead — the server does exactly that (measurements: [`courierust_ws` README](../courierust_ws/README.md)).
-- **h2c prior knowledge** is opt-in (`cfg.http2 = true`); `h2c` Upgrade is supported on the server side.
-- **Content coding** — `accept_encoding` (default on) offers `gzip, deflate` and decodes the same set, because offering a coding nothing decodes hands the caller bytes that look like garbage. A coding the client has **no decoder for** (say `br`) is passed through byte-for-byte with its `content-encoding` label intact, so the caller can see what it is holding rather than receive data it cannot interpret. A coding the client *does* understand is decoded even if the caller picked its own `accept-encoding` and the server ignored that choice — but the caller's header is never rewritten. Decoding obeys `max_body`, so a compression bomb is an error and not an allocation. Turn the whole feature off with `accept_encoding: false` — offer *and* decode, never one without the other.
-- **Forward proxy** — `ClientConfig.proxy = Some("http://user:pass@host:3128")`. `http://` targets go to the proxy in **absolute-form** (RFC 9110 §3.2.2), so the proxy resolves the origin name — which is the reason a client sits behind one. `https://` targets get a `CONNECT` tunnel first, and TLS is then negotiated **end to end with the origin**: the proxy forwards ciphertext and can neither read it nor substitute a certificate. Credentials in the URL become `Proxy-Authorization: Basic …`, sent to the proxy only. Two things are deliberately unsupported and are **errors, not silent fallbacks**: an `https://` proxy (that needs TLS inside TLS, which the transport does not have) and a proxy combined with clear-text h2c or HTTP/3. No environment variable (`HTTP_PROXY`, `NO_PROXY`) is read — configuration this crate cannot see is configuration it cannot be honest about.
+## HTTP/2 admission and backpressure
 
-## The honest bit
+Each driver owns one connection. The pool counts dispatch reservations, deferred requests and open streams, including half-closed streams. Until peer SETTINGS arrive, available stream capacity is zero. The pool prefers connections with capacity, then idle connections, then the lowest weighted load. It opens another connection when all candidates lack capacity and the pool has room.
 
-One h2 connection does **not** scale linearly with caller threads — the driver is a single serialization point. The benchmark suite reports this plainly (`h2_connections=1` with N concurrent streams), and the README's guidance is: 4–8 client workers per h2 connection, then add connections, not workers.
+The weight adds the stream count, one unit per started 64 KiB of known request body (up to 256 units per request), and a moving average of dispatch-to-response time in whole milliseconds (up to 10). Streaming uploads have no known size. The body weight is released when the caller receives the response head or an error. Protocol stream capacity remains occupied until closure.
 
-## H2 weighted connection selection
+Each driver can defer up to 1,024 requests pending admission. Further requests receive `REFUSED_STREAM` while that queue is full. `execute_priority` and `RequestBuilder::priority` accept RFC 9218 urgency and incremental delivery settings.
 
-When `max_connections_per_host` forces a choice (all connections busy at the cap), the h2 pool picks the connection with the lowest **weighted load**, not merely the fewest concurrent streams:
+The driver returns receive credit as the application consumes chunks. The stream window is 256 KiB and the connection budget is 1 MiB of unread DATA, including queued payload from completed responses. Dropping an unfinished response requests cancellation. `ChannelStream` methods and iterators preserve accounting. Extracting or explicitly borrowing the raw `mpsc::Receiver` disables it for that stream. Application-owned data and channel metadata need separate memory limits.
 
-```text
-load(c) = active_streams + body_units(c) + ewma_service_ms(c)
-```
+## Timeouts
 
-- `active_streams` — in-flight requests (the dispatch reservation).
-- `body_units(c)` — in-flight request-body bytes in 64 KiB units. A connection carrying one 1 MiB upload is weighted ~17 units against a header-only RPC's 1 unit, so a large upload no longer hides behind a low stream count (the selection bug that made one huge body look as cheap as one small RPC).
-- `ewma_service_ms(c)` — EWMA of per-request service time (dispatch → response), capped at 10 ms so a single pathological sample cannot pin a connection as permanently slow; the divisor keeps the latency term gentle so selection does not oscillate.
+`connect_timeout` and `handshake_timeout` govern TCP connection setup and the TLS handshake. `RequestBuilder::timeout` overrides `read_timeout` for one request. Each retry or redirect gets its own interval.
 
-The accounting is exact by construction: `reserve(body_bytes)` and `release(body_bytes)` are paired on every dispatch path (including the driver-gone retry), so a connection returns to `idle` exactly when its last request completes. Idle-first: an idle connection is always preferred for reuse **regardless of its EWMA history** (an idle connection's EWMA only decays on new samples, so a pure weighted-min pick would skip it forever); the latency term only breaks ties among *busy* connections. A streaming (`Body::Channel`) request weighs 0 body units — an honest "unknown size", not a guess. This is a *selection* policy at the connection cap; it does not change the single-connection wire-serialization limit, which is structural.
+- HTTP/1 uses a socket I/O timeout. Successful reads can extend the total duration. A pooled connection must regain its configured timeout before reuse. Each response header block is limited by `max_header_list`. Up to 32 informational responses may precede the final response. A close-delimited HTTPS response requires TLS `close_notify`.
+- HTTP/2 starts the first interval when the driver takes the command. Waiting for SETTINGS or a stream slot consumes this interval. Final response headers and each nonempty DATA frame start a fresh interval. This includes stream 1 after h2c Upgrade. `h2_streams_timed_out` counts timed-out open streams. A request expiring before admission has no stream to reset.
+- HTTP/3 starts one deadline after address resolution. It covers collecting the upload on the calling thread, waiting for a connection or stream, the QUIC handshake and receiving the response. The fallback is 60 seconds if neither timeout is set. Sharing a connection preserves each request's own deadline.
+
+## Request handling
+
+- `Client::request` builds a request with headers, `query`, `form`, `basic_auth`, `bearer_auth`, a body and per-request options. The convenience methods use the same dispatch path. `default_headers` apply on the first hop, with explicit request fields taking precedence.
+- A 303 selects GET. A 301 or 302 changes POST to GET. If following a redirect would require replaying a body with the same method, the client returns that response. Bodyless follow-ups omit framing and content-type fields. Cross-origin redirects also remove `Authorization`, `Proxy-Authorization` and `Cookie`. A zero redirect limit skips the header snapshot.
+- `RetryPolicy` is opt-in. `attempts` includes the initial attempt. Eligible transport errors can trigger retries with bounded exponential backoff. `Body::Bytes` shares storage across attempts. Streaming bodies are single-use. Retrying non-idempotent methods requires `retry_non_idempotent`. Independently, a stale HTTP/1 connection may be replaced once for an idempotent request if no response bytes arrived.
+- `accept_encoding` offers `gzip, deflate` unless the caller supplies a value. Supported encodings on buffered responses are decoded under `max_body`. Streaming and unsupported encodings retain their payload and encoding information. Disabling the option turns off automatic advertisement and decoding.
+- `proxy` accepts `http://`, `socks5://` and `socks5h://` URLs. HTTP proxies use absolute-form for cleartext HTTP/1 requests and CONNECT for HTTPS. SOCKS5 resolves names locally with `socks5` and at the proxy with `socks5h`. HTTP proxies cannot carry h2c. HTTP/3 rejects proxy configuration. `no_proxy` lists bypass rules.
+- `courierust_client::ws::WebSocket` uses HTTP/1.1 Upgrade over `ws://` or `wss://`. It supports subprotocols, Origin, compression, read timeouts, text and binary messages, Ping and the close handshake.
 
 ## Usage
 
@@ -70,20 +66,19 @@ println!("{}", String::from_utf8_lossy(&resp.body.collect()?));
 # }
 ```
 
-### Talking to real servers over real `https://`
+### HTTPS trust anchors
 
-`Client::new()` installs **no** trust anchors, and neither does `RootStore::new()` — an empty store fails every verification, loudly. That is the right default (a client that silently trusts whatever it can find is a client nobody can reason about), but it means the first `https://` request needs to say where trust comes from:
+`Client::new()` leaves TLS unconfigured. `Client::with_system_roots()` loads the platform trust store and enables HTTP/2. Use `Client::with_tls_roots(roots)` to supply a trust store, or configure `TlsSettings` directly. TLS 1.3 over TCP supports client authentication through `TlsSettings::identity`.
+
+The client looks up a TLS connector only when opening a TCP connection. It caches up to 256 connectors by host and port. Additional authorities use uncached connectors. Cloning a `RootStore` shares the trust anchors until a write. Adding a root to one copy leaves existing clients' trust policies unchanged.
 
 ```rust,no_run
 use courierust::courierust_client::Client;
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-// The OS trust store: `ROOT` on Windows, the usual PEM bundles on Unix.
 let client = Client::with_system_roots().map_err(|e| e.to_string())?;
 let resp = client.get("https://example.com/")?;
 println!("status={}", resp.status);
 # Ok(())
 # }
 ```
-
-`Client::with_system_roots()` is `TlsSettings::with_system_roots()` plus `http2: true`, so it negotiates `h2` when the server offers it. To add public roots to a client you configured yourself, use `Client::with_tls_roots(roots)` or build the `TlsSettings` directly and keep `verify: true`.

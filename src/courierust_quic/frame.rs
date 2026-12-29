@@ -10,6 +10,7 @@
 //! byte slices / `Vec<u8>`; packet protection is out of scope here.
 
 use crate::courierust_error::{Error, Result};
+use crate::courierust_quic::varint::encode_into;
 use alloc::vec::Vec;
 
 const MAX_ACK_RANGES: usize = 4096;
@@ -159,26 +160,26 @@ impl Frame {
             } => {
                 // ECN form (0x03) when counts are present.
                 out.push(if ecn.is_some() { 0x03 } else { 0x02 });
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*largest_acked));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*ack_delay));
+                encode_into(out, *largest_acked);
+                encode_into(out, *ack_delay);
                 // Ack Range Count = additional ranges after the first
                 // (RFC 9000 §19.3).
                 let additional = ranges.len().saturating_sub(1) as u64;
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(additional));
+                encode_into(out, additional);
                 // First range is the count of consecutive acked packets
                 // ending at largest_acked; encode the remaining ranges.
                 if let Some((_, first_len)) = ranges.first() {
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(*first_len));
+                    encode_into(out, *first_len);
                 } else {
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(0));
+                    encode_into(out, 0);
                 }
                 for (gap, range_len) in ranges.iter().skip(1) {
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(*gap));
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(*range_len));
+                    encode_into(out, *gap);
+                    encode_into(out, *range_len);
                 }
                 if let Some([ecn_ce, ecn_ect0, ecn_ect1]) = ecn {
                     for v in [ecn_ce, ecn_ect0, ecn_ect1] {
-                        out.extend_from_slice(&crate::courierust_quic::varint::encode(*v));
+                        encode_into(out, *v);
                     }
                 }
             }
@@ -188,27 +189,27 @@ impl Frame {
                 final_size,
             } => {
                 out.push(0x04);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*stream_id));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*app_error_code));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*final_size));
+                encode_into(out, *stream_id);
+                encode_into(out, *app_error_code);
+                encode_into(out, *final_size);
             }
             Frame::StopSending {
                 stream_id,
                 app_error_code,
             } => {
                 out.push(0x05);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*stream_id));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*app_error_code));
+                encode_into(out, *stream_id);
+                encode_into(out, *app_error_code);
             }
             Frame::Crypto { offset, data } => {
                 out.push(0x06);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*offset));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(data.len() as u64));
+                encode_into(out, *offset);
+                encode_into(out, data.len() as u64);
                 out.extend_from_slice(data);
             }
             Frame::NewToken { token } => {
                 out.push(0x07);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(token.len() as u64));
+                encode_into(out, token.len() as u64);
                 out.extend_from_slice(token);
             }
             Frame::Stream {
@@ -229,46 +230,46 @@ impl Frame {
                     first |= 0x02;
                 }
                 out.push(first);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*stream_id));
+                encode_into(out, *stream_id);
                 if let Some(o) = offset {
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(*o));
+                    encode_into(out, *o);
                 }
                 if let Some(l) = length {
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(*l));
+                    encode_into(out, *l);
                 }
                 out.extend_from_slice(data);
             }
             Frame::MaxData(v) => {
                 out.push(0x10);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*v));
+                encode_into(out, *v);
             }
             Frame::MaxStreamData { stream_id, max } => {
                 out.push(0x11);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*stream_id));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*max));
+                encode_into(out, *stream_id);
+                encode_into(out, *max);
             }
             Frame::MaxStreams {
                 unidirectional,
                 max,
             } => {
                 out.push(if *unidirectional { 0x13 } else { 0x12 });
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*max));
+                encode_into(out, *max);
             }
             Frame::DataBlocked(v) => {
                 out.push(0x14);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*v));
+                encode_into(out, *v);
             }
             Frame::StreamDataBlocked { stream_id, max } => {
                 out.push(0x15);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*stream_id));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*max));
+                encode_into(out, *stream_id);
+                encode_into(out, *max);
             }
             Frame::StreamsBlocked {
                 unidirectional,
                 max,
             } => {
                 out.push(if *unidirectional { 0x17 } else { 0x16 });
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*max));
+                encode_into(out, *max);
             }
             Frame::NewConnectionId {
                 sequence,
@@ -277,15 +278,15 @@ impl Frame {
                 stateless_reset_token,
             } => {
                 out.push(0x18);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*sequence));
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*retire_prior_to));
+                encode_into(out, *sequence);
+                encode_into(out, *retire_prior_to);
                 out.push(connection_id.len() as u8);
                 out.extend_from_slice(connection_id);
                 out.extend_from_slice(stateless_reset_token);
             }
             Frame::RetireConnectionId(v) => {
                 out.push(0x19);
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*v));
+                encode_into(out, *v);
             }
             Frame::PathChallenge(d) => {
                 out.push(0x1a);
@@ -301,18 +302,18 @@ impl Frame {
                 reason,
             } => {
                 out.push(if frame_type.is_some() { 0x1c } else { 0x1d });
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(*error_code));
+                encode_into(out, *error_code);
                 if let Some(ft) = frame_type {
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(*ft));
+                    encode_into(out, *ft);
                 }
-                out.extend_from_slice(&crate::courierust_quic::varint::encode(reason.len() as u64));
+                encode_into(out, reason.len() as u64);
                 out.extend_from_slice(reason);
             }
             Frame::HandshakeDone => out.push(0x1e),
             Frame::Datagram { data, length } => {
                 out.push(if length.is_some() { 0x31 } else { 0x30 });
                 if let Some(l) = length {
-                    out.extend_from_slice(&crate::courierust_quic::varint::encode(*l));
+                    encode_into(out, *l);
                 }
                 out.extend_from_slice(data);
             }

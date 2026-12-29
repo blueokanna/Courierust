@@ -196,4 +196,4 @@ ws.close(1000, "done")?;
 
 ## 许可证
 
-本项目遵循 Apache-2.0 许可证，详见 [`LICENSE`](LICENSE) 文件。
+WebSocket 模块适用 Courierust Public Attribution License。[许可全文](../../LICENSE) · [版权与署名声明](../../NOTICE)

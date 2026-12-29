@@ -1,38 +1,28 @@
-//! The server identity: a certificate chain plus the private key that
-//! goes with its leaf.
-//!
-//! A TLS server is only as good as the pair it presents, so this type
-//! exists to make "load the certificate and the key" a single checked
-//! operation instead of three public fields a caller has to get right:
-//!
-//! * the chain and the key are parsed (DER, PKCS#8 / PKCS#1 / SEC1),
-//! * the key is proven to match the leaf certificate with a sign/verify
-//!   round trip against the leaf's public key — the same check rustls
-//!   performs in `with_single_cert`, and the failure it prevents is the
-//!   worst kind: a server that starts fine and rejects every handshake,
-//! * `is_rsa` is derived from the key rather than declared by the caller,
-//! * the key never reaches a log: the `Debug` impl prints its length.
-//!
-//! Loading is available from PEM (the format every deployment hands you),
-//! from PEM files, or from DER for callers that keep the pair in memory
-//! or fetch it from a secret store.
+//! TLS identities for clients and servers. Construction checks that the
+//! private key matches the leaf certificate. Handshakes share the validated
+//! DER buffers and the key type. Debug output omits key and certificate data.
 
 use crate::courierust_tls::sign::{key_matches_certificate, key_type, IdentityKeyType};
 use crate::courierust_tls::x509::Certificate;
 use crate::courierust_tls::{pem, TlsError, TlsResult};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// A certificate chain and the private key of its leaf.
 ///
 /// Build one with [`Identity::from_pem`], [`Identity::from_pem_file`] or
 /// [`Identity::from_der`]; every constructor validates. The chain is
-/// DER, leaf first, exactly as it goes on the wire.
-#[derive(Clone)]
+/// DER, leaf first, exactly as it goes on the wire. Clones share the
+/// immutable certificate chain and private key until the last clone drops.
+#[derive(Clone, Default)]
 pub struct Identity {
-    pub(crate) cert_chain: Vec<Vec<u8>>,
-    pub(crate) private_key: Vec<u8>,
-    /// Derived from the parsed key at construction, never declared.
-    pub(crate) is_rsa: bool,
+    material: Option<Arc<Material>>,
+}
+
+struct Material {
+    cert_chain: Vec<Vec<u8>>,
+    private_key: Vec<u8>,
+    key_type: IdentityKeyType,
 }
 
 impl Identity {
@@ -44,11 +34,7 @@ impl Identity {
     /// server rejects an empty identity when it binds rather than failing
     /// per connection. [`Identity::is_empty`] reports it.
     pub fn empty() -> Self {
-        Self {
-            cert_chain: Vec::new(),
-            private_key: Vec::new(),
-            is_rsa: false,
-        }
+        Self::default()
     }
 
     /// Validate a chain and key that are already DER.
@@ -66,19 +52,18 @@ impl Identity {
                 TlsError::Certificate(alloc::format!("certificate #{index} in the chain: {e}"))
             })?;
         }
-        let is_rsa = match key_type(&private_key)? {
-            IdentityKeyType::Rsa => true,
-            IdentityKeyType::Ecdsa(_) | IdentityKeyType::Ed25519 => false,
-        };
+        let key_type = key_type(&private_key)?;
         if !key_matches_certificate(&leaf, &private_key) {
             return Err(TlsError::Certificate(
                 "the private key does not match the leaf certificate".into(),
             ));
         }
         Ok(Self {
-            cert_chain,
-            private_key,
-            is_rsa,
+            material: Some(Arc::new(Material {
+                cert_chain,
+                private_key,
+                key_type,
+            })),
         })
     }
 
@@ -113,37 +98,35 @@ impl Identity {
     /// Whether this identity carries no certificate (see
     /// [`Identity::empty`]).
     pub fn is_empty(&self) -> bool {
-        self.cert_chain.is_empty()
+        self.material.is_none()
     }
 
     /// The DER certificate chain, leaf first.
     pub fn cert_chain(&self) -> &[Vec<u8>] {
-        &self.cert_chain
+        self.material.as_ref().map_or(&[], |m| &m.cert_chain)
     }
 
     /// The DER private key.
     pub fn private_key(&self) -> &[u8] {
-        &self.private_key
+        self.material.as_ref().map_or(&[], |m| &m.private_key)
+    }
+
+    pub(super) fn key_type(&self) -> Option<IdentityKeyType> {
+        self.material.as_ref().map(|m| m.key_type)
     }
 
     /// Whether the private key is RSA (derived from the key itself).
     pub fn is_rsa(&self) -> bool {
-        self.is_rsa
+        self.key_type() == Some(IdentityKeyType::Rsa)
     }
 
     /// The parsed leaf certificate.
     pub fn leaf_certificate(&self) -> TlsResult<Certificate> {
         let leaf = self
-            .cert_chain
+            .cert_chain()
             .first()
             .ok_or_else(|| TlsError::Certificate("empty certificate chain".into()))?;
         crate::courierust_tls::x509::parse_certificate(leaf)
-    }
-}
-
-impl Default for Identity {
-    fn default() -> Self {
-        Self::empty()
     }
 }
 
@@ -155,13 +138,13 @@ impl core::fmt::Debug for Identity {
         f.debug_struct("Identity")
             .field(
                 "cert_chain",
-                &core::format_args!("{} certificate(s)", self.cert_chain.len()),
+                &core::format_args!("{} certificate(s)", self.cert_chain().len()),
             )
             .field(
                 "private_key",
-                &core::format_args!("<redacted: {} bytes>", self.private_key.len()),
+                &core::format_args!("<redacted: {} bytes>", self.private_key().len()),
             )
-            .field("is_rsa", &self.is_rsa)
+            .field("is_rsa", &self.is_rsa())
             .finish()
     }
 }
@@ -190,6 +173,22 @@ mod tests {
         key_label: &str,
     ) -> (alloc::string::String, alloc::string::String) {
         (armor("CERTIFICATE", cert), armor(key_label, key))
+    }
+
+    #[test]
+    fn clones_share_validated_material_and_survive_the_original() {
+        let id = testdata::server_identity();
+        let copy = id.clone();
+        assert!(core::ptr::eq(id.cert_chain(), copy.cert_chain()));
+        assert!(core::ptr::eq(id.private_key(), copy.private_key()));
+        drop(id);
+        assert_eq!(copy.key_type(), Some(IdentityKeyType::Ed25519));
+        assert_eq!(copy.private_key(), testdata::SERVER_KEY_DER);
+        assert_eq!(copy.cert_chain()[0], testdata::SERVER_CERT_DER);
+        let empty = Identity::empty();
+        assert_eq!(empty.key_type(), None);
+        assert!(!empty.is_rsa());
+        assert!(empty.cert_chain().is_empty() && empty.private_key().is_empty());
     }
 
     #[test]

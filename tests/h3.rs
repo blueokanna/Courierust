@@ -13,18 +13,40 @@ use courierust::courierust_bytes::Bytes;
 use courierust::courierust_client::{Client, ClientConfig, TlsSettings as ClientTls};
 use courierust::courierust_http::request::Request;
 use courierust::courierust_http::version::Version;
-use courierust::courierust_server::{Server, ServerConfig, TlsSettings as ServerTls};
+use courierust::courierust_net::stats::Stats;
+use courierust::courierust_server::{
+    ConnectionInfo, Handler, Server, ServerConfig, ServerHandle, ServerStop,
+    TlsSettings as ServerTls,
+};
+use courierust::courierust_tls::TlsVersion;
 use std::time::{Duration, Instant};
 
-/// Spin up an H3 server (QUIC + TLS 1.3, ALPN `h3`) and return its
-/// `https://` base URL. The handle is leaked so the server outlives the
-/// test body.
+struct TestServer {
+    url: String,
+    handle: Option<ServerHandle>,
+}
+
+impl std::fmt::Display for TestServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.url)
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let handle = self.handle.take().unwrap();
+        handle.stop();
+        handle.join().unwrap();
+    }
+}
+
+/// Keep the server alive until the test has dropped its clients.
 fn spawn_h3_server(
     handler: impl Fn(Request<Body>) -> courierust::courierust_http::response::Response<Body>
         + Send
         + Sync
         + 'static,
-) -> String {
+) -> TestServer {
     spawn_h3_server_with_identity(common::server_identity(), handler)
 }
 
@@ -36,7 +58,7 @@ fn spawn_h3_server_with_identity(
         + Send
         + Sync
         + 'static,
-) -> String {
+) -> TestServer {
     let server = Server::bind_with_config(
         "127.0.0.1:0",
         ServerConfig {
@@ -52,8 +74,10 @@ fn spawn_h3_server_with_identity(
     .unwrap();
     let addr = server.local_addr().unwrap();
     let handle = server.serve_background(handler).unwrap();
-    std::mem::forget(handle);
-    format!("https://{addr}")
+    TestServer {
+        url: format!("https://{addr}"),
+        handle: Some(handle),
+    }
 }
 
 /// A pooled H3 client pinned to one QUIC connection per authority.
@@ -61,6 +85,7 @@ fn h3_client(max_body: usize, read_timeout: Duration) -> Client {
     Client::with_config(ClientConfig {
         http3: true,
         max_connections_per_host: 1,
+        stats: Some(Stats::new()),
         read_timeout: Some(read_timeout),
         max_body,
         tls: Some(ClientTls {
@@ -95,6 +120,148 @@ fn h3_get_roundtrip() {
     assert_eq!(resp.status.as_u16(), 200);
     assert_eq!(resp.version, Version::HTTP_3, "response must be HTTP/3");
     assert_eq!(resp.body.collect().unwrap().to_str().unwrap(), "/hello");
+}
+
+fn shared_port_config(event_driven: bool) -> ServerConfig {
+    ServerConfig {
+        http3: true,
+        event_driven,
+        event_workers: 1,
+        threads: 2,
+        read_timeout: Some(Duration::from_secs(5)),
+        h2_idle_timeout: Some(Duration::from_secs(5)),
+        tls: Some(ServerTls {
+            identity: common::server_identity(),
+            alpn: vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn https_and_quic_share_the_port_and_report_the_authenticated_transport() {
+    use courierust::courierust_http::Response;
+
+    struct Transport;
+    impl Handler for Transport {
+        fn handle(&self, _req: Request<Body>) -> Response<Body> {
+            Response::with_status(500.into())
+        }
+
+        fn handle_connected(&self, info: &ConnectionInfo, req: Request<Body>) -> Response<Body> {
+            assert!(info.secure);
+            assert!(info.peer.ip().is_loopback());
+            assert_ne!(info.peer.port(), 0);
+            Response::<Body>::with_status(200.into()).with_body(Body::from(req.version.as_str()))
+        }
+    }
+
+    for event_driven in [true, false] {
+        let server =
+            Server::bind_with_config("127.0.0.1:0", shared_port_config(event_driven)).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = server.serve_background(Transport).unwrap();
+        let url = format!("https://{addr}/protocol");
+        let clients = [
+            (Version::HTTP_11, b"http/1.1".as_slice()),
+            (Version::HTTP_2, b"h2".as_slice()),
+            (Version::HTTP_3, b"h3".as_slice()),
+        ]
+        .map(|(version, protocol)| {
+            let client = Client::with_config(ClientConfig {
+                http2: version == Version::HTTP_2,
+                http3: version == Version::HTTP_3,
+                read_timeout: Some(Duration::from_secs(5)),
+                tls: Some(ClientTls {
+                    roots: common::root_store(),
+                    alpn: vec![protocol.to_vec()],
+                    now: common::NOW,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            (version, client)
+        });
+        for _ in 0..2 {
+            for (version, client) in &clients {
+                let response = client.get(&url).unwrap();
+                assert_eq!(response.status.as_u16(), 200);
+                assert_eq!(response.version, *version);
+                assert_eq!(response.text().unwrap(), version.as_str());
+            }
+        }
+        drop(clients);
+        handle.stop();
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn http3_requires_tls13_on_both_endpoints() {
+    let mut config = shared_port_config(true);
+    config.tls.as_mut().unwrap().max_version = TlsVersion::Tls12;
+    let server = Server::bind_with_config("127.0.0.1:0", config).unwrap();
+    let error = server.serve_background(echo_handler).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("TLS 1.3"));
+
+    let client = Client::with_config(ClientConfig {
+        http3: true,
+        tls: Some(ClientTls {
+            max_version: TlsVersion::Tls12,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let error = client.get("https://127.0.0.1:1/").unwrap_err();
+    assert_eq!(error.kind, courierust::ErrorKind::Protocol);
+    assert!(error.to_string().contains("TLS 1.3"));
+}
+
+#[test]
+fn a_stop_requested_before_startup_needs_no_client_to_unblock_accept() {
+    for event_driven in [true, false] {
+        let config = shared_port_config(event_driven);
+        let server = Server::bind_with_config("127.0.0.1:0", config.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let signal = ServerStop::new();
+        signal.request();
+        let stop = signal.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send(server.serve_with_stop(echo_handler, stop)).unwrap()
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        thread.join().unwrap();
+        let _replacement = Server::bind_with_config(addr, config).unwrap();
+        assert!(signal.is_requested());
+    }
+}
+
+#[test]
+fn h3_large_qpack_instructions_cross_datagrams_in_both_directions() {
+    let base = spawn_h3_server(|req| {
+        let value = req.headers.get("x-large").unwrap().clone();
+        echo_handler(req).header("x-echo", value)
+    });
+    let client = h3_client(1 << 20, Duration::from_secs(5));
+    let value = "abc123".repeat(500);
+    for _ in 0..2 {
+        let response = client
+            .request(
+                &format!("{base}/large"),
+                courierust::courierust_http::Method::GET,
+            )
+            .header("x-large", value.as_str())
+            .send()
+            .unwrap();
+        assert_eq!(
+            response.headers.get("x-echo").unwrap().as_bytes(),
+            value.as_bytes()
+        );
+        assert_eq!(response.text().unwrap(), "/large");
+    }
 }
 
 #[test]
@@ -145,6 +312,10 @@ fn h3_pooled_connection_survives_many_requests() {
             "path echo {i}"
         );
     }
+    let counts = client.config().stats.as_ref().unwrap().snapshot();
+    assert_eq!(counts.h3_connections, 1);
+    assert_eq!(counts.h3_streams_total, REQUESTS);
+    assert_eq!(counts.h3_streams_active, 0);
 }
 
 /// A request body far larger than the initial congestion window
@@ -183,6 +354,74 @@ fn h3_large_response_body_flow_control() {
     assert_eq!(&resp.body.collect().unwrap()[..], &body[..]);
 }
 
+#[test]
+fn h3_stalled_upload_expires_without_blocking_the_pooled_driver() {
+    let base = spawn_h3_server(echo_handler);
+    let base = &base.url;
+    let client = h3_client(1 << 20, Duration::from_secs(5));
+    assert_eq!(
+        client.get(&format!("{base}/warm")).unwrap().text().unwrap(),
+        "/warm"
+    );
+    let (sender, body) = courierust::courierust_body::channel();
+    sender.send_bytes(b"prefix").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = client
+                .request(
+                    &format!("{base}/upload"),
+                    courierust::courierust_http::Method::POST,
+                )
+                .timeout(Duration::from_millis(600))
+                .body(body)
+                .send();
+            let _ = tx.send(result);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let fast = client
+            .request(
+                &format!("{base}/fast"),
+                courierust::courierust_http::Method::GET,
+            )
+            .timeout(Duration::from_millis(350))
+            .send();
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(sender);
+        assert_eq!(
+            result.unwrap().unwrap_err().kind,
+            courierust::ErrorKind::Timeout
+        );
+        assert_eq!(fast.unwrap().text().unwrap(), "/fast");
+    });
+    let counts = client.config().stats.as_ref().unwrap().snapshot();
+    assert_eq!(counts.h3_connections, 1);
+    assert_eq!(counts.h3_streams_total, 2);
+    assert_eq!(counts.h3_streams_active, 0);
+}
+
+#[test]
+fn h3_the_opening_request_does_not_set_the_pool_timeout() {
+    let base = spawn_h3_server(|req| {
+        if req.uri.as_str() == "/slow" {
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        echo_handler(req)
+    });
+    let client = h3_client(1 << 20, Duration::from_millis(250));
+    let warm = client
+        .request(
+            &format!("{base}/warm"),
+            courierust::courierust_http::Method::GET,
+        )
+        .timeout(Duration::from_secs(5))
+        .send()
+        .unwrap();
+    assert_eq!(warm.text().unwrap(), "/warm");
+    let err = client.get(&format!("{base}/slow")).unwrap_err();
+    assert_eq!(err.kind, courierust::ErrorKind::Timeout);
+}
+
 /// Concurrent requests must multiplex over the single pooled QUIC
 /// connection without cross-wiring paths.
 #[test]
@@ -207,6 +446,61 @@ fn h3_concurrent_multiplex() {
     }
     for (i, handle) in handles.into_iter().enumerate() {
         assert_eq!(handle.join().unwrap(), format!("/mux/{i}"));
+    }
+    let counts = client.config().stats.as_ref().unwrap().snapshot();
+    assert_eq!(counts.h3_connections, 1);
+    assert_eq!(counts.h3_streams_total, 16);
+    assert_eq!(counts.h3_streams_active, 0);
+}
+
+#[test]
+fn shutdown_releases_both_listeners_while_an_http3_worker_is_busy() {
+    use std::sync::mpsc;
+    let wait = Duration::from_secs(5);
+    for event_driven in [true, false] {
+        let stats = Stats::new();
+        let config = ServerConfig {
+            threads: 1,
+            stats: Some(stats.clone()),
+            ..shared_port_config(event_driven)
+        };
+        let server = Server::bind_with_config("127.0.0.1:0", config.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (started, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = std::sync::Mutex::new(resume);
+        let (returned, finished) = mpsc::channel();
+        let handle = server
+            .serve_background(move |req: Request<Body>| {
+                started.send(()).unwrap();
+                resume.lock().unwrap().recv_timeout(3 * wait).unwrap();
+                returned.send(()).unwrap();
+                echo_handler(req)
+            })
+            .unwrap();
+        let signal = handle.stop_signal();
+        let client = h3_client(1 << 20, wait * 2);
+        let pending = std::thread::spawn(move || client.get(&format!("https://{addr}/held")));
+        ready.recv_timeout(wait).unwrap();
+        assert_eq!(stats.snapshot().h3_streams_active, 1);
+        handle.stop();
+        signal.request();
+        let (joined, done) = mpsc::channel();
+        let waiter = std::thread::spawn(move || joined.send(handle.join()).unwrap());
+        done.recv_timeout(wait).unwrap().unwrap();
+        waiter.join().unwrap();
+        let counts = stats.snapshot();
+        assert_eq!(counts.h3_streams_active, 0);
+        assert_eq!(counts.h3_connections_active, 0);
+        assert_eq!(counts.connections_active, 0);
+        // A retained stop signal and an active handler must hold neither port.
+        let replacement = Server::bind_with_config(addr, config).unwrap();
+        assert!(signal.is_requested());
+        release.send(()).unwrap();
+        finished.recv_timeout(wait).unwrap();
+        assert!(pending.join().unwrap().is_err());
+        assert_eq!(stats.snapshot().h3_streams_active, 0);
+        drop(replacement);
     }
 }
 
@@ -349,20 +643,54 @@ fn h3_rejects_hostname_mismatch() {
     assert!(!err.to_string().is_empty());
 }
 
-/// A HEAD response has no content, so the server must not sit on the
-/// handler's streaming body before answering: a producer that keeps
-/// streaming would otherwise hold that stream (and its response) open for
-/// as long as it likes.
+/// Keep the producer alive until the response arrives. Draining the body
+/// would block a worker and prevent the response from ever reaching us.
+#[test]
+fn h3_bodyless_statuses_release_the_producer_before_replying() {
+    let (send, producers) = std::sync::mpsc::channel();
+    let base = spawn_h3_server(move |req| {
+        let status = req.uri.as_str()[1..].parse::<u16>().unwrap();
+        let (producer, body) = courierust::courierust_body::channel();
+        producer.send_bytes(b"ignored").unwrap();
+        send.send(producer).unwrap();
+        let mut response =
+            courierust::courierust_http::Response::<Body>::with_status(status.into())
+                .header("content-length", "4096")
+                .with_body(body);
+        let mut trailers = courierust::courierust_http::header::HeaderMap::new();
+        trailers.append("x-end".into(), "ignored".into());
+        response.trailers = Some(trailers);
+        response
+    });
+    let client = h3_client(1024, Duration::from_secs(5));
+    for status in [304, 204, 205] {
+        let resp = client.get(&format!("{base}/{status}")).unwrap();
+        assert_eq!(resp.status.as_u16(), status);
+        let length = resp.headers.get("content-length").map(|v| v.as_bytes());
+        assert_eq!(length, (status == 304).then_some(b"4096".as_slice()));
+        assert!(resp.trailers.is_none());
+        assert!(resp.body.collect().unwrap().is_empty());
+        assert!(producers.try_recv().unwrap().send_bytes(b"late").is_err());
+    }
+    assert_eq!(
+        client
+            .config()
+            .stats
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .h3_connections,
+        1
+    );
+}
+
 #[test]
 fn h3_head_response_does_not_wait_for_a_streaming_body() {
-    let base = spawn_h3_server(|req: Request<Body>| {
+    let (send, producers) = std::sync::mpsc::channel();
+    let base = spawn_h3_server(move |req: Request<Body>| {
         let (tx, body) = courierust::courierust_body::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(Bytes::from_static(b"chunk"));
-            // The server must never have waited for this to arrive.
-            std::thread::sleep(Duration::from_secs(5));
-            let _ = tx.send(Bytes::from_static(b"late"));
-        });
+        tx.send_bytes(b"chunk").unwrap();
+        send.send(tx).unwrap();
         let mut resp =
             courierust::courierust_http::response::Response::<Body>::with_status(200.into());
         resp.headers.insert(
@@ -372,16 +700,19 @@ fn h3_head_response_does_not_wait_for_a_streaming_body() {
             )
             .unwrap(),
         );
+        resp = resp.header("content-length", "9");
         resp.body = body;
         resp
     });
-    // Two seconds: draining the body would take five.
-    let client = h3_client(1 << 20, Duration::from_secs(2));
+    let client = h3_client(1 << 20, Duration::from_secs(5));
 
     let resp = client
         .head(&format!("{base}/stream"))
         .expect("a HEAD response must not wait for the body");
     assert_eq!(resp.status.as_u16(), 200);
+    assert_eq!(resp.headers.get("x-method").unwrap().as_bytes(), b"HEAD");
+    assert_eq!(resp.headers.get("content-length").unwrap().as_bytes(), b"9");
+    assert!(producers.try_recv().unwrap().send_bytes(b"late").is_err());
     assert!(
         resp.body.collect().unwrap().is_empty(),
         "a HEAD response has no content"

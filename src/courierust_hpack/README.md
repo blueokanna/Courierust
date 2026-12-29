@@ -1,36 +1,19 @@
 # courierust_hpack
 
-HPACK (RFC 7541) header block encoder and decoder. `no_std`, zero dependencies.
+HPACK implements HTTP/2 field compression as specified in RFC 7541. The module builds with `no_std + alloc` and has no third-party dependencies.
 
-## The part that has to be right
+## Connection state
 
-The **decoder**. HPACK is one of those formats where being "mostly correct" means being completely broken — a mis-decoded header block desynchronizes the entire connection. So the decoder is validated **byte-for-byte against the official RFC 7541 Appendix C vectors (C.2–C.6)**, and the Huffman decoder is exercised against the full spec table.
+Keep one `Encoder` for outgoing blocks and one `Decoder` for incoming blocks on each connection. All streams in a direction share the dynamic table. Process blocks in wire order, including those for streams the application has discarded.
 
-The encoder has it easy (RFC grants encoders latitude), but I still follow the canonical strategy:
+The 61-entry static table and the per-direction dynamic table share a one-based index space. A name hash filters candidates before byte comparison. The encoder uses an indexed representation for an exact match and can reuse an indexed name for a literal. Nonempty values of up to 256 bytes are eligible for incremental indexing.
 
-1. full-match → indexed;
-2. else literal-with-indexed-name, add to dynamic table if reusable;
-3. sensitive fields (`authorization`, `cookie`, ...) → never-indexed, always;
-4. Huffman when it shortens the wire form.
+`HeaderField::never_indexed` preserves the sender's indexing restriction. The encoder also applies it to `authorization`, `proxy-authorization`, `cookie` and `set-cookie`.
 
-## What's inside
+## Memory and validation
 
-- **61-entry static table + dynamic table**, with hash-accelerated index lookup.
-- **8-bit two-level table-driven Huffman decode** — the decode tables are built at compile time, and short codes take a fast path. No bit-by-bit crawling.
-- `HeaderField` carries a `never_indexed` marker, so "don't ever put this in the dynamic table" survives the round trip.
-- Encoder and decoder share the same table machinery — no two implementations to drift apart.
+HPACK and QPACK share read-only Huffman tables generated at compile time from RFC 7541 Appendix B. A symbol takes one to four lookups. The encoder computes the padded length first and writes directly to the destination when compression saves space. Indexed values borrow static storage or share the dynamic entry's `Bytes`. Returned values remain valid after eviction.
 
-## The hardening you didn't ask for
+`Decoder::new(max_table_size, max_header_list_size)` limits the dynamic table and decoded list separately. Each field costs the name and value lengths plus 32 bytes. The decoder applies the remaining budget while expanding a Huffman literal. It rejects oversized integers, invalid indices, misplaced or excessive table updates, an explicit EOS symbol and invalid padding.
 
-HPACK is a compression bomb delivery system if you're not careful. The decoder rejects:
-
-- integer overflow in prefix integers;
-- Huffman EOS codes and invalid padding;
-- dynamic-table size above the peer's SETTINGS limit;
-- header lists over the configured cap.
-
-A peer that wants to make you allocate 4 GB from a 3-byte block gets an error, not memory.
-
-## Why not just use the `hpack` crate
-
-Because this stack is `no_std` with zero deps, and because — like everything else here — it's a good way to actually *know* the format instead of trusting a dependency to have gotten it right.
+`cargo test --lib courierust_hpack` covers RFC 7541 Appendix C.2–C.6, all byte values, table updates, eviction and decoding limits. The `client_allocations` benchmark measures decoder construction separately from HTTP requests.

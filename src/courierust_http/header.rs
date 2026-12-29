@@ -6,18 +6,23 @@
 use crate::courierust_bytes::Bytes;
 use crate::courierust_error::{Error, Result};
 use crate::courierust_http::is_token;
-use alloc::boxed::Box;
+use crate::shared::Shared;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+/// HPACK and QPACK use the never-indexed representation for credentials.
+pub(crate) const SENSITIVE_NAMES: &[&str] = &[
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "set-cookie",
+];
+
 /// Case-insensitive ASCII equality for header names (RFC 9110 §5.1).
 #[inline]
 pub(crate) fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Whether every byte of `value` may appear in an HTTP field value.
@@ -51,8 +56,45 @@ pub fn is_valid_field_value(value: &[u8]) -> bool {
 
 /// An HTTP header field name. Invariant: a lowercase token (RFC 9110
 /// tchar set), so equality is a plain byte comparison.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct HeaderName(Box<str>);
+#[derive(Clone)]
+pub struct HeaderName(NameStorage);
+
+// Use the space already needed for a tagged string slice. Parsed names such
+// as content-length fit inline on 64-bit targets. No global interning table.
+const INLINE_NAME: usize = 3 * core::mem::size_of::<usize>() - 2;
+
+#[derive(Clone)]
+enum NameStorage {
+    Static(&'static str),
+    Inline { len: u8, bytes: [u8; INLINE_NAME] },
+    Shared(Shared<str>),
+}
+
+impl PartialEq for HeaderName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for HeaderName {}
+
+impl PartialOrd for HeaderName {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeaderName {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl core::hash::Hash for HeaderName {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
 
 impl HeaderName {
     /// Parse and validate from bytes; lowercases on success.
@@ -60,31 +102,48 @@ impl HeaderName {
         if !is_token(b) {
             return Err(Error::invalid_header_name());
         }
-        let mut lower = String::with_capacity(b.len());
-        for &c in b {
-            lower.push(c.to_ascii_lowercase() as char);
+        Self::normalized(b)
+    }
+
+    fn normalized(b: &[u8]) -> Result<Self> {
+        if b.len() <= INLINE_NAME {
+            let mut bytes = [0; INLINE_NAME];
+            bytes[..b.len()].copy_from_slice(b);
+            bytes[..b.len()].make_ascii_lowercase();
+            return Ok(Self(NameStorage::Inline {
+                len: b.len() as u8,
+                bytes,
+            }));
         }
-        Ok(Self(lower.into_boxed_str()))
+        let text = core::str::from_utf8(b)?;
+        let shared = if b.iter().any(u8::is_ascii_uppercase) {
+            Shared::from(text.to_ascii_lowercase())
+        } else {
+            Shared::from(text)
+        };
+        Ok(Self(NameStorage::Shared(shared)))
     }
 
     /// A static header name, validated at construction.
     #[inline]
     pub fn from_static(s: &'static str) -> Self {
-        Self::from_bytes(s.as_bytes()).expect("invalid static header name")
+        assert!(is_token(s.as_bytes()), "invalid static header name");
+        if s.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            Self::normalized(s.as_bytes()).expect("validated ASCII token")
+        } else {
+            Self(NameStorage::Static(s))
+        }
     }
 
     /// Parse a header name as it appears in an HPACK block: HTTP/2
     /// pseudo-headers (`:name`) are allowed as a leading colon followed
     /// by a token, and regular names must be lowercase tokens.
     pub fn from_hpack_bytes(b: &[u8]) -> Result<Self> {
-        if b.first() == Some(&b':') {
-            let rest = &b[1..];
-            if rest.is_empty() || !is_token(rest) || rest.iter().any(|c| c.is_ascii_uppercase()) {
-                return Err(Error::invalid_header_name());
-            }
-            return Ok(Self(core::str::from_utf8(b)?.into()));
+        let token = b.strip_prefix(b":").unwrap_or(b);
+        if !is_token(token) || token.iter().any(u8::is_ascii_uppercase) {
+            return Err(Error::invalid_header_name());
         }
-        Self::from_bytes(b)
+        Self::normalized(b)
     }
 
     /// A known lowercase header name (no validation). Allows a leading
@@ -99,38 +158,48 @@ impl HeaderName {
                     .iter()
                     .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.~".contains(&c))
         });
-        Self(s.into())
+        Self(NameStorage::Static(s))
     }
 
     /// The name as a string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
-        &self.0
+        match &self.0 {
+            NameStorage::Static(s) => s,
+            NameStorage::Shared(s) => s,
+            NameStorage::Inline { .. } => {
+                core::str::from_utf8(self.as_bytes()).expect("ASCII token")
+            }
+        }
     }
 
     /// The name as bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_bytes()
+        match &self.0 {
+            NameStorage::Static(s) => s.as_bytes(),
+            NameStorage::Shared(s) => s.as_bytes(),
+            NameStorage::Inline { len, bytes } => &bytes[..*len as usize],
+        }
     }
 
     /// Whether this is an HTTP/2 pseudo-header (`:name`).
     #[inline]
     pub fn is_pseudo(&self) -> bool {
-        self.0.starts_with(':')
+        self.as_bytes().first() == Some(&b':')
     }
 }
 
 impl fmt::Display for HeaderName {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl fmt::Debug for HeaderName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HeaderName({})", self.0)
+        write!(f, "HeaderName({})", self.as_str())
     }
 }
 
@@ -144,14 +213,13 @@ impl core::str::FromStr for HeaderName {
 
 impl From<&'static str> for HeaderName {
     fn from(s: &'static str) -> Self {
-        Self::from_bytes(s.as_bytes())
-            .unwrap_or_else(|_| panic!("invalid static header name: {s:?}"))
+        Self::from_static(s)
     }
 }
 
 impl From<HeaderName> for String {
     fn from(n: HeaderName) -> Self {
-        n.0.into()
+        n.as_str().into()
     }
 }
 
@@ -276,14 +344,13 @@ impl HeaderMap {
     /// (case-insensitive). Returns the value of the last removed field.
     pub fn insert(&mut self, name: HeaderName, value: HeaderValue) -> Option<HeaderValue> {
         let mut removed = None;
-        let mut i = 0;
-        while i < self.entries.len() {
-            if eq_ignore_ascii_case(self.entries[i].0.as_bytes(), name.as_bytes()) {
-                removed = Some(self.entries.remove(i).1);
-            } else {
-                i += 1;
+        self.entries.retain_mut(|(n, v)| {
+            if *n != name {
+                return true;
             }
-        }
+            removed = Some(core::mem::replace(v, HeaderValue(Bytes::new())));
+            false
+        });
         self.entries.push((name, value));
         removed
     }
@@ -313,7 +380,10 @@ impl HeaderMap {
     }
 
     /// All values for `name` (case-insensitive).
-    pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a HeaderValue> + 'a {
+    pub fn get_all<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl DoubleEndedIterator<Item = &'a HeaderValue> + 'a {
         self.entries
             .iter()
             .filter(move |(n, _)| eq_ignore_ascii_case(n.as_bytes(), name.as_bytes()))
@@ -328,17 +398,15 @@ impl HeaderMap {
     /// Remove all fields named `name`; returns the first removed value.
     pub fn remove(&mut self, name: &str) -> Option<HeaderValue> {
         let mut removed = None;
-        let mut i = 0;
-        while i < self.entries.len() {
-            if eq_ignore_ascii_case(self.entries[i].0.as_bytes(), name.as_bytes()) {
-                let (_, v) = self.entries.remove(i);
-                if removed.is_none() {
-                    removed = Some(v);
-                }
-            } else {
-                i += 1;
+        self.entries.retain_mut(|(n, v)| {
+            if !eq_ignore_ascii_case(n.as_bytes(), name.as_bytes()) {
+                return true;
             }
-        }
+            if removed.is_none() {
+                removed = Some(core::mem::replace(v, HeaderValue(Bytes::new())));
+            }
+            false
+        });
         removed
     }
 
@@ -428,6 +496,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn header_storage_does_not_affect_key_identity() {
+        for text in ["host", "x-custom-header-with-a-long-dynamic-name"] {
+            let name = HeaderName::from_static(text);
+            let dynamic = HeaderName::from_bytes(text.to_ascii_uppercase().as_bytes()).unwrap();
+            assert_eq!(name, dynamic);
+            assert_eq!(name.cmp(&dynamic), core::cmp::Ordering::Equal);
+            assert_eq!(name.as_bytes().as_ptr(), text.as_ptr());
+            if text.len() > INLINE_NAME {
+                let copy = dynamic.clone();
+                assert_eq!(dynamic.as_bytes().as_ptr(), copy.as_bytes().as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn removal_preserves_order_and_returns_the_documented_duplicate() {
+        let mut map = HeaderMap::new();
+        for (name, val) in [("a", "1"), ("b", "2"), ("a", "3"), ("c", "4")] {
+            map.append(name.into(), val.into());
+        }
+        assert_eq!(map.clone().remove("A").unwrap().as_bytes(), b"1");
+        assert_eq!(map.insert("A".into(), "5".into()).unwrap().as_bytes(), b"3");
+        assert_eq!(
+            map.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+    }
+
+    #[test]
     fn header_name_lowercases_and_validates() {
         assert_eq!(
             HeaderName::from_bytes(b"Content-Type").unwrap().as_str(),
@@ -435,6 +532,9 @@ mod tests {
         );
         assert!(HeaderName::from_bytes(b"bad name").is_err());
         assert!(HeaderName::from_bytes(b"").is_err());
+        for invalid in ["X-Foo", ":Method", ":", "::method"] {
+            assert!(HeaderName::from_hpack_bytes(invalid.as_bytes()).is_err());
+        }
     }
 
     #[test]

@@ -270,8 +270,16 @@ pub fn body_length(
             None => return Err(Error::protocol("unsupported transfer-encoding")),
         }
     }
-    let cls: Vec<&HeaderValue> = headers.get_all("content-length").collect();
-    if !cls.is_empty() {
+    if let Some(first) = content_length(headers)? {
+        return Ok(BodyLen::Length(first));
+    }
+    Ok(BodyLen::None)
+}
+
+/// Validate all Content-Length fields, including repeated values.
+pub(crate) fn content_length(headers: &HeaderMap) -> Result<Option<usize>> {
+    let mut cls = headers.get_all("content-length");
+    if let Some(value) = cls.next() {
         // `Content-Length = 1*DIGIT` (RFC 9110 §8.6) and the surrounding
         // OWS is already gone (`split_header`), so anything but digits — a
         // sign, an inner space — is a spelling this stack would accept and
@@ -284,27 +292,15 @@ pub fn body_length(
             }
             s.parse::<usize>().ok()
         };
-        let first = parse_len(cls[0]).ok_or_else(|| Error::protocol("invalid content-length"))?;
-        for v in cls.iter().skip(1) {
+        let first = parse_len(value).ok_or_else(|| Error::protocol("invalid content-length"))?;
+        for v in cls {
             if parse_len(v) != Some(first) {
                 return Err(Error::protocol("conflicting content-length"));
             }
         }
-        return Ok(BodyLen::Length(first));
+        return Ok(Some(first));
     }
-    if let Some(m) = method {
-        if *m == Method::HEAD {
-            return Ok(BodyLen::None);
-        }
-        // Requests without Content-Length/chunked have no body.
-        return Ok(BodyLen::None);
-    }
-    if let Some(s) = status {
-        if s.is_informational() || s == StatusCode::NO_CONTENT || s == StatusCode::NOT_MODIFIED {
-            return Ok(BodyLen::None);
-        }
-    }
-    Ok(BodyLen::None)
+    Ok(None)
 }
 
 /// Append exactly `total` bytes from `reader` into `out` (which must
@@ -481,6 +477,22 @@ pub fn write_request_head(
     version: Version,
     headers: &HeaderMap,
 ) -> Result<()> {
+    write_request_fields(
+        out,
+        method,
+        target,
+        version,
+        headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())),
+    )
+}
+
+pub(crate) fn write_request_fields<'a>(
+    out: &mut Vec<u8>,
+    method: &Method,
+    target: &PathAndQuery,
+    version: Version,
+    fields: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<()> {
     #[cfg(feature = "std")]
     let head_start = out.len();
     out.extend_from_slice(method.as_str().as_bytes());
@@ -489,7 +501,7 @@ pub fn write_request_head(
     out.push(b' ');
     out.extend_from_slice(version.wire_str().as_bytes());
     out.extend_from_slice(b"\r\n");
-    write_headers(out, headers)?;
+    write_fields(out, fields)?;
     #[cfg(feature = "std")]
     if let Ok(path) = std::env::var("COURIERUST_DUMP_REQUEST") {
         use std::io::Write as _;
@@ -527,19 +539,26 @@ pub fn write_response_head(
 
 /// Serialize header fields (validated) into `out`.
 pub fn write_headers(out: &mut Vec<u8>, headers: &HeaderMap) -> Result<()> {
-    for (n, v) in headers.iter() {
-        if n.is_pseudo() {
+    write_fields(out, headers.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))
+}
+
+fn write_fields<'a>(
+    out: &mut Vec<u8>,
+    fields: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<()> {
+    for (name, value) in fields {
+        if name.starts_with(':') {
             continue; // pseudo-headers are not serialized in HTTP/1
         }
-        if v.as_bytes()
-            .iter()
-            .any(|&c| c == b'\r' || c == b'\n' || c == 0)
-        {
+        if !crate::courierust_http::is_token(name.as_bytes()) {
+            return Err(Error::invalid_header_name());
+        }
+        if !crate::courierust_http::header::is_valid_field_value(value) {
             return Err(Error::invalid_header_value());
         }
-        out.extend_from_slice(n.as_str().as_bytes());
+        out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
-        out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(value);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -611,30 +630,31 @@ fn put_hex_usize(out: &mut Vec<u8>, mut v: usize) {
     out.extend_from_slice(&buf[i..]);
 }
 
-/// Whether a `Connection` header value contains the exact comma-separated
-/// token `tok` (RFC 9110 §7.6.1). Substring matching here is a bug:
-/// `Connection: keep-aliveX` is not a keep-alive request, and
-/// `Connection: closex` is not a close request.
-fn connection_has_token(value: &str, tok: &str) -> bool {
-    value.split(',').any(|t| t.trim().eq_ignore_ascii_case(tok))
+/// Combine repeated Connection fields before applying token semantics
+/// (RFC 9110 §7.6.1). Borrow each token directly from its field line.
+pub(crate) fn connection_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all("connection")
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
 }
 
-/// Whether a response indicates connection close.
+/// Whether a request or response contains the `close` connection option.
 pub fn wants_close(headers: &HeaderMap) -> bool {
-    headers
-        .get("connection")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| connection_has_token(v, "close"))
-        .unwrap_or(false)
+    connection_tokens(headers).any(|token| token.eq_ignore_ascii_case("close"))
 }
 
 /// Whether the request asked for keep-alive.
 pub fn keep_alive_requested(version: Version, headers: &HeaderMap) -> bool {
-    match headers.get("connection").and_then(|v| v.to_str().ok()) {
-        Some(c) if connection_has_token(c, "close") => false,
-        Some(c) if connection_has_token(c, "keep-alive") => true,
-        _ => version == Version::HTTP_11,
+    let mut keep_alive = version == Version::HTTP_11;
+    for token in connection_tokens(headers) {
+        if token.eq_ignore_ascii_case("close") {
+            return false;
+        }
+        keep_alive |= token.eq_ignore_ascii_case("keep-alive");
     }
+    keep_alive
 }
 
 /// A URL-unsafe check: headers we must never forward on the wire.
@@ -1040,5 +1060,8 @@ mod tests {
         );
         let ok = headers(&[("connection", "keep-alive")]);
         assert!(keep_alive_requested(Version::HTTP_10, &ok));
+        let split = headers(&[("connection", "keep-alive"), ("connection", "ClOsE")]);
+        assert!(wants_close(&split));
+        assert!(!keep_alive_requested(Version::HTTP_11, &split));
     }
 }

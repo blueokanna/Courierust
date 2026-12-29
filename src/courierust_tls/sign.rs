@@ -48,11 +48,6 @@ pub(crate) fn key_type(key_der: &[u8]) -> TlsResult<IdentityKeyType> {
     }
 }
 
-/// Determine the key type of an [`Identity`].
-pub(crate) fn identity_key_type(identity: &Identity) -> TlsResult<IdentityKeyType> {
-    key_type(&identity.private_key)
-}
-
 /// Whether `key_der` is the private key behind `leaf`'s public key.
 ///
 /// The check is a sign/verify round trip against the certificate's own
@@ -158,7 +153,7 @@ pub(crate) fn key_matches_certificate(leaf: &super::x509::Certificate, key_der: 
 /// need a SHA-512 suite, which the TLS 1.3 profile does not offer, so
 /// there is no compatible suite (mirrors rustls).
 pub(crate) fn tls13_suite_hash_pref(identity: &Identity) -> Option<SuiteHash> {
-    match identity_key_type(identity).ok()? {
+    match identity.key_type()? {
         IdentityKeyType::Rsa | IdentityKeyType::Ed25519 => None,
         IdentityKeyType::Ecdsa(Curve::P256) => Some(SuiteHash::Sha256),
         IdentityKeyType::Ecdsa(Curve::P384) => Some(SuiteHash::Sha384),
@@ -175,7 +170,7 @@ pub(crate) fn sign_tls12_server_key_exchange(
     identity: &Identity,
     message: &[u8],
 ) -> TlsResult<Option<(u8, u8, Vec<u8>)>> {
-    let key = parse_private_key(&identity.private_key)?;
+    let key = parse_private_key(identity.private_key())?;
     match key {
         ParsedKey::Rsa { n, e, d } => {
             let mut h = Sha256::new();
@@ -231,7 +226,7 @@ pub(crate) fn sign_cert_verify(
     message: &[u8],
     suite: CipherSuite,
 ) -> TlsResult<Option<(u16, Vec<u8>)>> {
-    let key = parse_private_key(&identity.private_key)?;
+    let key = parse_private_key(identity.private_key())?;
     match key {
         ParsedKey::Rsa { n, e, d } => {
             let (scheme_pss, scheme_pkcs1, salt_len, digest_info) = match suite.hash() {

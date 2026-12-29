@@ -335,12 +335,6 @@ impl KeySchedule {
         &self.s_ap
     }
 
-    /// The `finished_key` for a traffic secret (RFC 8446 §4.4.4).
-    pub(crate) fn finished_key(&self, secret: &[u8]) -> Vec<u8> {
-        let h = self.suite.hash();
-        expand_secret(h, secret, b"finished", &[], h.hash_len())
-    }
-
     /// The negotiated cipher suite.
     pub(crate) fn suite(&self) -> CipherSuite {
         self.suite

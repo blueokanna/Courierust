@@ -2,6 +2,22 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+/// Conditional read-modify-write for counters with terminal states. This
+/// works on Rust 1.78 and avoids relying on the fetch_update/try_update rename.
+pub(crate) fn update_if(
+    counter: &AtomicUsize,
+    next: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        let desired = next(current)?;
+        match counter.compare_exchange_weak(current, desired, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(previous) => return Some(previous),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Subtract without wrapping, retrying when another thread changes the counter.
 pub(crate) fn saturating_sub(counter: &AtomicUsize, amount: usize, ordering: Ordering) {
     let failure = match ordering {

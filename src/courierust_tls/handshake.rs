@@ -9,6 +9,7 @@ use super::crypto::hmac::hmac;
 use super::crypto::x25519;
 use super::key_schedule::{CipherSuite, KeySchedule, TrafficKeys, Transcript};
 use super::record::*;
+use super::session::{self, EXT_PRE_SHARED_KEY, EXT_PSK_KEY_EXCHANGE_MODES};
 use super::{TlsError, TlsResult};
 use crate::courierust_fingerprint::profile::TlsProfile;
 use alloc::string::String;
@@ -168,6 +169,9 @@ fn parse_extensions(body: &[u8]) -> Option<Vec<Ext<'_>>> {
     let mut c = Cur::new(body);
     let total = c.u16()? as usize;
     let ext_bytes = c.take(total)?;
+    if !c.done() {
+        return None;
+    }
     let mut out = Vec::new();
     let mut e = Cur::new(ext_bytes);
     while !e.done() {
@@ -357,7 +361,7 @@ fn build_profiled_client_hello(
                 v
             }
             0x0005 => vec![1, 0, 0, 0, 0],
-            0x002d => vec![1, 1],
+            EXT_PSK_KEY_EXCHANGE_MODES => vec![1, 1],
             0xff01 => vec![0x00],
             0x001b => vec![0x02, 0x00, 0x02],
             0x44cd => vec![0x00, 0x03, 0x02, b'h', b'2'],
@@ -515,6 +519,11 @@ pub(crate) fn build_client_hello_negotiated(
             None => ks.extend_from_slice(&[0x00, 0x00]),
         }
         exts.push((EXT_KEY_SHARE, ks));
+        if transport_params.is_none() {
+            // RFC 8446 §4.2.9. Advertise psk_dhe_ke on the initial TCP
+            // handshake as well, so the server may issue tickets.
+            exts.push((EXT_PSK_KEY_EXCHANGE_MODES, vec![1, 1]));
+        }
     }
 
     if !alpn.is_empty() {
@@ -576,8 +585,13 @@ pub(crate) fn server_hello_negotiates_tls13(body: &[u8]) -> bool {
     false
 }
 
-/// Whether a ClientHello offers TLS 1.3 (`supported_versions` has 0x0304).
-pub(crate) fn client_hello_offers_tls13(body: &[u8]) -> TlsResult<bool> {
+pub(super) struct ClientHelloFields<'a> {
+    session_id: &'a [u8],
+    suites: &'a [u8],
+    pub(super) extensions: &'a [u8],
+}
+
+pub(super) fn client_hello_fields(body: &[u8]) -> TlsResult<ClientHelloFields<'_>> {
     let mut c = Cur::new(body);
     if c.u16().is_none() || c.take(32).is_none() {
         return Err(TlsError::Protocol("bad CH".into()));
@@ -586,19 +600,31 @@ pub(crate) fn client_hello_offers_tls13(body: &[u8]) -> TlsResult<bool> {
     if sid_len > 32 {
         return Err(TlsError::Protocol("bad CH sid".into()));
     }
-    c.take(sid_len)
+    let session_id = c
+        .take(sid_len)
         .ok_or_else(|| TlsError::Protocol("bad CH".into()))?;
     let suites_len = c.u16().ok_or_else(|| TlsError::Protocol("bad CH".into()))? as usize;
     if suites_len < 2 || suites_len % 2 != 0 {
         return Err(TlsError::Protocol("bad CH suites".into()));
     }
-    c.take(suites_len)
+    let suites = c
+        .take(suites_len)
         .ok_or_else(|| TlsError::Protocol("bad CH".into()))?;
     let comp_len = c.u8().ok_or_else(|| TlsError::Protocol("bad CH".into()))? as usize;
     c.take(comp_len)
         .ok_or_else(|| TlsError::Protocol("bad CH".into()))?;
-    let exts =
-        parse_extensions(c.rest()).ok_or_else(|| TlsError::Protocol("bad CH exts".into()))?;
+    Ok(ClientHelloFields {
+        session_id,
+        suites,
+        extensions: c.rest(),
+    })
+}
+
+/// Whether a ClientHello offers TLS 1.3 (`supported_versions` has 0x0304).
+pub(crate) fn client_hello_offers_tls13(body: &[u8]) -> TlsResult<bool> {
+    let fields = client_hello_fields(body)?;
+    let exts = parse_extensions(fields.extensions)
+        .ok_or_else(|| TlsError::Protocol("bad CH exts".into()))?;
     for e in exts {
         if e.ext_type == EXT_SUPPORTED_VERSIONS {
             let mut v = Cur::new(e.content);
@@ -691,12 +717,12 @@ pub(crate) fn parse_server_hello(body: &[u8]) -> TlsResult<ServerHelloInfo> {
                 }
                 saw_supported_versions = true;
             }
-            super::session::EXT_PRE_SHARED_KEY => {
+            EXT_PRE_SHARED_KEY => {
                 let mut v = Cur::new(e.content);
                 let selected = v
                     .u16()
                     .ok_or_else(|| TlsError::Protocol("bad SH psk".into()))?;
-                if selected != 0 {
+                if selected != 0 || resumed {
                     return Err(TlsError::Protocol("server selected unknown PSK".into()));
                 }
                 if !v.done() {
@@ -1044,8 +1070,14 @@ pub(crate) fn finished_verify_data(
     secret: &[u8],
     transcript_hash: &[u8],
 ) -> Vec<u8> {
-    let fk = ks.finished_key(secret);
-    let mut d = ks.suite().hash().new_digest();
+    verify_data(ks.suite(), secret, transcript_hash)
+}
+
+/// Both Finished and PSK binders use the Finished MAC (RFC 8446 §4.4.4).
+pub(super) fn verify_data(suite: CipherSuite, secret: &[u8], transcript_hash: &[u8]) -> Vec<u8> {
+    let hash = suite.hash();
+    let fk = super::key_schedule::expand_secret(hash, secret, b"finished", &[], hash.hash_len());
+    let mut d = hash.new_digest();
     hmac(d.as_mut(), &fk, transcript_hash)
 }
 
@@ -1127,9 +1159,9 @@ impl ClientHandshake {
                 .psk
                 .clone()
                 .ok_or_else(|| TlsError::Protocol("server resumed without a PSK offer".into()))?;
-            if psk_suite != sh.suite {
+            if psk_suite.hash() != sh.suite.hash() {
                 return Err(TlsError::Protocol(
-                    "resumption cipher suite does not match the PSK".into(),
+                    "resumption cipher suite hash does not match the PSK".into(),
                 ));
             }
             KeySchedule::handshake_with_psk(sh.suite, &shared, &psk, &th)
@@ -1251,7 +1283,7 @@ impl ClientHandshake {
         if let Some(schemes) = client_auth {
             client_flight = match &self.identity {
                 Some(identity) => {
-                    let cert = build_certificate(&[], &identity.cert_chain);
+                    let cert = build_certificate(&[], identity.cert_chain());
                     transcript.update(&cert);
                     let cv_hash = transcript.current_hash();
                     let content = cert_verify_message(&cv_hash, true);
@@ -1324,7 +1356,7 @@ fn cv_body(messages: &[(u8, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// Constant-time comparison.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1357,82 +1389,56 @@ impl ServerHandshake {
     >(
         &self,
         io: &mut super::TlsIo<R, W>,
-        ch_body: &[u8],
+        first_hello: &[u8],
     ) -> TlsResult<HandshakeResult> {
         let suite_hash_pref = super::sign::tls13_suite_hash_pref(&self.identity);
+        let ch_body = &first_hello[4..];
         let mut ch = parse_client_hello(ch_body, suite_hash_pref)?;
         let mut transcript = Transcript::new(ch.suite.hash());
-        let mut resume_body: Vec<u8> = ch_body.to_vec();
-        let mut hrr_prefix: Option<(Vec<u8>, Vec<u8>)> = None;
-        if ch.key_share.is_none() {
+        let retry;
+        let hello = if ch.key_share.is_none() {
             if !ch.x25519_in_groups {
                 return Err(TlsError::Protocol(
                     "no mutually supported key exchange group".into(),
                 ));
             }
+            let immutable = retry_hash(ch_body, ch.suite, false)?;
             let hrr = build_hello_retry_request(ch.suite, &ch.session_id);
             io.write_plaintext_record(CONTENT_HANDSHAKE, &hrr)?;
-            let (ct2, ch2) = io.read_plaintext_record()?;
-            if ct2 != CONTENT_HANDSHAKE || ch2.len() < 4 || ch2[0] != HS_CLIENT_HELLO {
-                return Err(TlsError::Protocol("expected a retried ClientHello".into()));
-            }
-            let ch2_body = ch2[4..].to_vec();
-            let ch2_info = parse_client_hello(&ch2_body, suite_hash_pref)?;
-            let ch2_share = ch2_info.key_share.ok_or_else(|| {
-                TlsError::Protocol("retried ClientHello lacks an X25519 share".into())
-            })?;
-            if ch2_info.suite != ch.suite {
+            retry = io.read_client_hello(true)?;
+            let ch2_info = parse_client_hello(&retry[4..], suite_hash_pref)?;
+            if ch2_info.suite != ch.suite
+                || (ch.psk.is_none() && ch2_info.psk.is_some())
+                || retry_hash(&retry[4..], ch.suite, true)? != immutable
+            {
                 return Err(TlsError::Protocol(
-                    "retried ClientHello changed the cipher suite".into(),
+                    "retried ClientHello changed negotiation parameters".into(),
                 ));
             }
-            let ch1_msg = encode_hs(HS_CLIENT_HELLO, ch_body);
-            transcript.update(&message_hash_message(&ch1_msg, ch.suite));
+            transcript.update(&message_hash_message(first_hello, ch.suite));
             transcript.update(&hrr);
-            transcript.update(&encode_hs(HS_CLIENT_HELLO, &ch2_body));
-            ch.key_share = Some(ch2_share);
-            ch.session_id = ch2_info.session_id;
-            ch.server_name = ch2_info.server_name;
-            ch.alpn = ch2_info.alpn;
-            ch.transport_params = ch2_info.transport_params;
-            resume_body = ch2_body;
-            hrr_prefix = Some((ch1_msg, hrr));
+            ch = ch2_info;
+            &retry
         } else {
-            transcript.update(&encode_hs(HS_CLIENT_HELLO, ch_body));
-        }
+            first_hello
+        };
 
-        let mut resumed = false;
-        let mut resume_psk: Option<Vec<u8>> = None;
-        if let Some(offer) = super::session::parse_pre_shared_key(&resume_body)? {
-            if let Some(key) = self.ticket_key {
-                if let Ok((ticket_suite, psk)) =
-                    super::session::decrypt_ticket(&key, &offer.ticket, self.now)
-                {
-                    let binder_ok = match &hrr_prefix {
-                        Some((ch1, hrr)) => super::session::verify_binder_hrr(
-                            ch1,
-                            hrr,
-                            &resume_body,
-                            &offer,
-                            ch.suite,
-                            &psk,
-                        ),
-                        None => super::session::verify_binder(&resume_body, &offer, ch.suite, &psk),
-                    };
-                    // A required client certificate cannot be asked for in
-                    // a resumed handshake (RFC 8446 §4.3.2), so decline the
-                    // PSK and fall back to a full handshake.
-                    let cert_owed = self
-                        .client_auth
-                        .as_ref()
-                        .is_some_and(|auth| auth.is_required());
-                    if ticket_suite == ch.suite && binder_ok && !cert_owed {
-                        resumed = true;
-                        resume_psk = Some(psk);
-                    }
-                }
+        // RFC 8446 §4.3.2 forbids CertificateRequest in a PSK handshake.
+        let cert_owed = self
+            .client_auth
+            .as_ref()
+            .is_some_and(|auth| auth.is_required());
+        let ticket_key = self.ticket_key.filter(|_| ch.psk_dhe);
+        let resume_psk = match (ch.psk, ticket_key) {
+            (Some(offer), Some(key)) if !cert_owed => {
+                offer.resume(&key, self.now, ch.suite, hello, &mut transcript)?
             }
-        }
+            _ => {
+                transcript.update(hello);
+                None
+            }
+        };
+        let resumed = resume_psk.is_some();
 
         let ch_share = ch
             .key_share
@@ -1444,20 +1450,14 @@ impl ServerHandshake {
         validate_shared_secret(&shared)?;
         let mut random = [0u8; 32];
         fill_entropy(&mut random)?;
-        let sh = if resumed {
-            super::session::build_server_hello_psk(&random, &s_pub, ch.suite, &ch.session_id)
-        } else {
-            build_server_hello(&random, &s_pub, ch.suite, &ch.session_id)
-        };
+        let sh = build_server_hello(&random, &s_pub, ch.suite, &ch.session_id, resumed);
         io.write_plaintext_record(CONTENT_HANDSHAKE, &sh)?;
-        let sh_body = sh[4..].to_vec();
-        transcript.update(&encode_hs(HS_SERVER_HELLO, &sh_body));
+        transcript.update(&sh);
 
         let th = transcript.current_hash();
-        let mut ks = match (resumed, &resume_psk) {
-            (true, Some(psk)) => KeySchedule::handshake_with_psk(ch.suite, &shared, psk, &th),
-            (true, None) => return Err(TlsError::Internal("resumed without a PSK".into())),
-            (false, _) => KeySchedule::handshake(ch.suite, &shared, &th),
+        let mut ks = match resume_psk {
+            Some(psk) => KeySchedule::handshake_with_psk(ch.suite, &shared, &psk, &th),
+            None => KeySchedule::handshake(ch.suite, &shared, &th),
         };
 
         let mut ee_body = Vec::new();
@@ -1492,7 +1492,7 @@ impl ServerHandshake {
                 .as_ref()
                 .map(|_| build_certificate_request(&[]))
         };
-        let cert = (!resumed).then(|| build_certificate(&[], &self.identity.cert_chain));
+        let cert = (!resumed).then(|| build_certificate(&[], self.identity.cert_chain()));
         transcript.update(&ee);
         if let Some(cr) = &cr {
             transcript.update(cr);
@@ -1665,16 +1665,8 @@ impl ServerHandshake {
 
         io.reset_sequences();
 
-        if let Some(key) = self.ticket_key {
-            let mut nonce = [0u8; 8];
-            fill_entropy(&mut nonce)?;
-            let psk = ks.resumption_psk(&transcript.current_hash(), &nonce);
-            let ticket = super::session::encrypt_ticket(&key, ch.suite, &psk, self.now);
-            let msg = super::session::build_new_session_ticket(
-                super::session::SESSION_LIFETIME_SECS as u32,
-                &nonce,
-                &ticket,
-            );
+        if let Some(key) = ticket_key {
+            let msg = session::issue_ticket(&key, &ks, &transcript, self.now)?;
             io.write_encrypted_record(ch.suite, &write, CONTENT_HANDSHAKE, &msg)?;
         }
 
@@ -1710,7 +1702,7 @@ fn send_alert<R: crate::courierust_io::Read, W: crate::courierust_io::Write>(
 }
 
 /// Parsed ClientHello essentials.
-pub(crate) struct ClientHelloInfo {
+pub(crate) struct ClientHelloInfo<'a> {
     pub(crate) suite: CipherSuite,
     /// The client's X25519 key share, when one was offered.
     pub(crate) key_share: Option<[u8; 32]>,
@@ -1725,6 +1717,8 @@ pub(crate) struct ClientHelloInfo {
     pub(crate) session_id: Vec<u8>,
     /// QUIC transport parameters, when present.
     pub(crate) transport_params: Option<Vec<u8>>,
+    psk_dhe: bool,
+    psk: Option<session::PskOffer<'a>>,
 }
 
 /// Parse a ClientHello. `suite_hash_pref` (derived from the server
@@ -1732,47 +1726,38 @@ pub(crate) struct ClientHelloInfo {
 pub(crate) fn parse_client_hello(
     body: &[u8],
     suite_hash_pref: Option<super::key_schedule::SuiteHash>,
-) -> TlsResult<ClientHelloInfo> {
-    let mut c = Cur::new(body);
-    // legacy_version
-    c.u16().ok_or_else(|| TlsError::Protocol("bad CH".into()))?;
-    c.take(32)
-        .ok_or_else(|| TlsError::Protocol("bad CH".into()))?; // random
-    let sid_len = c.u8().ok_or_else(|| TlsError::Protocol("bad CH".into()))? as usize;
-    if sid_len > 32 {
-        return Err(TlsError::Protocol("bad CH sid".into()));
-    }
-    let session_id = c
-        .take(sid_len)
-        .ok_or_else(|| TlsError::Protocol("bad CH".into()))?
-        .to_vec();
-    // cipher suites
-    let suites_len = c.u16().ok_or_else(|| TlsError::Protocol("bad CH".into()))? as usize;
-    if suites_len < 2 || suites_len % 2 != 0 {
-        return Err(TlsError::Protocol("bad CH suites".into()));
-    }
-    let suites = c
-        .take(suites_len)
-        .ok_or_else(|| TlsError::Protocol("bad CH".into()))?;
-    let mut offered: Vec<u16> = Vec::new();
-    for w in suites.chunks(2) {
-        offered.push(u16::from_be_bytes([w[0], w[1]]));
-    }
-    // compression
-    let comp_len = c.u8().ok_or_else(|| TlsError::Protocol("bad CH".into()))? as usize;
-    c.take(comp_len)
-        .ok_or_else(|| TlsError::Protocol("bad CH".into()))?;
-
-    let exts =
-        parse_extensions(c.rest()).ok_or_else(|| TlsError::Protocol("bad CH exts".into()))?;
+) -> TlsResult<ClientHelloInfo<'_>> {
+    let fields = client_hello_fields(body)?;
+    let exts = parse_extensions(fields.extensions)
+        .ok_or_else(|| TlsError::Protocol("bad CH exts".into()))?;
     let mut key_share = None;
     let mut x25519_in_groups = false;
     let mut server_name = None;
     let mut client_alpn: Vec<Vec<u8>> = Vec::new();
     let mut saw_versions = false;
     let mut transport_params = None;
+    let mut psk_dhe = None;
+    let mut psk = None;
     for e in exts {
+        if psk.is_some() {
+            return Err(TlsError::Protocol("pre_shared_key must be last".into()));
+        }
         match e.ext_type {
+            EXT_PSK_KEY_EXCHANGE_MODES => {
+                let Some((&len, modes)) = e.content.split_first() else {
+                    return Err(TlsError::Protocol("empty PSK modes".into()));
+                };
+                if psk_dhe.is_some() || len == 0 || usize::from(len) != modes.len() {
+                    return Err(TlsError::Protocol("invalid PSK modes".into()));
+                }
+                psk_dhe = Some(modes.contains(&1));
+            }
+            EXT_PRE_SHARED_KEY => {
+                if psk_dhe.is_none() {
+                    return Err(TlsError::Protocol("missing psk_key_exchange_modes".into()));
+                }
+                psk = Some(session::PskOffer::parse(e.content)?);
+            }
             EXT_SUPPORTED_VERSIONS => {
                 let mut v = Cur::new(e.content);
                 let list_len = v.u8().ok_or_else(|| TlsError::Protocol("bad CH".into()))? as usize;
@@ -1823,7 +1808,10 @@ pub(crate) fn parse_client_hello(
                     let k = lc
                         .take(klen)
                         .ok_or_else(|| TlsError::Protocol("bad CH".into()))?;
-                    if group == GROUP_X25519 && klen == 32 {
+                    if group == GROUP_X25519 {
+                        if klen != 32 || key_share.is_some() {
+                            return Err(TlsError::Protocol("invalid X25519 key share".into()));
+                        }
                         let mut ks = [0u8; 32];
                         ks.copy_from_slice(k);
                         key_share = Some(ks);
@@ -1885,16 +1873,23 @@ pub(crate) fn parse_client_hello(
         .iter()
         .copied()
         .filter(|s| suite_hash_pref.map_or(true, |h| s.hash() == h))
-        .find(|s| offered.contains(&s.wire()))
+        .find(|s| {
+            fields
+                .suites
+                .chunks_exact(2)
+                .any(|pair| pair == s.wire().to_be_bytes())
+        })
         .ok_or_else(|| TlsError::Protocol("no shared cipher suite".into()))?;
     Ok(ClientHelloInfo {
         suite,
         key_share,
         x25519_in_groups,
-        session_id,
+        session_id: fields.session_id.to_vec(),
         server_name,
         alpn: client_alpn,
         transport_params,
+        psk_dhe: psk_dhe.unwrap_or(false),
+        psk,
     })
 }
 
@@ -1982,6 +1977,46 @@ pub(crate) fn parse_hello_retry_request(body: &[u8]) -> Result<HrrInfo, TlsError
     Ok(HrrInfo { selected_group })
 }
 
+/// Bind the immutable parts of a TCP or QUIC ClientHello across a TLS retry
+/// (RFC 8446 §4.1.2). Retain only a digest while waiting for the peer.
+pub(crate) fn retry_hash(body: &[u8], suite: CipherSuite, second: bool) -> TlsResult<Vec<u8>> {
+    let fields = client_hello_fields(body)?;
+    let mut hash = suite.hash().new_digest();
+    hash.update(&body[..body.len() - fields.extensions.len()]);
+    let bad = || TlsError::Protocol("invalid ClientHello for TLS retry".into());
+    let mut cursor = Cur::new(fields.extensions);
+    if cursor.u16().ok_or_else(bad)? as usize != cursor.rest().len() {
+        return Err(bad());
+    }
+    let mut saw_share = false;
+    while !cursor.done() {
+        let start = cursor.pos;
+        let kind = cursor.u16().ok_or_else(bad)?;
+        let len = cursor.u16().ok_or_else(bad)? as usize;
+        let value = cursor.take(len).ok_or_else(bad)?;
+        match kind {
+            EXT_KEY_SHARE => {
+                // A second ClientHello must carry exactly the requested share.
+                if saw_share
+                    || (second && (len != 38 || !value.starts_with(&[0, 36, 0, 29, 0, 32])))
+                {
+                    return Err(bad());
+                }
+                saw_share = true;
+            }
+            0x0015 if value.iter().all(|&b| b == 0) => {} // padding
+            0x002a if !second && value.is_empty() => {}   // early_data
+            EXT_COOKIE | 0x002a | 0x0015 => return Err(bad()),
+            EXT_PRE_SHARED_KEY => {} // ages and binders can change
+            _ => hash.update(&fields.extensions[start..cursor.pos]),
+        }
+    }
+    if !saw_share {
+        return Err(bad());
+    }
+    Ok(hash.finalize())
+}
+
 /// Build a HelloRetryRequest requesting an X25519 share and echoing the
 /// client's session id (RFC 8446 §4.1.4).
 pub(crate) fn build_hello_retry_request(suite: CipherSuite, session_id: &[u8]) -> Vec<u8> {
@@ -2010,7 +2045,7 @@ pub(crate) fn build_hello_retry_request(suite: CipherSuite, session_id: &[u8]) -
 
 /// RFC 8446 §4.4.1: the synthetic `message_hash` message carrying
 /// Hash(ClientHello1), which replaces it in the transcript.
-fn message_hash_message(ch1: &[u8], suite: CipherSuite) -> Vec<u8> {
+pub(crate) fn message_hash_message(ch1: &[u8], suite: CipherSuite) -> Vec<u8> {
     let mut d = suite.hash().new_digest();
     d.update(ch1);
     let h = d.finalize();
@@ -2024,17 +2059,7 @@ pub(crate) fn build_server_hello(
     key_share: &[u8; 32],
     suite: CipherSuite,
     session_id: &[u8],
-) -> Vec<u8> {
-    build_server_hello_with_transport_params(random, key_share, suite, session_id, None)
-}
-
-/// Build a ServerHello with optional QUIC transport parameters.
-pub(crate) fn build_server_hello_with_transport_params(
-    random: &[u8; 32],
-    key_share: &[u8; 32],
-    suite: CipherSuite,
-    session_id: &[u8],
-    transport_params: Option<&[u8]>,
+    resumed: bool,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
@@ -2054,8 +2079,8 @@ pub(crate) fn build_server_hello_with_transport_params(
     let mut versions = Vec::new();
     versions.extend_from_slice(&[0x03, 0x04]);
     exts.push((EXT_SUPPORTED_VERSIONS, versions));
-    if let Some(params) = transport_params {
-        exts.push((EXT_QUIC_TRANSPORT_PARAMETERS, params.to_vec()));
+    if resumed {
+        exts.push((EXT_PRE_SHARED_KEY, vec![0, 0])); // selected_identity = 0
     }
 
     let mut ext_bytes = Vec::new();

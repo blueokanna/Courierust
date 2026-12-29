@@ -7,6 +7,7 @@
 
 use crate::courierust_tls::TlsError;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// A DER-encoded certificate.
@@ -318,29 +319,35 @@ pub struct RootCert {
     pub der: Vec<u8>,
 }
 
-/// A store of trust anchors.
+/// A store of trust anchors. Clones share immutable DER data until a
+/// caller adds a root. An empty store requires no heap allocation.
 #[derive(Debug, Clone, Default)]
 pub struct RootStore {
-    roots: Vec<RootCert>,
+    roots: Option<Arc<Vec<RootCert>>>,
 }
 
 impl RootStore {
     /// An empty store (nothing is trusted).
     pub fn new() -> Self {
-        Self { roots: Vec::new() }
+        Self::default()
+    }
+
+    fn roots_mut(&mut self) -> &mut Vec<RootCert> {
+        Arc::make_mut(self.roots.get_or_insert_with(Arc::default))
     }
 
     /// Add a DER-encoded root certificate.
     pub fn add_der(&mut self, der: Vec<u8>) {
-        self.roots.push(RootCert { der });
+        self.roots_mut().push(RootCert { der });
     }
 
     /// Load root certificates from a PEM bundle.
     pub fn add_pem(&mut self, pem: &str) -> crate::courierust_tls::TlsResult<usize> {
         let certs = parse_pem_certificates(pem)?;
         let n = certs.len();
-        for c in certs {
-            self.roots.push(RootCert { der: c });
+        if n > 0 {
+            self.roots_mut()
+                .extend(certs.into_iter().map(|der| RootCert { der }));
         }
         Ok(n)
     }
@@ -374,17 +381,17 @@ impl RootStore {
 
     /// Number of roots.
     pub fn len(&self) -> usize {
-        self.roots.len()
+        self.roots().len()
     }
 
     /// Whether the store is empty.
     pub fn is_empty(&self) -> bool {
-        self.roots.is_empty()
+        self.roots().is_empty()
     }
 
     /// All roots.
     pub fn roots(&self) -> &[RootCert] {
-        &self.roots
+        self.roots.as_deref().map_or(&[], Vec::as_slice)
     }
 }
 
@@ -784,6 +791,26 @@ impl Sha512Digest {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_root_store_preserves_each_clients_trust_anchors() {
+        let mut roots = RootStore::new();
+        assert!(roots.is_empty());
+        roots.add_der(p384_ca());
+        let mut other = roots.clone();
+        assert!(core::ptr::eq(roots.roots(), other.roots()));
+        other
+            .add_pem(include_str!("../../tests/certs/server_cert.pem"))
+            .unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(other.len(), 2);
+        assert_eq!(roots.roots()[0].der, other.roots()[0].der);
+        let snapshot = other.clone();
+        other.add_der(p384_leaf());
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(other.len(), 3);
+        assert_eq!(roots.roots()[0].der, p384_ca());
+    }
+
     const NOW: i64 = 1_800_000_000; // 2027-01-14T00:00:00Z, inside the windows
 
     fn p384_leaf() -> Vec<u8> {
@@ -904,13 +931,13 @@ mod tests {
     fn existing_identity_paths_unaffected() {
         let ed = crate::courierust_tls::testdata::server_identity();
         let mut roots = RootStore::new();
-        roots.add_der(ed.cert_chain[0].clone());
-        validate_chain(&roots, &ed.cert_chain, NOW).expect("Ed25519 identity must still validate");
+        roots.add_der(ed.cert_chain()[0].clone());
+        validate_chain(&roots, ed.cert_chain(), NOW).expect("Ed25519 identity must still validate");
 
         let rsa = crate::courierust_tls::testdata::rsa_server_identity();
         let mut rroots = RootStore::new();
-        rroots.add_der(rsa.cert_chain[0].clone());
-        validate_chain(&rroots, &rsa.cert_chain, NOW).expect("RSA identity must still validate");
+        rroots.add_der(rsa.cert_chain()[0].clone());
+        validate_chain(&rroots, rsa.cert_chain(), NOW).expect("RSA identity must still validate");
     }
 
     // -----------------------------------------------------------------

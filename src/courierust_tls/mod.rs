@@ -310,6 +310,45 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsIo<R, W> 
         Ok((content_type, payload))
     }
 
+    /// Read a single ClientHello, retaining its header for the transcript.
+    /// The legacy compatibility record is legal only after ClientHello1.
+    fn read_client_hello(&mut self, retry: bool) -> TlsResult<Vec<u8>> {
+        // Header, legacy version, random, session ID, suites, compression
+        // methods and extensions, including all vector length prefixes.
+        const MAX_HELLO: usize = 4 + 2 + 32 + 33 + (2 + 65534) + 256 + (2 + 65535);
+        let mut hello = Vec::new();
+        loop {
+            let (kind, payload) = self.read_plaintext_record()?;
+            if retry && kind == record::CONTENT_CHANGE_CIPHER_SPEC && payload == [1] {
+                continue;
+            }
+            if kind != CONTENT_HANDSHAKE
+                || payload.is_empty()
+                || payload.len() > record::MAX_PLAINTEXT
+            {
+                return Err(TlsError::Protocol("expected ClientHello record".into()));
+            }
+            if hello.is_empty() {
+                hello = payload;
+            } else {
+                hello.extend_from_slice(&payload);
+            }
+            if hello[0] != handshake::HS_CLIENT_HELLO {
+                return Err(TlsError::Protocol("expected ClientHello".into()));
+            }
+            if hello.len() < 4 {
+                continue;
+            }
+            let total = 4 + u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize;
+            if total > MAX_HELLO || hello.len() > total {
+                return Err(TlsError::Protocol("invalid ClientHello length".into()));
+            }
+            if hello.len() == total {
+                return Ok(hello);
+            }
+        }
+    }
+
     /// Read one plaintext handshake record; returns the handshake body
     /// (after the 4-byte handshake header).
     pub(crate) fn read_plaintext_handshake(&mut self) -> TlsResult<(u8, Vec<u8>)> {
@@ -478,8 +517,6 @@ pub struct TlsStream<R, W> {
     /// The server name this connection authenticated (used when storing
     /// resumption sessions).
     hostname: String,
-    /// Current Unix time (stamps issued sessions).
-    now: i64,
     /// TLS 1.3 application traffic secrets (write/read). A `KeyUpdate`
     /// derives the next generation from these (RFC 8446 §7.2); `None` on
     /// TLS 1.2, which has no key update.
@@ -719,7 +756,7 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
                             while let Some(m) = handshake::peek_complete_hs(rest) {
                                 match m.msg_type {
                                     handshake::HS_NEW_SESSION_TICKET => {
-                                        self.capture_ticket(rest)?;
+                                        self.capture_ticket(m.body)?;
                                     }
                                     handshake::HS_KEY_UPDATE => {
                                         self.apply_key_update(m.body)?;
@@ -818,36 +855,15 @@ impl<R: crate::courierust_io::Read, W: crate::courierust_io::Write> TlsStream<R,
         }
     }
 
-    /// Parse every `NewSessionTicket` in a post-handshake handshake
-    /// record and derive its resumption PSK from the resumption master
-    /// secret (RFC 8446 §7.1). The session is cached for future connects
-    /// (lazy capture — this runs as tickets are read off the connection).
-    fn capture_ticket(&mut self, payload: &[u8]) -> TlsResult<()> {
-        let Some((res_master, suite)) = self.resumption_master.clone() else {
-            return Ok(()); // no resumption on this connection
-        };
-        let mut rest = payload;
-        while !rest.is_empty() {
-            let Some(m) = handshake::peek_complete_hs(rest) else {
-                break;
-            };
-            if m.msg_type == handshake::HS_NEW_SESSION_TICKET {
-                if let Ok(ticket) = session::parse_new_session_ticket(m.body) {
-                    let psk = session::derive_psk(suite, &res_master, &ticket.nonce);
-                    let sess = session::ClientSession {
-                        hostname: self.hostname.clone(),
-                        ticket: ticket.ticket,
-                        psk,
-                        suite,
-                        issued_at: self.now,
-                        lifetime: (ticket.lifetime as i64).min(session::SESSION_LIFETIME_SECS),
-                    };
-                    if let Some(store) = &self.session_store {
-                        cache_session(&mut crate::lock(store), sess);
-                    }
-                }
+    /// The record loop dispatches each complete ticket exactly once.
+    fn capture_ticket(&self, body: &[u8]) -> TlsResult<()> {
+        if let (Some((master, suite)), Some(store)) = (&self.resumption_master, &self.session_store)
+        {
+            if let Some(session) =
+                session::ClientSession::capture(&self.hostname, *suite, master, body)?
+            {
+                cache_session(&mut crate::lock(store), session);
             }
-            rest = &rest[4 + m.body.len()..];
         }
         Ok(())
     }
@@ -1113,14 +1129,12 @@ impl TlsConnector {
         crate::lock(&self.sessions).len()
     }
 
-    /// Find a fresh resumption session for `hostname`.
-    fn find_session(&self, hostname: &str) -> Option<session::ClientSession> {
-        let sessions = crate::lock(&self.sessions);
-        sessions
-            .iter()
-            .find(|s| s.hostname == hostname)
-            .filter(|s| s.is_fresh(self.config.now))
-            .cloned()
+    /// A ticket can be offered on only one connection, including when
+    /// several threads open connections concurrently (RFC 8446 Appendix C.4).
+    fn take_session(&self, hostname: &str) -> Option<session::ClientSession> {
+        let mut sessions = crate::lock(&self.sessions);
+        let index = sessions.iter().position(|s| s.hostname == hostname)?;
+        Some(sessions.remove(index))
     }
 
     /// Perform a TLS handshake over `stream`, authenticating `hostname`
@@ -1143,31 +1157,22 @@ impl TlsConnector {
         let mut priv13 = [0u8; 32];
         handshake::fill_entropy(&mut priv13)?;
         let pub13 = crypto::x25519::x25519(&priv13, &crypto::x25519::BASE_POINT);
-        let resume_session = if self.config.profile.is_none() {
-            allow13.then(|| self.find_session(hostname)).flatten()
+        let mut ch = handshake::build_client_hello_negotiated(
+            &random,
+            Some(&pub13),
+            &self.config.alpn,
+            Some(hostname),
+            None,
+            allow13,
+            allow12,
+            self.config.profile.as_ref(),
+        );
+        let can_resume = allow13 && self.config.profile.is_none();
+        let psk = if can_resume {
+            self.take_session(hostname)
+                .and_then(|s| s.offer(&mut ch, std::time::Instant::now()))
         } else {
             None
-        };
-        let ch = match &resume_session {
-            Some(s) => session::build_client_hello_with_psk(
-                &random,
-                &pub13,
-                &self.config.alpn,
-                Some(hostname),
-                s.suite,
-                &s.psk,
-                &s.ticket,
-            )?,
-            None => handshake::build_client_hello_negotiated(
-                &random,
-                Some(&pub13),
-                &self.config.alpn,
-                Some(hostname),
-                None,
-                allow13,
-                allow12,
-                self.config.profile.as_ref(),
-            ),
         };
         io.write_plaintext_record(record::CONTENT_HANDSHAKE, &ch)?;
 
@@ -1215,7 +1220,7 @@ impl TlsConnector {
             let hs = handshake::ClientHandshake {
                 server_name: Some(hostname.to_string()),
                 verify: self.config.verify,
-                psk: resume_session.map(|s| (s.psk, s.suite)),
+                psk,
                 identity: self.config.identity.clone(),
             };
             let result = hs.run_from_server_hello(
@@ -1245,9 +1250,8 @@ impl TlsConnector {
                 rec: RecState::Idle,
                 resumption_master: result.resumption_master.map(|m| (m, result.suite)),
                 resumed: result.resumed,
-                session_store: Some(self.sessions.clone()),
+                session_store: can_resume.then(|| self.sessions.clone()),
                 hostname: hostname.to_string(),
-                now: self.config.now,
                 write_app_secret: Some(result.keys.write_secret),
                 read_app_secret: Some(result.keys.read_secret),
                 pending_key_update: false,
@@ -1292,7 +1296,6 @@ impl TlsConnector {
                 resumed: false,
                 session_store: None,
                 hostname: hostname.to_string(),
-                now: self.config.now,
                 write_app_secret: None,
                 read_app_secret: None,
                 pending_key_update: false,
@@ -1406,10 +1409,11 @@ impl TlsAcceptor {
         writer: W,
     ) -> TlsResult<TlsStream<R, W>> {
         let mut io = TlsIo::new(reader, writer);
-        let (_, ch_body) = io.read_plaintext_handshake()?;
+        let hello = io.read_client_hello(false)?;
+        let ch_body = &hello[4..];
         let allow13 = self.config.max_version >= TlsVersion::Tls13;
         let allow12 = self.config.min_version <= TlsVersion::Tls12;
-        let client_offers_13 = handshake::client_hello_offers_tls13(&ch_body)?;
+        let client_offers_13 = handshake::client_hello_offers_tls13(ch_body)?;
 
         if client_offers_13 && allow13 {
             let hs = handshake::ServerHandshake {
@@ -1419,7 +1423,7 @@ impl TlsAcceptor {
                 now: unix_now(),
                 client_auth: self.config.client_auth.clone(),
             };
-            let result = hs.run_from_client_hello(&mut io, &ch_body)?;
+            let result = hs.run_from_client_hello(&mut io, &hello)?;
             Ok(TlsStream {
                 io,
                 version: TlsVersion::Tls13,
@@ -1438,7 +1442,6 @@ impl TlsAcceptor {
                 resumed: result.resumed,
                 session_store: None,
                 hostname: String::new(),
-                now: 0,
                 write_app_secret: Some(result.keys.write_secret),
                 read_app_secret: Some(result.keys.read_secret),
                 pending_key_update: false,
@@ -1457,7 +1460,7 @@ impl TlsAcceptor {
                 &mut io,
                 &self.config.identity,
                 &self.config.alpn,
-                &ch_body,
+                ch_body,
                 allow13,
             ) {
                 Ok(r) => r,
@@ -1487,7 +1490,6 @@ impl TlsAcceptor {
                 resumed: false,
                 session_store: None,
                 hostname: String::new(),
-                now: 0,
                 write_app_secret: None,
                 read_app_secret: None,
                 pending_key_update: false,
@@ -2678,8 +2680,14 @@ mod tests {
             false,
             None,
         );
-        io.write_plaintext_record_v(tls12::VERSION_12, record::CONTENT_HANDSHAKE, &ch2)
+        // TLS 1.3 compatibility mode (RFC 8446 Appendix D.4). A CCS can
+        // precede a retried ClientHello and must stay out of its transcript.
+        io.write_plaintext_record_v(tls12::VERSION_12, record::CONTENT_CHANGE_CIPHER_SPEC, &[1])
             .unwrap();
+        for fragment in [&ch2[..2], &ch2[2..]] {
+            io.write_plaintext_record_v(tls12::VERSION_12, record::CONTENT_HANDSHAKE, fragment)
+                .unwrap();
+        }
 
         // Real ServerHello follows.
         let (ct, sh_payload) = io.read_plaintext_record().unwrap();
@@ -2725,7 +2733,6 @@ mod tests {
             resumed: result.resumed,
             session_store: None,
             hostname: "localhost".to_string(),
-            now: testdata::NOW,
             write_app_secret: Some(result.keys.write_secret),
             read_app_secret: Some(result.keys.read_secret),
             pending_key_update: false,

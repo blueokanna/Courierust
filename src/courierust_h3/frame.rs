@@ -1,12 +1,13 @@
 //! HTTP/3 frames, stream types and settings (RFC 9114 §6.2 / §7.2).
 //!
-//! HTTP/3 frames use a 2-byte (QUIC varint) length prefix and a QUIC
-//! varint type. The frame stream types and SETTINGS identifiers are
+//! HTTP/3 frames use QUIC variable-length integers for the type and
+//! payload length. The stream types and SETTINGS identifiers are
 //! defined here, as are the unidirectional stream roles (§6.2):
 //! control (0x00), push (0x01), QPACK encoder (0x02), QPACK decoder
 //! (0x03).
 
 use crate::courierust_error::{Error, Result};
+use crate::courierust_quic::varint::encode_into;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
@@ -87,39 +88,29 @@ impl Frame {
 
     /// Encode the frame (type + length + payload) into `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        let mut payload = Vec::new();
-        match self {
-            Frame::Data(d) => payload.extend_from_slice(d),
-            Frame::Headers(h) => payload.extend_from_slice(h),
-            Frame::CancelPush(id) => {
-                // RFC 9114 Figure 6: the push ID is a QUIC varint, not a
-                // QPACK prefix integer (they only coincide below 64).
-                payload.extend_from_slice(&crate::courierust_quic::varint::encode(*id));
+        let mut scratch = Vec::new();
+        let payload = match self {
+            Frame::Data(data) | Frame::Headers(data) | Frame::Unknown { payload: data, .. } => data,
+            Frame::CancelPush(id) | Frame::GoAway(id) | Frame::MaxPushId(id) => {
+                encode_into(&mut scratch, *id);
+                &scratch
             }
             Frame::Settings(settings) => {
-                // RFC 9114 §7.2.4: SETTINGS identifiers and values are
-                // QUIC variable-length integers (NOT QPACK prefix
-                // integers, which only coincide for small values).
                 for (id, value) in settings {
-                    payload.extend_from_slice(&crate::courierust_quic::varint::encode(*id));
-                    payload.extend_from_slice(&crate::courierust_quic::varint::encode(*value));
+                    encode_into(&mut scratch, *id);
+                    encode_into(&mut scratch, *value);
                 }
+                &scratch
             }
             Frame::PushPromise { push_id, headers } => {
-                payload.extend_from_slice(&crate::courierust_quic::varint::encode(*push_id));
-                payload.extend_from_slice(headers);
+                encode_into(&mut scratch, *push_id);
+                scratch.extend_from_slice(headers);
+                &scratch
             }
-            Frame::GoAway(id) => {
-                payload.extend_from_slice(&crate::courierust_quic::varint::encode(*id));
-            }
-            Frame::MaxPushId(id) => {
-                payload.extend_from_slice(&crate::courierust_quic::varint::encode(*id));
-            }
-            Frame::Unknown { payload: data, .. } => payload.extend_from_slice(data),
-        }
-        out.extend_from_slice(&crate::courierust_quic::varint::encode(self.frame_type()));
-        out.extend_from_slice(&crate::courierust_quic::varint::encode(payload.len() as u64));
-        out.extend_from_slice(&payload);
+        };
+        encode_into(out, self.frame_type());
+        encode_into(out, payload.len() as u64);
+        out.extend_from_slice(payload);
     }
 
     /// Encode to a fresh `Vec<u8>`.
@@ -129,24 +120,26 @@ impl Frame {
         out
     }
 
-    /// Decode one frame from `buf` starting at `*pos`. Advances `*pos`
-    /// past the whole frame. Returns `None` when the buffer holds only a
-    /// partial frame (caller should wait for more data).
-    pub fn decode(buf: &[u8], pos: &mut usize) -> Result<Option<Frame>> {
-        if *pos > buf.len() {
+    /// Locate a complete frame without copying its payload. The range
+    /// excludes the frame header and ends at the next frame boundary.
+    pub(super) fn payload_at(
+        buf: &[u8],
+        pos: usize,
+    ) -> Result<Option<(u64, core::ops::Range<usize>)>> {
+        if pos > buf.len() {
             return Err(Error::protocol("HTTP/3 frame position is outside buffer"));
         }
-        if *pos == buf.len() {
+        if pos == buf.len() {
             return Ok(None);
         }
-        let (frame_type, used) = match crate::courierust_quic::varint::decode(&buf[*pos..]) {
+        let (frame_type, used) = match crate::courierust_quic::varint::decode(&buf[pos..]) {
             Ok(value) => value,
             Err(error) if error.kind == crate::courierust_error::ErrorKind::UnexpectedEof => {
                 return Ok(None)
             }
             Err(error) => return Err(error),
         };
-        let mut p = (*pos)
+        let mut p = pos
             .checked_add(used)
             .ok_or_else(|| Error::overflow("HTTP/3 frame type offset overflow"))?;
         let (length, used) = match crate::courierust_quic::varint::decode(&buf[p..]) {
@@ -167,7 +160,18 @@ impl Frame {
         if buf.len() < end {
             return Ok(None);
         }
-        let payload = &buf[p..end];
+        Ok(Some((frame_type, p..end)))
+    }
+
+    /// Decode one frame from `buf` starting at `*pos`. Advances `*pos`
+    /// past the whole frame. Returns `None` when the buffer holds only a
+    /// partial frame (caller should wait for more data).
+    pub fn decode(buf: &[u8], pos: &mut usize) -> Result<Option<Frame>> {
+        let Some((frame_type, range)) = Self::payload_at(buf, *pos)? else {
+            return Ok(None);
+        };
+        let end = range.end;
+        let payload = &buf[range];
         let frame = match frame_type {
             0x00 => Frame::Data(payload.to_vec()),
             0x01 => Frame::Headers(payload.to_vec()),

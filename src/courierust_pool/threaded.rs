@@ -286,14 +286,32 @@ impl ThreadPool {
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }
-}
 
-impl Drop for ThreadPool {
-    fn drop(&mut self) {
+    /// Stop taking work without waiting for synchronous user code. The
+    /// remaining workers own `Shared` until they return from their jobs.
+    pub(crate) fn shutdown_detached(mut self) {
+        self.stop_workers();
+        self.handles.clear();
+        // A stalled handler must not pin queued requests on the shared FIFO.
+        let batch = core::mem::take(&mut *lock(&self.shared.batch.0));
+        let global = core::mem::take(&mut *lock(&self.shared.global.0));
+        drop((batch, global));
+    }
+
+    fn stop_workers(&self) {
         let global = lock(&self.shared.global.0);
         self.shared.shutdown.store(true, Ordering::Release);
         drop(global);
         self.shared.has_work.notify_all();
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        self.stop_workers();
         if self.shared.current_worker().is_none() {
             for handle in self.handles.drain(..) {
                 let _ = handle.join();
@@ -309,6 +327,26 @@ mod tests {
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn detached_shutdown_releases_queued_jobs_before_a_busy_worker_returns() {
+        let pool = ThreadPool::with_size(1).unwrap();
+        let (started, running) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (returned, finished) = mpsc::channel();
+        pool.spawn(move || {
+            started.send(()).unwrap();
+            resume.recv_timeout(TIMEOUT).unwrap();
+            returned.send(()).unwrap();
+        });
+        running.recv_timeout(TIMEOUT).unwrap();
+        let (queued, outcome) = mpsc::channel();
+        pool.spawn(move || queued.send(()).unwrap());
+        pool.shutdown_detached();
+        assert_eq!(outcome.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        release.send(()).unwrap();
+        finished.recv_timeout(TIMEOUT).unwrap();
+    }
 
     #[test]
     fn blocking_jobs_can_use_every_parked_worker() {

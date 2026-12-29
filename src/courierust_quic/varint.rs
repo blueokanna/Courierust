@@ -17,25 +17,22 @@ pub const MAX: u64 = (1 << 62) - 1;
 /// Panics if `value` exceeds [`MAX`] (the caller must have validated it;
 /// this matches how the other codecs treat programmer errors).
 pub fn encode(value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(&mut out, value);
+    out
+}
+
+/// Append a varint without allocating an intermediate byte vector.
+pub(crate) fn encode_into(out: &mut Vec<u8>, value: u64) {
     assert!(value <= MAX, "varint value {value} exceeds 2^62-1");
     if value < (1 << 6) {
-        vec![value as u8]
+        out.push(value as u8);
     } else if value < (1 << 14) {
-        vec![0x40 | ((value >> 8) as u8), (value & 0xff) as u8]
+        out.extend_from_slice(&(value as u16 | 0x4000).to_be_bytes());
     } else if value < (1 << 30) {
-        vec![
-            0x80 | ((value >> 24) as u8),
-            ((value >> 16) & 0xff) as u8,
-            ((value >> 8) & 0xff) as u8,
-            (value & 0xff) as u8,
-        ]
+        out.extend_from_slice(&(value as u32 | 0x8000_0000).to_be_bytes());
     } else {
-        let mut out = Vec::with_capacity(8);
-        out.push(0xc0 | ((value >> 56) as u8));
-        for shift in (0..56).step_by(8).rev() {
-            out.push(((value >> shift) & 0xff) as u8);
-        }
-        out
+        out.extend_from_slice(&(value | (3 << 62)).to_be_bytes());
     }
 }
 

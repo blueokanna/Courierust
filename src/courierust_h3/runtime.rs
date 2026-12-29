@@ -6,11 +6,21 @@
 //! A partial or slow request therefore retains bounded buffers but never
 //! reserves an application worker.
 
+mod buffers;
+mod control;
+mod message;
+mod requests;
+mod schedule;
+
+use self::buffers::{Buffered, Buffers};
+use self::message::{MessageKind, MessageWire};
+use self::requests::{Phase, Requests};
+use self::schedule::{Id, Schedule, Ticket};
 use crate::courierust_body::Body;
 use crate::courierust_error::{Error, ErrorKind, Result};
 use crate::courierust_h3::frame as h3frame;
 use crate::courierust_h3::qpack::FieldLine;
-use crate::courierust_h3::qpack_conn::QpackConnection;
+use crate::courierust_h3::QpackConnection;
 use crate::courierust_http::header::{HeaderMap, HeaderName, HeaderValue};
 use crate::courierust_http::method::Method;
 use crate::courierust_http::request::{Request, RequestHead};
@@ -20,17 +30,18 @@ use crate::courierust_http::uri::PathAndQuery;
 use crate::courierust_http::version::Version;
 use crate::courierust_net::poller::{fd_of, udp_fd_of, Poller, WAKE_ID};
 use crate::courierust_net::stats::Stats;
+use crate::courierust_net::wake::{drain_wake, wake_nudge, wakeup_pair};
+use crate::courierust_pool::ThreadPool;
 use crate::courierust_quic::frame::Frame as QFrame;
 use crate::courierust_quic::packet::{self, LongType};
 use crate::courierust_quic::protection::{self, PacketKey};
 use crate::courierust_quic::stream as stream_id;
 use crate::courierust_quic::varint;
-use crate::courierust_server::event::{drain_wake, wake_nudge, wakeup_pair};
-use crate::courierust_server::{Handler, ServerConfig, TlsSettings};
+use crate::courierust_server::{worker_count, ConnectionInfo, Handler, ServerConfig, ServerStop};
 use crate::courierust_tls::quic::{QuicClient, QuicServer, TransportParameters};
 use crate::courierust_tls::RootStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -51,29 +62,16 @@ const MAX_CRYPTO_CHUNK: usize = 1000;
 const MAX_CRYPTO_BUFFER: usize = 16 * 1024 * 1024;
 const MAX_STREAM_CHUNKS: usize = 4096;
 const MAX_H3_STREAMS: usize = 1024;
-// 16 covers the three mandatory HTTP/3 unidirectional streams (control,
-// QPACK encoder, QPACK decoder) plus RFC 9114 §6.2.3 reserved (grease)
-// streams that independent peers such as quinn may open; this also
-// matches `initial_max_streams_uni` so a reserved stream arriving in the
-// same datagram as the mandatory ones is never rejected before the next
-// tick replenishes MAX_STREAMS.
+// Keep the advertised allowance in sync with the receiver. This includes
+// control, QPACK and reserved stream types (RFC 9114 §6.2.3).
 const MAX_H3_UNI_STREAMS: usize = 16;
-/// Bounded history of completed request-stream ids. A stream's receive
-/// state is released as soon as its message is fully consumed (so the
-/// concurrent stream cap counts *live* streams, not the cumulative
-/// request count); this set lets a late retransmission be ignored without
-/// re-creating that state. The QUIC retransmission window is a few RTTs —
-/// far smaller than this cap — so evicting the oldest entry is safe.
-const MAX_COMPLETED_STREAMS: usize = 1024;
 const MAX_H3_PENDING_REQUESTS: usize = 256;
-/// Cap on the queue of stream-abort signals waiting for the socket. A peer
-/// cannot make this grow without bound: each entry needs a stream that was
-/// actually opened, and the entries are flushed on the next tick.
-const MAX_STREAM_SIGNALS: usize = 256;
+const H3_REQUEST_REJECTED: u32 = 0x010b;
+const H3_REQUEST_CANCELLED: u32 = 0x010c;
 const MAX_H3_CONNECTION_BUFFER: usize = 64 * 1024 * 1024;
 /// Upper bound on datagrams drained per poll wake. A peer that floods
 /// (or a zero-length datagram burst) must not starve the reactor's
-/// connection sweep — `on_tick`/response flushing runs between drains.
+/// ready queue. Timers and response flushing run between drains.
 const MAX_DATAGRAMS_PER_POLL: usize = 256;
 const ACK_DELAY: Duration = Duration::from_millis(2);
 /// Lower bound of the adaptive ACK batch window: enough to coalesce a
@@ -129,6 +127,11 @@ fn initial_congestion_window() -> usize {
 fn h3_packet_trace() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("COURIERUST_H3_TRACE").is_some())
+}
+
+fn h3_debug() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("COURIERUST_H3_DEBUG").is_some())
 }
 
 /// Role tag used by the packet event trace.
@@ -210,8 +213,6 @@ const QPACK_BLOCKED_STREAMS: u64 = 100;
 // decoder 11.
 const CLIENT_QPACK_ENCODER_STREAM: u64 = 6;
 const CLIENT_QPACK_DECODER_STREAM: u64 = 10;
-const SERVER_QPACK_ENCODER_STREAM: u64 = 7;
-const SERVER_QPACK_DECODER_STREAM: u64 = 11;
 
 /// A field section that was blocked on QPACK encoder-stream progress and
 /// can now be decoded: (request/response stream id, decoded fields).
@@ -225,6 +226,7 @@ struct PendingStreamSignal {
     stream_id: u64,
     /// Application error code, e.g. `H3_MESSAGE_ERROR`.
     code: u32,
+    stop_sending: bool,
     /// `Some(final_size)` resets the local send direction as well: a client
     /// aborting a response while its request body is still in flight must
     /// not leave the server waiting for bytes that will never arrive
@@ -282,15 +284,13 @@ const APPLICATION: LevelIndex = 2;
 
 type OpenPacket = (LevelIndex, u64, Vec<QFrame>, usize);
 
-/// Limits and verification inputs for one synchronous HTTP/3 request.
-#[derive(Clone)]
-pub(crate) struct ClientRequestOptions {
-    pub(crate) roots: RootStore,
+/// Verification inputs and limits needed only while opening a connection.
+pub(crate) struct ClientRequestOptions<'a> {
+    pub(crate) roots: &'a RootStore,
     pub(crate) verify: bool,
     pub(crate) now: i64,
     pub(crate) max_header_list: usize,
     pub(crate) max_body: usize,
-    pub(crate) timeout: Option<Duration>,
     pub(crate) stats: Option<Arc<Stats>>,
 }
 
@@ -321,12 +321,15 @@ fn random_cid() -> Result<Vec<u8>> {
 }
 
 fn transport_parameters_for_limits(max_header_list: usize, max_body: usize) -> TransportParameters {
-    let mut parameters = TransportParameters::default();
     let stream_limit = (max_body.saturating_add(max_header_list) as u64).min(varint::MAX);
-    parameters.initial_max_data = (MAX_H3_CONNECTION_BUFFER as u64).max(stream_limit);
-    parameters.initial_max_stream_data_bidi_local = stream_limit;
-    parameters.initial_max_stream_data_bidi_remote = stream_limit;
-    parameters
+    TransportParameters {
+        initial_max_streams_bidi: MAX_H3_STREAMS as u64,
+        initial_max_streams_uni: MAX_H3_UNI_STREAMS as u64,
+        initial_max_data: (MAX_H3_CONNECTION_BUFFER as u64).max(stream_limit),
+        initial_max_stream_data_bidi_local: stream_limit,
+        initial_max_stream_data_bidi_remote: stream_limit,
+        ..TransportParameters::default()
+    }
 }
 
 #[derive(Clone)]
@@ -484,10 +487,29 @@ fn decode_peer_address(buf: &[u8]) -> Option<(SocketAddr, usize)> {
     Some((peer, end))
 }
 
-/// A server handle is intentionally detached: the main TCP server owns the
-/// lifetime of this thread, while dropping the handle never blocks shutdown.
+/// The TCP server owns the UDP reactor. Join it on every exit, including
+/// failure to start the TCP event loop after binding the UDP socket.
 pub(crate) struct Http3Handle {
-    _join: thread::JoinHandle<()>,
+    stop: ServerStop,
+    join: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Http3Handle {
+    pub(crate) fn shutdown(&mut self) -> std::io::Result<()> {
+        let Some(join) = self.join.take() else {
+            return Ok(());
+        };
+        self.stop.request();
+        join.join()
+            .map_err(|_| std::io::Error::other("HTTP/3 reactor panicked"))?
+            .map_err(std::io::Error::other)
+    }
+}
+
+impl Drop for Http3Handle {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
 }
 
 /// Start the reactor on an already-bound UDP socket.
@@ -501,38 +523,85 @@ pub(crate) struct Http3Handle {
 /// by UDP — WSAEACCES/10013). Probing with UDP makes the port UDP-valid
 /// by construction.
 pub(crate) fn spawn_server_with_socket(
-    socket: std::net::UdpSocket,
-    tls: &TlsSettings,
+    socket: UdpSocket,
     handler: Arc<dyn Handler>,
-    config: ServerConfig,
+    mut config: ServerConfig,
+    stop: ServerStop,
 ) -> std::io::Result<Http3Handle> {
-    if !tls.alpn.iter().any(|protocol| protocol.as_slice() == b"h3") {
+    let mut tls = config.tls.take().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ServerConfig.http3 requires a TLS identity",
+        )
+    })?;
+    if tls.client_auth.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ServerConfig.http3 cannot enforce client authentication \
+             (mTLS is implemented for TLS 1.3 over TCP)",
+        ));
+    }
+    if tls.max_version < crate::courierust_tls::TlsVersion::Tls13 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "HTTP/3 requires TLS 1.3",
+        ));
+    }
+    tls.alpn.retain(|protocol| protocol == b"h3");
+    if tls.alpn.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "HTTP/3 requires ServerConfig TLS ALPN to include h3",
         ));
     }
     socket.set_nonblocking(true)?;
-    let identity = tls.identity.clone();
-    let alpn = tls.alpn.clone();
+    let mut reset_key = [0u8; 32];
+    if !crate::courierust_tls::crypto::rng::fill_random(&mut reset_key) {
+        return Err(std::io::Error::other(
+            "OS randomness unavailable for stateless reset key",
+        ));
+    }
+    let state = ServerState {
+        connections: HashMap::new(),
+        routes: HashMap::new(),
+        schedule: Schedule::default(),
+        handlers: VecDeque::new(),
+        retry_protector: RetryProtector::new().map_err(std::io::Error::other)?,
+        identity: tls.identity,
+        alpn: tls.alpn,
+        config,
+        reset_key,
+    };
+    // Complete fallible setup before reporting readiness to the caller.
+    let (reader, writer) = wakeup_pair()?;
+    let writer = Arc::new(writer);
+    stop.install_http3_wake(&writer);
+    let pool = ThreadPool::with_size(worker_count(state.config.threads))?;
+    let signal = stop.clone();
     let join = thread::Builder::new()
         .name("courierust-h3-reactor".into())
         .spawn(move || {
-            let _ = run_server(socket, identity, alpn, handler, config);
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                run_server(socket, state, handler, &pool, &signal, reader, writer)
+            }));
+            // A failed UDP reactor must not leave a TCP-only server claiming
+            // to serve HTTP/3. Outstanding handlers hold no listener sockets.
+            signal.request();
+            pool.shutdown_detached();
+            result.unwrap_or_else(|payload| panic::resume_unwind(payload))
         })?;
-    Ok(Http3Handle { _join: join })
+    Ok(Http3Handle {
+        stop,
+        join: Some(join),
+    })
 }
 
-/// Execute one synchronous HTTP/3 request. The UDP transport is still
-/// event-driven internally; this API only waits for the final response for
-/// Create a fresh QUIC/TLS client connection to `addr`. The socket is
-/// returned unconfigured so each caller picks its own wait strategy: the
-/// pooled driver registers the socket with the poller.
+/// Create a fresh QUIC/TLS client connection and its nonblocking UDP socket.
 fn build_client_connection(
     addr: SocketAddr,
     hostname: &str,
     authority: &str,
-    options: &ClientRequestOptions,
+    options: &ClientRequestOptions<'_>,
 ) -> Result<(UdpSocket, ClientConnection)> {
     if options.max_body == 0 {
         return Err(protocol("HTTP/3 max_body must be non-zero"));
@@ -560,7 +629,7 @@ fn build_client_connection(
         local_tp.clone(),
         server_cid.clone(),
     );
-    let client_hello = tls.start(&local_cid).map_err(tls_error)?;
+    tls.start(&local_cid).map_err(tls_error)?;
     let mut transport = QuicTransport::client(
         local_cid,
         server_cid.clone(),
@@ -572,13 +641,11 @@ fn build_client_connection(
     let conn = ClientConnection::new(
         transport,
         tls,
-        client_hello,
         authority.to_string(),
         H3Limits {
             max_header_list: options.max_header_list,
             max_body: options.max_body,
         },
-        options.stats.clone(),
     )?;
     Ok((socket, conn))
 }
@@ -588,7 +655,7 @@ pub(crate) enum H3Cmd {
     Request {
         request: Request<Body>,
         reply: mpsc::Sender<Result<Response<Body>>>,
-        timeout: Option<Duration>,
+        deadline: Instant,
     },
     Shutdown,
 }
@@ -646,36 +713,22 @@ impl Drop for DriverAcceptingGuard {
 /// connection (and its TLS session) for the lifetime of the pool entry.
 pub(crate) fn start_h3_driver(
     addr: SocketAddr,
-    hostname: String,
-    authority: String,
-    options: ClientRequestOptions,
+    hostname: &str,
+    authority: &str,
+    options: ClientRequestOptions<'_>,
     idle_timeout: Option<Duration>,
 ) -> Result<H3Conn> {
-    let (socket, conn) = build_client_connection(addr, &hostname, &authority, &options)?;
+    let (socket, conn) = build_client_connection(addr, hostname, authority, &options)?;
     let (tx, rx) = mpsc::channel::<H3Cmd>();
     let accepting = Arc::new(AtomicBool::new(true));
     let reservations = Arc::new(AtomicUsize::new(0));
     let (wake_reader, wake_writer) = wakeup_pair().map_err(|e| io_error(e.to_string()))?;
     let wake_writer = Arc::new(wake_writer);
-    if let Some(stats) = options.stats.as_deref() {
-        stats.h3_connections.fetch_add(1, Ordering::Relaxed);
-        stats.h3_connections_active.fetch_add(1, Ordering::Relaxed);
-    }
-    let stats = options.stats.clone();
     let accepting2 = accepting.clone();
     thread::Builder::new()
         .name("courierust-h3-driver".into())
         .spawn(move || {
-            let _ = run_client_driver(
-                socket,
-                conn,
-                rx,
-                wake_reader,
-                options,
-                accepting2,
-                idle_timeout,
-                stats,
-            );
+            let _ = run_client_driver(socket, conn, rx, wake_reader, accepting2, idle_timeout);
         })?;
     Ok(H3Conn {
         tx,
@@ -690,18 +743,19 @@ pub(crate) fn start_h3_driver(
 /// pipe), and serves every request dispatched to this connection. Runs
 /// until every in-flight request is done and the connection has been idle
 /// for `idle_timeout`, or until the connection fails.
-#[allow(clippy::too_many_arguments)]
 fn run_client_driver(
     socket: UdpSocket,
     mut conn: ClientConnection,
     commands: mpsc::Receiver<H3Cmd>,
     wake_reader: std::net::TcpStream,
-    options: ClientRequestOptions,
     accepting: Arc<AtomicBool>,
     idle_timeout: Option<Duration>,
-    stats: Option<Arc<Stats>>,
 ) -> Result<()> {
-    let _stats_guard = stats.map(|stats| H3ActiveGuard { stats });
+    let _stats_guard = conn.transport.stats.clone().map(|stats| {
+        stats.h3_connections.fetch_add(1, Ordering::Relaxed);
+        stats.h3_connections_active.fetch_add(1, Ordering::Relaxed);
+        H3ActiveGuard { stats }
+    });
     let _accepting_guard = DriverAcceptingGuard(accepting);
     let _ = socket.set_nonblocking(true);
     let idle = idle_timeout.unwrap_or(Duration::from_secs(300));
@@ -710,25 +764,30 @@ fn run_client_driver(
     let wake_fd = fd_of(&wake_reader);
     let mut datagram = [0u8; MAX_DATAGRAM];
     let mut last_activity = Instant::now();
+    let busy_poll_ms = i64::from(client_busy_poll_ms());
+    let idle_poll_ms = i64::from(client_idle_poll_ms());
 
     loop {
         let mut shutdown = false;
-        while let Ok(cmd) = commands.try_recv() {
+        let mut dispatched = 0;
+        const COMMAND_BATCH: usize = 64;
+        for cmd in commands.try_iter().take(COMMAND_BATCH) {
+            dispatched += 1;
             match cmd {
                 H3Cmd::Request {
                     request,
                     reply,
-                    timeout,
+                    deadline,
                 } => {
                     if conn.peer_goaway.is_some() {
                         let _ =
                             reply.send(Err(Error::canceled("HTTP/3 connection received GOAWAY")));
                         continue;
                     }
-                    let deadline = Instant::now()
-                        + timeout
-                            .or(options.timeout)
-                            .unwrap_or(Duration::from_secs(60));
+                    if deadline <= Instant::now() {
+                        let _ = reply.send(Err(Error::new(ErrorKind::Timeout)));
+                        continue;
+                    }
                     conn.queue_request(request, reply, deadline);
                     last_activity = Instant::now();
                 }
@@ -742,11 +801,11 @@ fn run_client_driver(
             break;
         }
 
+        conn.check_timeouts(Instant::now());
         if let Err(error) = conn.on_tick(&socket) {
             return finish(conn, &socket, error);
         }
         let now = Instant::now();
-        conn.check_timeouts(now);
 
         if conn.has_work() {
             last_activity = now;
@@ -762,12 +821,15 @@ fn run_client_driver(
         }
         if conn.peer_goaway.is_some() {
             _accepting_guard.0.store(false, Ordering::Release);
+            if conn.is_idle() && conn.pending_stream_signals.is_empty() {
+                break;
+            }
         }
 
         let mut wait_ms: i64 = if conn.has_work() || conn.transport.has_unacknowledged() {
-            client_busy_poll_ms() as i64
+            busy_poll_ms
         } else {
-            client_idle_poll_ms() as i64
+            idle_poll_ms
         };
         if conn.is_idle() {
             let remaining = idle.saturating_sub(now.duration_since(last_activity));
@@ -790,7 +852,12 @@ fn run_client_driver(
                 conn.transport.unacknowledged_bytes()
             );
         }
-        let ready = match poller.wait(wait_ms.max(1) as i32, Some(wake_fd)) {
+        let wait_ms = if dispatched == COMMAND_BATCH {
+            0
+        } else {
+            wait_ms.max(1) as i32
+        };
+        let ready = match poller.wait(wait_ms, Some(wake_fd)) {
             Ok(ready) => ready,
             Err(error) => return finish(conn, &socket, io_error(error.to_string())),
         };
@@ -810,11 +877,11 @@ fn run_client_driver(
                             return finish(conn, &socket, protocol("invalid QUIC datagram length"));
                         }
                         last_activity = Instant::now();
-                        if let Some(stats) = options.stats.as_deref() {
+                        if let Some(stats) = conn.transport.stats.as_deref() {
                             stats.h3_udp_recv_syscalls.fetch_add(1, Ordering::Relaxed);
                         }
                         if let Err(error) = conn.on_datagram(&socket, source, &mut datagram[..n]) {
-                            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+                            if h3_debug() {
                                 eprintln!("H3CLIENT on_datagram error: {error}");
                             }
                             return finish(conn, &socket, error);
@@ -859,19 +926,49 @@ fn finish(mut conn: ClientConnection, socket: &UdpSocket, error: Error) -> Resul
     Ok(())
 }
 
-/// The reactor's shared mutable state: connection maps keyed by QUIC
-/// destination CID, the Retry protector, and the static server setup.
-/// Grouping them keeps datagram routing and the per-connection sweep on
-/// one coherent unit (high cohesion) without threading nine parameters
-/// through every call (low coupling).
+/// The server issues eight-byte CIDs. A peer's original destination CID
+/// can have a different length and is kept only in the routing table.
 struct ServerState {
-    connections: HashMap<Vec<u8>, ServerConnection>,
-    routes: HashMap<Vec<u8>, Vec<u8>>,
+    connections: HashMap<Id, ServerConnection>,
+    routes: HashMap<Vec<u8>, Id>,
+    schedule: Schedule,
+    /// Round-robin admission is independent of packet and timer activity.
+    handlers: VecDeque<Id>,
     retry_protector: RetryProtector,
     identity: crate::courierust_tls::Identity,
     alpn: Vec<Vec<u8>>,
     config: ServerConfig,
     reset_key: [u8; 32],
+}
+
+impl ServerState {
+    fn remove(&mut self, id: Id) {
+        if let Some(mut connection) = self.connections.remove(&id) {
+            self.schedule
+                .cancel(id, core::mem::take(&mut connection.ticket));
+            if connection.handler_queued {
+                self.handlers.retain(|queued| *queued != id);
+            }
+            self.routes.remove(id.as_slice());
+            self.routes
+                .remove(connection.transport.initial_dcid.as_slice());
+            if let Some(stats) = self.config.stats.as_deref() {
+                Stats::decrement(&stats.connections_active, 1);
+                Stats::decrement(&stats.h3_connections_active, 1);
+            }
+        }
+    }
+}
+
+impl Drop for ServerState {
+    fn drop(&mut self) {
+        // The normal removal path accounts for individual connections. On
+        // shutdown or a poll error the remaining map is dropped as a unit.
+        if let Some(stats) = self.config.stats.as_deref() {
+            Stats::decrement(&stats.connections_active, self.connections.len());
+            Stats::decrement(&stats.h3_connections_active, self.connections.len());
+        }
+    }
 }
 
 /// Derive the stateless reset token for a connection ID (RFC 9000
@@ -927,79 +1024,58 @@ fn build_stateless_reset(dcid: &[u8], token: &[u8; 16], max_len: usize) -> Resul
 
 fn run_server(
     socket: UdpSocket,
-    identity: crate::courierust_tls::Identity,
-    alpn: Vec<Vec<u8>>,
+    mut state: ServerState,
     handler: Arc<dyn Handler>,
-    config: ServerConfig,
+    pool: &ThreadPool,
+    stop: &ServerStop,
+    wake_reader: TcpStream,
+    wake_writer: Arc<TcpStream>,
 ) -> Result<()> {
     let (completed_tx, completed_rx) = mpsc::channel::<CompletedResponse>();
-    let worker_count = if config.threads == 0 {
-        std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 8))
-            .unwrap_or(4)
-    } else {
-        config.threads.max(1)
-    };
-    let pool = crate::courierust_pool::ThreadPool::with_size(worker_count)
-        .map_err(|e| io_error(e.to_string()))?;
-    let task_limit = worker_count.saturating_mul(2);
-    let active_tasks = Arc::new(AtomicUsize::new(0));
-    let mut state = ServerState {
-        connections: HashMap::new(),
-        routes: HashMap::new(),
-        retry_protector: RetryProtector::new()?,
-        identity,
-        alpn,
-        config,
-        reset_key: [0u8; 32],
-    };
-    if !crate::courierust_tls::crypto::rng::fill_random(&mut state.reset_key) {
-        return Err(protocol(
-            "OS randomness unavailable for stateless reset key",
-        ));
-    }
+    let task_limit = pool.len().saturating_mul(2);
+    // Only the reactor admits handlers and consumes their completions.
+    let mut active_tasks = 0usize;
     let mut datagram = [0u8; MAX_DATAGRAM];
-    let (wake_reader, wake_writer) = wakeup_pair().map_err(|e| io_error(e.to_string()))?;
-    let wake_writer = Arc::new(wake_writer);
     let wake_fd = fd_of(&wake_reader);
     let mut poller = Poller::new();
     poller.register(SOCKET_ID, udp_fd_of(&socket), false);
 
-    loop {
+    let idle_poll = server_poll_ms();
+    let retry_interval = Duration::from_millis(idle_poll as u64);
+    let trace = h3_packet_trace();
+    let debug = h3_debug();
+    while !stop.is_requested() {
         let wait_started = Instant::now();
         // While handlers are in flight a completed response must flush
         // promptly. A lost self-pipe wake would otherwise park it for a
         // full poll timeout; poll tightly with work outstanding (the wake
         // still wins the moment it fires).
-        let mut poll_ms = if active_tasks.load(Ordering::Acquire) > 0 {
-            server_poll_ms().min(1)
-        } else {
-            server_poll_ms()
-        };
+        let mut poll_ms = if active_tasks > 0 { 1 } else { idle_poll };
         // Fold the earliest QUIC protocol deadline (pending ACK batch,
         // loss/PTO timer, path validation) into the poll timeout: a
         // deferred ACK or loss timer must fire at its absolute deadline,
         // not on the next fixed tick. Without this, a cwnd-limited
         // upload/response round sleeps the full idle poll (5 ms) instead
         // of waking at the ACK deadline — the loopback quantum.
-        let deadline_now = Instant::now();
-        let mut protocol_deadline: Option<Instant> = None;
-        for connection in state.connections.values() {
-            if let Some(deadline) = connection.transport.earliest_deadline() {
-                protocol_deadline = Some(protocol_deadline.map_or(deadline, |e| e.min(deadline)));
-            }
-        }
-        if let Some(deadline) = protocol_deadline {
-            let remaining = deadline.saturating_duration_since(deadline_now);
-            poll_ms = poll_ms.min(remaining.as_millis().min(i32::MAX as u128) as i32);
+        if let Some(deadline) = state.schedule.next_deadline() {
+            let remaining = deadline.saturating_duration_since(wait_started);
+            poll_ms = poll_ms.min(
+                remaining
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(i32::MAX as u128) as i32,
+            );
         }
         let ready = poller
             .wait(poll_ms, Some(wake_fd))
             .map_err(|e| io_error(e.to_string()))?;
+        if stop.is_requested() {
+            break;
+        }
         // Tail instrumentation: a wake that fails to interrupt the poll
         // shows up here as a multi-ms wait, i.e. a worker→reactor handoff
         // stall that surfaces as client-side wait_headers latency.
-        if std::env::var_os("COURIERUST_H3_TRACE").is_some() {
+        if trace {
             let wait_us = wait_started.elapsed().as_micros() as u64;
             if wait_us > 1000 {
                 eprintln!("H3TRACE|server|poll-wait={wait_us}us ready={ready:?}");
@@ -1007,7 +1083,7 @@ fn run_server(
         }
         if ready.contains(&SOCKET_ID) {
             // Bounded drain: a flood (or zero-length datagrams) must not
-            // starve the connection sweep that runs after this loop,
+            // starve the ready queue that runs after this loop,
             // which is what flushes queued responses. Remaining data is
             // picked up on the next poll (the socket stays ready).
             for _ in 0..MAX_DATAGRAMS_PER_POLL {
@@ -1027,24 +1103,29 @@ fn run_server(
             if let Some(connection) = state.connections.get_mut(&completed.connection_id) {
                 connection.trace_response(&completed);
                 connection.queue_response(completed.stream_id, completed.response);
+                state
+                    .schedule
+                    .activate(completed.connection_id, &mut connection.ticket);
             }
-            active_tasks.fetch_sub(1, Ordering::Relaxed);
+            active_tasks -= 1;
         }
 
         let now = Instant::now();
-        let mut dead = Vec::new();
-        for (connection_id, connection) in state.connections.iter_mut() {
+        while let Some(connection_id) = state.schedule.pop_ready(now) {
+            let Some(connection) = state.connections.get_mut(&connection_id) else {
+                continue;
+            };
             if connection.peer_closed {
-                if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+                if debug {
                     eprintln!("H3SERVER conn-closed: peer sent CONNECTION_CLOSE");
                 }
-                dead.push(connection_id.clone());
+                state.remove(connection_id);
                 continue;
             }
             if (!connection.handshake_complete && now >= connection.handshake_deadline)
                 || now.duration_since(connection.last_activity) >= connection.idle_timeout
             {
-                if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+                if debug {
                     eprintln!(
                         "H3SERVER conn-removed: handshake={} idle={:?}",
                         connection.handshake_complete,
@@ -1064,11 +1145,11 @@ fn run_server(
                         "QUIC handshake timeout"
                     },
                 );
-                dead.push(connection_id.clone());
+                state.remove(connection_id);
                 continue;
             }
             if let Err(error) = connection.on_tick(&socket) {
-                if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+                if debug {
                     eprintln!("H3SERVER on_tick error: {error}");
                 }
                 let _ = connection.transport.send_connection_close(
@@ -1077,37 +1158,63 @@ fn run_server(
                     None,
                     &error.to_string(),
                 );
-                dead.push(connection_id.clone());
+                state.remove(connection_id);
                 continue;
             }
-            while let Some(request) = connection.take_request() {
-                if std::env::var_os("COURIERUST_H3_DEBUG").is_some()
-                    && request.request.body.len().unwrap_or(0) > 100 * 1024
-                {
+            if !connection.handler_queued && !connection.pending_requests.is_empty() {
+                state.handlers.push_back(connection_id);
+                connection.handler_queued = true;
+            }
+            let deadline = connection.next_tick(Instant::now(), retry_interval);
+            state
+                .schedule
+                .park(connection_id, &mut connection.ticket, deadline);
+        }
+
+        // One request per turn. A worker completion wakes this loop even
+        // if no packet arrives for a connection waiting for a handler.
+        while active_tasks < task_limit && !stop.is_requested() {
+            let Some(connection_id) = state.handlers.pop_front() else {
+                break;
+            };
+            let Some(connection) = state.connections.get_mut(&connection_id) else {
+                continue;
+            };
+            connection.handler_queued = false;
+            if let Some(request) = connection.pending_requests.pop_front() {
+                if !connection.pending_requests.is_empty() {
+                    state.handlers.push_back(connection_id);
+                    connection.handler_queued = true;
+                }
+                if debug && request.request.body.len().unwrap_or(0) > 100 * 1024 {
                     eprintln!(
                         "H3SERVER request-taken: stream={} pending={}",
                         request.stream_id,
                         connection.pending_requests.len()
                     );
                 }
-                if active_tasks.load(Ordering::Acquire) >= task_limit {
-                    connection.push_request_front(request);
-                    break;
-                }
-                active_tasks.fetch_add(1, Ordering::AcqRel);
+                active_tasks += 1;
                 let tx = completed_tx.clone();
                 let handler = handler.clone();
                 let max_body = state.config.max_body;
-                let connection_id = connection_id.clone();
                 let wake = wake_writer.clone();
                 let received_at = request.received_at;
+                let peer = connection.transport.peer;
+                let shutdown = stop.clone();
                 let is_head =
                     request.request.method == crate::courierust_http::method::Method::HEAD;
                 pool.spawn(move || {
-                    // clippy::blocks_in_conditions: bind the catch_unwind
-                    // result before matching on it.
+                    // The reactor can still be closing connections while a
+                    // worker picks up a job dispatched before shutdown.
+                    if shutdown.is_requested() {
+                        return;
+                    }
                     let caught = panic::catch_unwind(AssertUnwindSafe(|| {
-                        let response = handler.handle(request.request);
+                        let info = ConnectionInfo {
+                            peer: peer.ok_or_else(|| protocol("missing QUIC peer address"))?,
+                            secure: true,
+                        };
+                        let response = handler.handle_connected(&info, request.request);
                         materialize_response(response, max_body, is_head)
                     }));
                     let response = match caught {
@@ -1127,15 +1234,19 @@ fn run_server(
                 });
             }
         }
-        for connection_id in dead {
-            state.connections.remove(&connection_id);
-            state.routes.retain(|_, target| target != &connection_id);
-            if let Some(stats) = state.config.stats.as_deref() {
-                Stats::decrement(&stats.connections_active, 1);
-                Stats::decrement(&stats.h3_connections_active, 1);
-            }
+    }
+    for connection in state.connections.values_mut() {
+        if connection.handshake_complete {
+            let _ = connection.send_goaway(&socket);
+            let _ = connection.transport.send_connection_close(
+                &socket,
+                0x100, // H3_NO_ERROR
+                None,
+                "server shutdown",
+            );
         }
     }
+    Ok(())
 }
 
 /// Route one inbound UDP datagram: to an existing connection (by
@@ -1150,11 +1261,13 @@ fn handle_server_datagram(
     let ServerState {
         connections,
         routes,
+        schedule,
         retry_protector,
         identity,
         alpn,
         config,
         reset_key,
+        ..
     } = state;
     let n = datagram.len();
     if let Some(stats) = config.stats.as_deref() {
@@ -1165,46 +1278,35 @@ fn handle_server_datagram(
     }
     let route = packet_destination_cid(datagram)
         .and_then(|cid| routes.get::<[u8]>(cid))
-        .cloned();
+        .copied();
     if let Some(connection_id) = route {
         let Some(connection) = connections.get_mut(&connection_id) else {
-            routes.retain(|_, target| target != &connection_id);
+            if let Some(cid) = packet_destination_cid(datagram) {
+                routes.remove(cid);
+            }
             return;
         };
-        if connection.transport.peer != Some(peer) {
-            // A packet from a new source address may be a NAT rebinding or
-            // a client migration. It is passed through; the connection
-            // authenticates it and only then starts path validation.
-            // Unauthenticated packets from the new address change nothing
-            // (RFC 9000 §9.3).
-        }
+        // A new peer address is authenticated by the transport before
+        // starting path validation (RFC 9000 §9.3).
         let failure = connection.on_datagram(socket, peer, datagram).err();
         if let Some(error) = failure {
-            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+            if h3_debug() {
                 eprintln!("H3SERVER conn-killed: {error}");
             }
             let _ =
                 connection
                     .transport
                     .send_connection_close(socket, 0x1, None, &error.to_string());
-            connections.remove(&connection_id);
-            routes.retain(|_, target| target != &connection_id);
-            if let Some(stats) = config.stats.as_deref() {
-                Stats::decrement(&stats.connections_active, 1);
-                Stats::decrement(&stats.h3_connections_active, 1);
-            }
+            state.remove(connection_id);
         } else if connection.peer_closed {
             // RFC 9000 §10.2: the client closed the connection — normal
             // termination, removed without the conn-killed error path.
-            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+            if h3_debug() {
                 eprintln!("H3SERVER conn-closed: peer sent CONNECTION_CLOSE");
             }
-            connections.remove(&connection_id);
-            routes.retain(|_, target| target != &connection_id);
-            if let Some(stats) = config.stats.as_deref() {
-                Stats::decrement(&stats.connections_active, 1);
-                Stats::decrement(&stats.h3_connections_active, 1);
-            }
+            state.remove(connection_id);
+        } else {
+            schedule.activate(connection_id, &mut connection.ticket);
         }
         return;
     }
@@ -1273,7 +1375,7 @@ fn handle_server_datagram(
         }
         return;
     }
-    if let Ok((mut connection, mut initial)) = ServerConnection::accept(
+    if let Ok(mut connection) = ServerConnection::accept(
         peer,
         datagram,
         original_dcid,
@@ -1282,13 +1384,13 @@ fn handle_server_datagram(
         config,
         &state.reset_key,
     ) {
-        if connection
-            .on_datagram(socket, peer, &mut initial[..])
-            .is_ok()
-        {
-            let connection_id = connection.transport.local_cid.clone();
-            let initial_id = connection.transport.initial_dcid.clone();
-            if routes.contains_key(&connection_id) || routes.contains_key(&initial_id) {
+        if connection.on_datagram(socket, peer, datagram).is_ok() {
+            let local = &connection.transport.local_cid;
+            let initial_id = &connection.transport.initial_dcid;
+            let Ok(connection_id) = Id::try_from(local.as_slice()) else {
+                return;
+            };
+            if routes.contains_key(local) || routes.contains_key(initial_id) {
                 return;
             }
             if let Some(stats) = config.stats.as_deref() {
@@ -1297,17 +1399,18 @@ fn handle_server_datagram(
                 stats.h3_connections.fetch_add(1, Ordering::Relaxed);
                 stats.h3_connections_active.fetch_add(1, Ordering::Relaxed);
             }
-            routes.insert(connection_id.clone(), connection_id.clone());
-            routes.insert(initial_id, connection_id.clone());
+            routes.insert(local.clone(), connection_id);
+            routes.insert(initial_id.clone(), connection_id);
+            schedule.activate(connection_id, &mut connection.ticket);
             connections.insert(connection_id, connection);
         }
     }
 }
 
 struct CompletedResponse {
-    connection_id: Vec<u8>,
+    connection_id: Id,
     stream_id: u64,
-    response: Result<Response<Body>>,
+    response: Result<Response<crate::Bytes>>,
     /// Tail instrumentation: when the request stream was fully received.
     received_at: Instant,
     /// When the handler finished (worker side).
@@ -1330,51 +1433,36 @@ impl Drop for H3ActiveGuard {
 /// enable the (expensive) per-packet `H3TRACE` stream, so a phase split
 /// can be measured without the eprintln overhead distorting timing.
 fn h3_trace_threshold_us() -> Option<u64> {
-    if std::env::var_os("COURIERUST_H3_TRACE").is_none()
-        && std::env::var_os("COURIERUST_H3_TRACE_MS").is_none()
-    {
-        return None;
-    }
-    let ms = std::env::var("COURIERUST_H3_TRACE_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(2);
-    Some(ms.saturating_mul(1000))
+    static THRESHOLD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        let threshold = std::env::var("COURIERUST_H3_TRACE_MS").ok();
+        if !h3_packet_trace() && threshold.is_none() {
+            return None;
+        }
+        let ms = threshold.and_then(|v| v.parse::<u64>().ok()).unwrap_or(2);
+        Some(ms.saturating_mul(1000))
+    })
 }
 
-fn h3_open_stream(stats: Option<&Arc<Stats>>, active: &mut BTreeSet<u64>, id: u64) {
-    if !active.insert(id) {
-        return;
-    }
-    if let Some(stats) = stats {
-        stats.h3_streams_total.fetch_add(1, Ordering::Relaxed);
-        let aggregate = stats.h3_streams_active.fetch_add(1, Ordering::Relaxed) + 1;
-        Stats::bump_peak(&stats.h3_streams_active_peak, aggregate);
-        Stats::bump_peak(&stats.h3_streams_per_connection_peak, active.len());
-    }
-}
-
-fn h3_close_stream(stats: Option<&Arc<Stats>>, active: &mut BTreeSet<u64>, id: u64) {
-    if !active.remove(&id) {
-        return;
-    }
-    if let Some(stats) = stats {
-        Stats::decrement(&stats.h3_streams_active, 1);
-    }
+fn h3_open_stream(stats: Option<&Stats>, active: usize) {
+    let Some(stats) = stats else { return };
+    stats.h3_streams_total.fetch_add(1, Ordering::Relaxed);
+    Stats::add_active(&stats.h3_streams_active, &stats.h3_streams_active_peak, 1);
+    Stats::bump_peak(&stats.h3_streams_per_connection_peak, active);
 }
 
 impl Drop for ClientConnection {
     fn drop(&mut self) {
-        if let Some(stats) = self.stats.as_deref() {
-            Stats::decrement(&stats.h3_streams_active, self.active_streams.len());
+        if let Some(stats) = self.transport.stats.as_deref() {
+            Stats::decrement(&stats.h3_streams_active, self.active.len());
         }
     }
 }
 
 impl Drop for ServerConnection {
     fn drop(&mut self) {
-        if let Some(stats) = self.stats.as_deref() {
-            Stats::decrement(&stats.h3_streams_active, self.active_streams.len());
+        if let Some(stats) = self.transport.stats.as_deref() {
+            Stats::decrement(&stats.h3_streams_active, self.transport.requests.active());
         }
     }
 }
@@ -1396,13 +1484,12 @@ struct WaitingRequest {
 
 /// A request that owns a QUIC stream; `wire`/`offset` track the request
 /// bytes already handed to the transport (a full congestion window defers
-/// the remainder to a later tick). `response` accumulates the decoded
-/// response until the stream is finished.
+/// the remainder to a later tick). Incoming data lives in `ReceiveStream`.
 struct ActiveRequest {
-    wire: Vec<u8>,
+    wire: MessageWire,
     offset: usize,
     reply: mpsc::Sender<Result<Response<Body>>>,
-    response: Option<Response<Body>>,
+    is_head: bool,
     deadline: Instant,
     // Tail instrumentation (COURIERUST_H3_TRACE): phase timestamps so a
     // slow request is attributed to send / wait-headers / receive-body
@@ -1410,17 +1497,12 @@ struct ActiveRequest {
     created: Instant,
     sent_at: Option<Instant>,
     headers_at: Option<Instant>,
-    /// True while the body upload is parked on a WouldBlock (flow-control
-    /// or congestion-window backpressure), for the credit-blocked/resumed
-    /// timeline events.
-    credit_blocked: bool,
 }
 
 struct ClientConnection {
     transport: QuicTransport,
     tls: QuicClient,
-    client_hello: Vec<u8>,
-    tls_initial_sent: bool,
+    pending_handshake: Vec<u8>,
     tls_server_hello: bool,
     handshake_complete: bool,
     control_sent: bool,
@@ -1431,13 +1513,15 @@ struct ClientConnection {
     /// Requests submitted but not yet placed on a QUIC stream (the
     /// handshake or peer SETTINGS has not completed, or the per-connection
     /// stream cap is momentarily full).
-    waiting: VecDeque<WaitingRequest>,
+    waiting: Buffers<VecDeque<WaitingRequest>>,
     /// Requests with an allocated client-initiated bidirectional stream,
     /// keyed by stream id.
-    active: BTreeMap<u64, ActiveRequest>,
+    active: Buffers<BTreeMap<u64, ActiveRequest>>,
+    /// One entry per unfinished upload, rotated after each STREAM frame.
+    uploads: VecDeque<u64>,
     /// Next client-initiated bidirectional stream index (id = 4 * index).
     next_stream_index: u64,
-    streams: BTreeMap<u64, ReceiveStream>,
+    streams: Buffers<BTreeMap<u64, ReceiveStream>>,
     control_received: bool,
     peer_goaway: Option<u64>,
     /// True once GOAWAY has been sent on the control stream (RFC 9114 §7.2.8).
@@ -1450,8 +1534,6 @@ struct ClientConnection {
     handshake_crypto: CryptoReassembly,
     initial_tls: Vec<u8>,
     last_activity: Instant,
-    stats: Option<Arc<Stats>>,
-    active_streams: BTreeSet<u64>,
     /// Streams aborted with an HTTP/3 application error, queued while
     /// parsing (where no socket is in hand) and flushed by
     /// [`send_stream_signals`].
@@ -1462,10 +1544,8 @@ impl ClientConnection {
     fn new(
         transport: QuicTransport,
         tls: QuicClient,
-        client_hello: Vec<u8>,
         authority: String,
         limits: H3Limits,
-        stats: Option<Arc<Stats>>,
     ) -> Result<Self> {
         if limits.max_header_list == 0 {
             return Err(protocol("HTTP/3 max_header_list must be non-zero"));
@@ -1473,8 +1553,7 @@ impl ClientConnection {
         Ok(Self {
             transport,
             tls,
-            client_hello,
-            tls_initial_sent: false,
+            pending_handshake: Vec::new(),
             tls_server_hello: false,
             handshake_complete: false,
             control_sent: false,
@@ -1482,10 +1561,11 @@ impl ClientConnection {
             max_header_list: limits.max_header_list,
             peer_max_header_list: limits.max_header_list,
             max_body: limits.max_body,
-            waiting: VecDeque::new(),
-            active: BTreeMap::new(),
+            waiting: Buffers::default(),
+            active: Buffers::default(),
+            uploads: VecDeque::new(),
             next_stream_index: 0,
-            streams: BTreeMap::new(),
+            streams: Buffers::default(),
             control_received: false,
             peer_goaway: None,
             goaway_sent: false,
@@ -1495,8 +1575,6 @@ impl ClientConnection {
             handshake_crypto: CryptoReassembly::default(),
             initial_tls: Vec::new(),
             last_activity: Instant::now(),
-            stats,
-            active_streams: BTreeSet::new(),
             pending_stream_signals: Vec::new(),
         })
     }
@@ -1559,7 +1637,6 @@ impl ClientConnection {
                 }
                 let retry_scid = self.transport.initial_dcid.clone();
                 self.tls.set_retry_source_cid(retry_scid);
-                self.tls_initial_sent = false;
                 return Ok(());
             }
         }
@@ -1615,10 +1692,7 @@ impl ClientConnection {
                             self.tls
                                 .set_expected_server_cid(self.transport.remote_cid.clone());
                             self.tls.on_initial(&self.initial_tls).map_err(tls_error)?;
-                            if let Some(parameters) = self.tls.peer_transport() {
-                                self.transport.set_peer_transport(parameters);
-                            }
-                            self.initial_tls.clear();
+                            self.initial_tls = Vec::new();
                             self.tls_server_hello = true;
                             self.transport.set_handshake_keys(
                                 packet_keys_from_flight(self.tls.handshake_read_key())?,
@@ -1635,8 +1709,12 @@ impl ClientConnection {
                             if let Some(flight) =
                                 self.tls.on_handshake(&ready).map_err(tls_error)?
                             {
-                                self.transport
-                                    .send_crypto(socket, HANDSHAKE, &flight.handshake)?;
+                                self.pending_handshake = flight.handshake;
+                                self.transport.flush_crypto(
+                                    socket,
+                                    HANDSHAKE,
+                                    &mut self.pending_handshake,
+                                )?;
                                 self.transport.set_application_keys(
                                     packet_keys_from_flight(flight.application_read)?,
                                     packet_keys_from_flight(flight.application_write)?,
@@ -1645,11 +1723,47 @@ impl ClientConnection {
                                     self.transport.set_peer_transport(parameters);
                                 }
                                 self.handshake_complete = true;
-                                self.flush_requests(socket)?;
                             }
                         }
                     }
                     QFrame::Ack { .. } => {}
+                    QFrame::MaxStreamData { stream_id, max } if level == APPLICATION => {
+                        if stream_id::is_unidirectional(stream_id)
+                            || self
+                                .active
+                                .get(&stream_id)
+                                .is_some_and(|r| r.offset < r.wire.len())
+                        {
+                            self.transport.update_send_limit(stream_id, max)?;
+                        }
+                    }
+                    QFrame::ResetStream {
+                        stream_id,
+                        app_error_code,
+                        final_size,
+                    } if level == APPLICATION && self.active.contains_key(&stream_id) => {
+                        self.transport.accept_reset(
+                            stream_id,
+                            final_size,
+                            self.streams.get(&stream_id),
+                        )?;
+                        let code = u32::try_from(app_error_code).unwrap_or(H3_REQUEST_CANCELLED);
+                        self.cancel_request(
+                            stream_id,
+                            code,
+                            Error::h3_stream(code, "peer reset HTTP/3 response"),
+                            false,
+                        );
+                    }
+                    QFrame::StopSending {
+                        stream_id,
+                        app_error_code,
+                    } if level == APPLICATION => {
+                        // A server may refuse an upload and still deliver a
+                        // complete response on the other half of this stream.
+                        let code = u32::try_from(app_error_code).unwrap_or(H3_REQUEST_CANCELLED);
+                        self.stop_upload(stream_id, code, false);
+                    }
                     QFrame::Stream {
                         stream_id,
                         offset,
@@ -1672,9 +1786,6 @@ impl ClientConnection {
                 }
             }
         }
-        if self.handshake_complete && self.control_received {
-            self.flush_requests(socket)?;
-        }
         Ok(())
     }
 
@@ -1687,34 +1798,33 @@ impl ClientConnection {
         )?;
         self.transport
             .check_path_validation_timeout(socket, Instant::now())?;
-        self.transport.replenish_connection_window(socket)?;
-        self.transport.replenish_stream_windows(socket)?;
-        self.transport.replenish_stream_limits(socket)?;
+        self.transport.flush_receive_credit(socket)?;
         self.transport.retransmit(socket)?;
         self.transport.maybe_key_update();
-        if !self.tls_initial_sent {
-            self.transport
-                .send_crypto(socket, INITIAL, &self.client_hello)?;
-            if self.transport.crypto_send_offsets[INITIAL] >= self.client_hello.len() as u64 {
-                self.tls_initial_sent = true;
+        if !self.tls_server_hello {
+            let sent = self.transport.crypto_send_offsets[INITIAL] as usize;
+            let hello = self.tls.client_hello();
+            if sent < hello.len() {
+                self.transport
+                    .send_crypto(socket, INITIAL, &hello[sent..])?;
             }
         }
-        if self.handshake_complete {
-            self.ensure_control_sent(socket)?;
-            self.flush_qpack(socket)?;
-            self.flush_requests(socket)?;
-            self.flush_qpack(socket)?;
-            let resumable: Vec<u64> = self
-                .active
-                .iter()
-                .filter(|(_, request)| request.offset < request.wire.len())
-                .map(|(&stream_id, _)| stream_id)
-                .collect();
-            for stream_id in resumable {
-                if let Some(request) = self.active.get_mut(&stream_id) {
-                    send_request_chunks(&mut self.transport, socket, stream_id, request)?;
-                }
+        if !self.pending_handshake.is_empty() {
+            self.transport
+                .flush_crypto(socket, HANDSHAKE, &mut self.pending_handshake)?;
+            if !self.pending_handshake.is_empty() {
+                return Ok(());
             }
+        }
+        if self.handshake_complete && !self.control_sent {
+            self.control_sent =
+                self.transport
+                    .start_control(socket, &self.qpack, self.max_header_list)?;
+        }
+        if self.control_sent {
+            self.admit_requests();
+            self.transport.flush_qpack(socket, &mut self.qpack)?;
+            self.flush_uploads(socket)?;
         }
         Ok(())
     }
@@ -1728,6 +1838,13 @@ impl ClientConnection {
         reply: mpsc::Sender<Result<Response<Body>>>,
         deadline: Instant,
     ) {
+        if self.waiting.len() >= MAX_H3_STREAMS
+            || request.buffered_len()
+                > MAX_H3_CONNECTION_BUFFER.saturating_sub(self.buffered_bytes())
+        {
+            let _ = reply.send(Err(Error::overflow("HTTP/3 request queue limit exceeded")));
+            return;
+        }
         self.waiting.push_back(WaitingRequest {
             request,
             reply,
@@ -1735,61 +1852,6 @@ impl ClientConnection {
         });
     }
 
-    /// Send the three unidirectional control streams once. Idempotent
-    /// (`control_sent` guards a re-send); a full congestion window defers
-    /// to the next tick rather than failing the connection.
-    fn ensure_control_sent(&mut self, socket: &UdpSocket) -> Result<()> {
-        if self.control_sent {
-            return Ok(());
-        }
-        let settings = h3frame::Frame::Settings(vec![
-            (
-                h3frame::SETTINGS_QPACK_MAX_TABLE_CAPACITY,
-                self.qpack.capacity(),
-            ),
-            (
-                h3frame::SETTINGS_QPACK_BLOCKED_STREAMS,
-                self.qpack.blocked_limit(),
-            ),
-            (
-                h3frame::SETTINGS_MAX_FIELD_SECTION_SIZE,
-                self.max_header_list as u64,
-            ),
-        ])
-        .to_bytes();
-        match self
-            .transport
-            .send_stream(socket, APPLICATION, 2, &control_stream(settings), false)
-        {
-            Ok(()) => {}
-            Err(error) if error.kind == ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        match self.transport.send_stream(
-            socket,
-            APPLICATION,
-            CLIENT_QPACK_ENCODER_STREAM,
-            &stream_type(H3_QPACK_ENCODER_STREAM),
-            false,
-        ) {
-            Ok(()) => {}
-            Err(error) if error.kind == ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        match self.transport.send_stream(
-            socket,
-            APPLICATION,
-            CLIENT_QPACK_DECODER_STREAM,
-            &stream_type(H3_QPACK_DECODER_STREAM),
-            false,
-        ) {
-            Ok(()) => {}
-            Err(error) if error.kind == ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        self.control_sent = true;
-        self.flush_qpack(socket)
-    }
     fn send_goaway(&mut self, socket: &UdpSocket) -> Result<()> {
         if self.goaway_sent || !self.control_sent {
             return Ok(());
@@ -1806,88 +1868,25 @@ impl ClientConnection {
         Ok(())
     }
 
-    /// Send any pending QPACK encoder/decoder stream instructions.
-    fn flush_qpack(&mut self, socket: &UdpSocket) -> Result<()> {
-        if self.qpack.has_encoder_out() {
-            let bytes = self.qpack.take_encoder_out();
-            match self.transport.send_stream_append(
-                socket,
-                APPLICATION,
-                CLIENT_QPACK_ENCODER_STREAM,
-                &bytes,
-            ) {
-                Ok(()) => {}
-                Err(error) if error.kind == ErrorKind::WouldBlock => {
-                    self.qpack.restore_encoder_out(bytes);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if self.qpack.has_decoder_out() {
-            let bytes = self.qpack.take_decoder_out();
-            match self.transport.send_stream_append(
-                socket,
-                APPLICATION,
-                CLIENT_QPACK_DECODER_STREAM,
-                &bytes,
-            ) {
-                Ok(()) => {}
-                Err(error) if error.kind == ErrorKind::WouldBlock => {
-                    self.qpack.restore_decoder_out(bytes);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
     /// Start every queued request the connection can currently carry:
     /// the handshake and peer SETTINGS are done and a stream slot is
-    /// free. Requests larger than the peer's flow-control budget fail
-    /// cleanly instead of half-sending a body the peer can never accept.
-    fn flush_requests(&mut self, socket: &UdpSocket) -> Result<()> {
-        if !self.handshake_complete || !self.control_received {
-            if !self.waiting.is_empty() && std::env::var_os("COURIERUST_H3_TRACE").is_some() {
-                eprintln!(
-                    "H3TRACE|client|flush-deferred: handshake={} control={} waiting={}",
-                    self.handshake_complete,
-                    self.control_received,
-                    self.waiting.len()
-                );
-            }
-            return Ok(());
+    /// free. Peer MAX_STREAMS and byte credit can grow during the request.
+    fn admit_requests(&mut self) {
+        if !self.control_received || self.peer_goaway.is_some() {
+            return;
         }
-        self.ensure_control_sent(socket)?;
-        if !self.control_sent {
-            if std::env::var_os("COURIERUST_H3_TRACE").is_some() && !self.waiting.is_empty() {
-                eprintln!(
-                    "H3TRACE|client|flush-deferred: control-not-sent waiting={}",
-                    self.waiting.len()
-                );
-            }
-            return Ok(());
-        }
-        while let Some(request) = self.waiting.pop_front() {
-            if self.active.len() >= MAX_H3_STREAMS {
-                self.waiting.push_front(request);
+        while self.active.len() + self.pending_stream_signals.len() < MAX_H3_STREAMS
+            && self.next_stream_index < self.transport.peer_stream_count_limit()
+        {
+            let Some(request) = self.waiting.pop_front() else {
                 break;
-            }
-            let peer_limit = self.transport.peer_stream_count_limit();
-            if self.next_stream_index >= peer_limit {
-                let _ = request
-                    .reply
-                    .send(Err(protocol("HTTP/3 peer stream-count limit exceeded")));
+            };
+            if request.deadline <= Instant::now() {
+                let _ = request.reply.send(Err(Error::new(ErrorKind::Timeout)));
                 continue;
             }
-            let stream_id = 4 * self.next_stream_index;
-            self.next_stream_index = self
-                .next_stream_index
-                .checked_add(1)
-                .ok_or_else(|| protocol("HTTP/3 stream id exhausted"))?;
-            if h3_packet_trace() {
-                eprintln!("H3TRACE|client|stream-created stream={stream_id}");
-            }
             let outbound_limit = self.max_header_list.min(self.peer_max_header_list);
+            let is_head = request.request.method == Method::HEAD;
             let wire = match build_request_wire(
                 request.request,
                 &self.authority,
@@ -1901,33 +1900,93 @@ impl ClientConnection {
                     continue;
                 }
             };
-            if wire.len() as u64 > self.transport.peer_stream_send_limit(stream_id) {
-                let _ = request
-                    .reply
-                    .send(Err(protocol("HTTP/3 request exceeds peer stream limit")));
+            if wire.len() > MAX_H3_CONNECTION_BUFFER.saturating_sub(self.buffered_bytes()) {
+                let _ = request.reply.send(Err(Error::overflow(
+                    "HTTP/3 encoded request exceeds connection budget",
+                )));
                 continue;
             }
-            let mut active = ActiveRequest {
+            let stream_id = 4 * self.next_stream_index;
+            self.next_stream_index += 1; // bounded by the peer's MAX_STREAMS (2^60)
+            if h3_packet_trace() {
+                eprintln!("H3TRACE|client|stream-created stream={stream_id}");
+            }
+            let active = ActiveRequest {
                 wire,
                 offset: 0,
                 reply: request.reply,
-                response: None,
+                is_head,
                 deadline: request.deadline,
                 created: Instant::now(),
                 sent_at: None,
                 headers_at: None,
-                credit_blocked: false,
             };
-            if let Err(error) =
-                send_request_chunks(&mut self.transport, socket, stream_id, &mut active)
-            {
-                if error.kind != ErrorKind::WouldBlock {
-                    let _ = active.reply.send(Err(error));
-                    continue;
-                }
-            }
-            h3_open_stream(self.stats.as_ref(), &mut self.active_streams, stream_id);
+            self.uploads.push_back(stream_id);
             self.active.insert(stream_id, active);
+            h3_open_stream(self.transport.stats.as_deref(), self.active.len());
+        }
+    }
+
+    /// GOAWAY excludes the indicated stream and every higher ID. Earlier
+    /// streams can finish, even if the peer later lowers the cutoff.
+    fn reject_unaccepted(&mut self, first: u64) {
+        while let Some(request) = self.waiting.pop_front() {
+            let _ = request
+                .reply
+                .send(Err(Error::canceled("HTTP/3 connection received GOAWAY")));
+        }
+        while let Some((&id, _)) = self.active.range(first..).next() {
+            self.cancel_request(
+                id,
+                H3_REQUEST_CANCELLED,
+                Error::h3_stream(H3_REQUEST_REJECTED, "request excluded by HTTP/3 GOAWAY"),
+                true,
+            );
+        }
+    }
+
+    /// A stream out of credit yields to its peers. A socket or congestion
+    /// stall stops the whole round, preserving the next sender's position.
+    fn flush_uploads(&mut self, socket: &UdpSocket) -> Result<()> {
+        let mut blocked = 0;
+        let mut sent_packets = 0;
+        while blocked < self.uploads.len() && sent_packets < MAX_DATAGRAMS_PER_POLL {
+            let id = self.uploads.pop_front().expect("queued upload");
+            let mut request = self.active.get_mut(&id).expect("active upload");
+            if request.deadline <= Instant::now() {
+                drop(request);
+                self.cancel_request(
+                    id,
+                    H3_REQUEST_CANCELLED,
+                    Error::new(ErrorKind::Timeout),
+                    true,
+                );
+                continue;
+            }
+            match self
+                .transport
+                .send_message_chunk(socket, id, &request.wire, request.offset)
+            {
+                Ok(0) => blocked += 1,
+                Ok(sent) => {
+                    blocked = 0;
+                    sent_packets += 1;
+                    request.offset += sent;
+                    if request.offset == request.wire.len() {
+                        request.sent_at = Some(Instant::now());
+                        // The transport now owns all retransmission data.
+                        request.wire = MessageWire::default();
+                        self.transport.retire_send_stream(id);
+                        continue;
+                    }
+                }
+                Err(error) if error.kind == ErrorKind::WouldBlock => {
+                    self.uploads.push_front(id);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+            self.uploads.push_back(id);
         }
         Ok(())
     }
@@ -1935,15 +1994,13 @@ impl ClientConnection {
     /// Deliver timeout errors to requests whose deadline has passed and
     /// release their streams.
     fn check_timeouts(&mut self, now: Instant) {
-        let mut live = VecDeque::with_capacity(self.waiting.len());
-        for request in self.waiting.drain(..) {
+        self.waiting.retain(|request| {
             if request.deadline <= now {
                 let _ = request.reply.send(Err(Error::new(ErrorKind::Timeout)));
-            } else {
-                live.push_back(request);
+                return false;
             }
-        }
-        self.waiting = live;
+            true
+        });
         let expired: Vec<u64> = self
             .active
             .iter()
@@ -1951,20 +2008,20 @@ impl ClientConnection {
             .map(|(&stream_id, _)| stream_id)
             .collect();
         for stream_id in expired {
-            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+            if h3_debug() {
                 let offset = self
                     .active
                     .get(&stream_id)
                     .map(|request| {
                         (
                             request.offset,
-                            request.wire.len(),
-                            request.response.is_some(),
+                            request.wire.len().max(request.offset),
+                            request.headers_at.is_some(),
                         )
                     })
                     .unwrap_or((0, 0, false));
                 eprintln!(
-                    "H3CLIENT timeout: waiting={} active={} handshake={} control={} cwnd={} unacked={} stream_limit={} offset={} wire={} response={}",
+                    "H3CLIENT timeout: waiting={} active={} handshake={} control={} cwnd={} unacked={} stream_limit={} offset={} wire={} headers_received={}",
                     self.waiting.len(),
                     self.active.len(),
                     self.handshake_complete,
@@ -1977,7 +2034,12 @@ impl ClientConnection {
                     offset.2,
                 );
             }
-            self.fail_stream(stream_id, Error::new(ErrorKind::Timeout));
+            self.cancel_request(
+                stream_id,
+                H3_REQUEST_CANCELLED,
+                Error::new(ErrorKind::Timeout),
+                true,
+            );
         }
     }
 
@@ -2010,7 +2072,7 @@ impl ClientConnection {
         eprintln!(
             "H3TRACE|client|stream={stream_id}|total_us={total}|send_us={send}|wait_headers_us={wait_headers}|recv_body_us={recv_body}|sent={}/{}\n  cwnd={} unacked={} active={} waiting={} peer_max_data={} sent_data={}",
             request.offset,
-            request.wire.len(),
+            request.wire.len().max(request.offset),
             self.transport.congestion_window,
             self.transport.unacknowledged_bytes(),
             self.active.len(),
@@ -2033,35 +2095,58 @@ impl ClientConnection {
     /// local reset is an early response: the request body is still being
     /// written and the abort is what stops it (RFC 9000 §3.5).
     fn abort_stream(&mut self, id: u64, code: u32) {
-        let mut reset_final_size = None;
-        if let Some(request) = self.active.remove(&id) {
-            // `offset < wire.len()` means the FIN was never sent, so the
-            // send direction must be reset at the size the request
-            // committed to (a reset may not reduce that size).
-            if request.offset < request.wire.len() {
-                reset_final_size = Some(request.wire.len() as u64);
-            }
-            let _ = request
-                .reply
-                .send(Err(Error::h3_stream(code, "malformed HTTP/3 response")));
-        }
-        self.streams.remove(&id);
-        h3_close_stream(self.stats.as_ref(), &mut self.active_streams, id);
-        self.qpack.cancel_stream(id);
-        if self.pending_stream_signals.len() < MAX_STREAM_SIGNALS {
+        self.cancel_request(
+            id,
+            code,
+            Error::h3_stream(code, "malformed HTTP/3 response"),
+            true,
+        );
+    }
+
+    fn cancel_request(&mut self, id: u64, code: u32, error: Error, stop_sending: bool) {
+        self.stop_upload(id, code, stop_sending);
+        self.fail_stream(id, error);
+    }
+
+    fn stop_upload(&mut self, id: u64, code: u32, stop_sending: bool) {
+        let Some(mut request) = self.active.get_mut(&id) else {
+            return;
+        };
+        let reset_final_size = if request.offset < request.wire.len() {
+            // Unsent bytes have consumed no connection or stream credit.
+            self.uploads.retain(|&queued| queued != id);
+            request.wire = MessageWire::default();
+            self.transport.discard_stream_data(id);
+            self.transport.retire_send_stream(id);
+            Some(request.offset as u64)
+        } else {
+            None
+        };
+        if stop_sending || reset_final_size.is_some() {
             self.pending_stream_signals.push(PendingStreamSignal {
                 stream_id: id,
                 code,
+                stop_sending,
                 reset_final_size,
             });
         }
     }
 
+    fn remove_active(&mut self, id: u64) -> Option<ActiveRequest> {
+        let request = self.active.remove(&id)?;
+        self.transport.retire_receive_stream(id);
+        self.transport.retire_send_stream(id);
+        if let Some(stats) = self.transport.stats.as_deref() {
+            Stats::decrement(&stats.h3_streams_active, 1);
+        }
+        Some(request)
+    }
+
     /// Drop one active stream and report `error` to its caller.
     fn fail_stream(&mut self, stream_id: u64, error: Error) {
-        if let Some(request) = self.active.remove(&stream_id) {
+        if let Some(request) = self.remove_active(stream_id) {
+            self.qpack.cancel_stream(stream_id);
             let _ = request.reply.send(Err(error));
-            h3_close_stream(self.stats.as_ref(), &mut self.active_streams, stream_id);
             self.streams.remove(&stream_id);
         }
     }
@@ -2069,11 +2154,11 @@ impl ClientConnection {
     /// Report `error` to every outstanding request and drop the streams.
     /// Called when the connection becomes unusable.
     fn fail_all(&mut self, error: Error) {
+        self.uploads.clear();
         while let Some(request) = self.waiting.pop_front() {
             let _ = request.reply.send(Err(error.clone()));
         }
-        let stream_ids: Vec<u64> = self.active.keys().copied().collect();
-        for stream_id in stream_ids {
+        while let Some((&stream_id, _)) = self.active.first_key_value() {
             self.fail_stream(stream_id, error.clone());
         }
     }
@@ -2116,7 +2201,6 @@ impl ClientConnection {
     }
 
     fn receive_stream_inner(&mut self, id: u64, offset: u64, data: &[u8], fin: bool) -> Result<()> {
-        self.transport.accept_stream_data(id, offset, data.len())?;
         if stream_id::is_unidirectional(id) {
             if stream_id::is_client_initiated(id) {
                 return Err(protocol(
@@ -2128,20 +2212,17 @@ impl ClientConnection {
             }
         } else if !stream_id::is_client_initiated(id) {
             return Err(protocol("server response stream has invalid initiator"));
+        } else if !self.active.contains_key(&id) {
+            // A late retransmission must not recreate receive state, count
+            // stream credit twice or reopen a completed stream in Stats.
+            if stream_id::stream_index(id) < self.next_stream_index {
+                return Ok(());
+            }
+            return Err(protocol("HTTP/3 response on an unrequested stream"));
         }
-        if !self.streams.contains_key(&id)
-            && self.streams.len() >= MAX_H3_STREAMS + MAX_H3_UNI_STREAMS
-        {
-            return Err(protocol("HTTP/3 stream state limit exceeded"));
-        }
-        if !stream_id::is_unidirectional(id) && !self.streams.contains_key(&id) {
-            h3_open_stream(self.stats.as_ref(), &mut self.active_streams, id);
-        }
-        let stream = self.streams.entry(id).or_insert_with(|| ReceiveStream {
+        self.transport.accept_stream_data(id, offset, data.len())?;
+        let mut stream = self.streams.receive(
             id,
-            ..Default::default()
-        });
-        let ready = stream.reassembly.insert(
             offset,
             data,
             fin,
@@ -2149,10 +2230,10 @@ impl ClientConnection {
                 .checked_add(self.max_header_list)
                 .ok_or_else(|| protocol("HTTP/3 stream limit overflows usize"))?,
         )?;
-        stream.frame_buf.extend_from_slice(&ready);
         if stream_id::is_unidirectional(id) {
+            let previous = self.peer_goaway;
             let unblocked = process_unidirectional_stream(
-                stream,
+                &mut stream,
                 &mut self.control_received,
                 &mut self.peer_goaway,
                 &mut self.peer_max_header_list,
@@ -2164,40 +2245,14 @@ impl ClientConnection {
                 true,
             )?
             .unwrap_or_default();
+            drop(stream);
+            if let Some(first) = self.peer_goaway.filter(|&id| Some(id) != previous) {
+                self.reject_unaccepted(first);
+            }
             self.unblock_streams(unblocked)?;
         } else {
-            let finished = {
-                let Some(request) = self.active.get_mut(&id) else {
-                    if id < 4 * self.next_stream_index {
-                        self.streams.remove(&id);
-                        return Ok(());
-                    }
-                    return Err(protocol("HTTP/3 response on an unrequested stream"));
-                };
-                process_client_stream(
-                    stream,
-                    &mut self.control_received,
-                    &mut self.peer_goaway,
-                    &mut self.peer_max_header_list,
-                    &mut self.qpack,
-                    H3Limits {
-                        max_header_list: self.max_header_list,
-                        max_body: self.max_body,
-                    },
-                    &mut request.response,
-                )?;
-                if request.response.is_some() && request.headers_at.is_none() {
-                    request.headers_at = Some(Instant::now());
-                }
-                request.response.is_some()
-            };
-            if finished {
-                let (request, response) = self.take_finished(id)?;
-                self.trace_request(&id, &request, Instant::now());
-                let _ = request.reply.send(Ok(response));
-                h3_close_stream(self.stats.as_ref(), &mut self.active_streams, id);
-                self.streams.remove(&id);
-            }
+            drop(stream);
+            self.drain_response(id, None)?;
         }
         self.ensure_buffer_budget()
     }
@@ -2207,7 +2262,7 @@ impl ClientConnection {
     /// response is aborted and the rest of the connection is untouched.
     fn unblock_streams(&mut self, unblocked: Vec<UnblockedSection>) -> Result<()> {
         for (id, fields) in unblocked {
-            if let Err(error) = self.resume_stream_response(id, fields) {
+            if let Err(error) = self.drain_response(id, Some(fields)) {
                 match error.h3_stream_code() {
                     Some(code) => self.abort_stream(id, code),
                     None => return Err(error),
@@ -2217,64 +2272,42 @@ impl ClientConnection {
         Ok(())
     }
 
-    /// Install the field section the QPACK encoder stream just unblocked on
-    /// the paused response stream and resume draining its remaining frames
-    /// (delivering the response when the stream is complete).
-    fn resume_stream_response(&mut self, id: u64, fields: Vec<FieldLine>) -> Result<()> {
-        let mut stream = match self.streams.remove(&id) {
-            Some(stream) => stream,
-            None => return Ok(()), // response stream already released
+    /// New STREAM data and unblocked QPACK sections complete responses
+    /// through the same path. No response object is needed before FIN.
+    fn drain_response(&mut self, id: u64, resumed: Option<Vec<FieldLine>>) -> Result<()> {
+        let Some(mut stream) = self.streams.get_mut(&id) else {
+            return Ok(()); // cancelled while blocked
         };
-        if stream.headers.is_some() {
-            if stream.trailers.is_some() {
-                return Err(protocol("multiple HTTP/3 response trailer blocks"));
-            }
-            stream.trailers = Some(response_trailers_from_fields(fields)?);
-        } else {
-            stream.headers = Some(fields);
+        if let Some(fields) = resumed {
+            stream.accept_fields(fields, MessageKind::Response)?;
+            stream.blocked = false;
         }
-        stream.blocked = false;
-        let mut finished = false;
-        if let Some(request) = self.active.get_mut(&id) {
-            process_client_stream(
-                &mut stream,
-                &mut self.control_received,
-                &mut self.peer_goaway,
-                &mut self.peer_max_header_list,
-                &mut self.qpack,
-                H3Limits {
-                    max_header_list: self.max_header_list,
-                    max_body: self.max_body,
-                },
-                &mut request.response,
-            )?;
-            finished = request.response.is_some();
-        }
-        if finished {
-            let (request, response) = self.take_finished(id)?;
-            let _ = request.reply.send(Ok(response));
-            h3_close_stream(self.stats.as_ref(), &mut self.active_streams, id);
-        } else if !(stream.reassembly.finished() && stream.completed) {
-            self.streams.insert(id, stream);
-        }
-        Ok(())
-    }
-
-    /// Take the finished request `id` and its response.
-    ///
-    /// Both are guaranteed by the invariant that `finished` is only ever set
-    /// from that same entry's `response` field, so an absent one means the
-    /// bookkeeping is corrupt — a state error, not a reason to panic.
-    fn take_finished(&mut self, id: u64) -> Result<(ActiveRequest, Response<Body>)> {
+        let limits = H3Limits {
+            max_header_list: self.max_header_list,
+            max_body: self.max_body,
+        };
+        let message = stream.message(&mut self.qpack, limits, MessageKind::Response)?;
         let mut request = self
             .active
-            .remove(&id)
+            .get_mut(&id)
+            .ok_or_else(|| protocol("HTTP/3 response has no active request"))?;
+        if request.headers_at.is_none() && (stream.headers.is_some() || message.is_some()) {
+            request.headers_at = Some(Instant::now());
+        }
+        let Some((fields, body)) = message else {
+            return Ok(());
+        };
+        let response = response_from_fields(fields, body, stream.trailers.take(), request.is_head)?;
+        drop(stream);
+        drop(request);
+        self.stop_upload(id, H3_REQUEST_CANCELLED, false);
+        let request = self
+            .remove_active(id)
             .ok_or_else(|| protocol("HTTP/3 finished response has no active request"))?;
-        let response = request
-            .response
-            .take()
-            .ok_or_else(|| protocol("HTTP/3 finished response carries no response"))?;
-        Ok((request, response))
+        self.streams.remove(&id);
+        self.trace_request(&id, &request, Instant::now());
+        let _ = request.reply.send(Ok(response));
+        Ok(())
     }
 
     fn ensure_buffer_budget(&self) -> Result<()> {
@@ -2285,82 +2318,13 @@ impl ClientConnection {
     }
 
     fn buffered_bytes(&self) -> usize {
-        let active = self
-            .active
-            .values()
-            .map(|request| request.wire.len().saturating_sub(request.offset))
-            .fold(0usize, usize::saturating_add);
-        let waiting = self
-            .waiting
-            .iter()
-            .map(|request| request.request.body.len().unwrap_or(0))
-            .fold(0usize, usize::saturating_add);
-        active
-            .saturating_add(waiting)
-            .saturating_add(self.streams.values().map(ReceiveStream::buffered_len).sum())
-            .saturating_add(self.transport.queued_bytes())
+        self.active
+            .bytes()
+            .saturating_add(self.waiting.bytes())
+            .saturating_add(self.qpack.buffered_bytes())
+            .saturating_add(self.streams.bytes())
+            .saturating_add(self.transport.queued_bytes)
     }
-}
-
-/// Write the next chunk of a request body to its QUIC stream. `active.offset`
-/// already tracks every chunk written, so a full congestion window defers
-/// the remainder to a later tick instead of truncating the request.
-fn send_request_chunks(
-    transport: &mut QuicTransport,
-    socket: &UdpSocket,
-    stream_id: u64,
-    active: &mut ActiveRequest,
-) -> Result<()> {
-    while active.offset < active.wire.len() {
-        let take = (active.wire.len() - active.offset).min(1000);
-        let end = active.offset + take;
-        let fin = end == active.wire.len();
-        match transport.send_stream_chunk(
-            socket,
-            APPLICATION,
-            stream_id,
-            active.offset as u64,
-            &active.wire[active.offset..end],
-            fin,
-        ) {
-            Ok(()) => {
-                if active.credit_blocked {
-                    active.credit_blocked = false;
-                    if h3_packet_trace() {
-                        eprintln!(
-                            "H3TRACE|client|credit-resumed stream={stream_id} offset={}/{}",
-                            active.offset,
-                            active.wire.len()
-                        );
-                    }
-                }
-                active.offset = end
-            }
-            Err(error) if error.kind == ErrorKind::WouldBlock => {
-                if !active.credit_blocked {
-                    active.credit_blocked = true;
-                    if h3_packet_trace() {
-                        eprintln!(
-                            "H3TRACE|client|credit-blocked stream={stream_id} offset={}/{} cwnd={} unacked={}",
-                            active.offset,
-                            active.wire.len(),
-                            transport.congestion_window,
-                            transport.unacknowledged_bytes()
-                        );
-                    }
-                }
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    if active.offset >= active.wire.len() && active.sent_at.is_none() {
-        active.sent_at = Some(Instant::now());
-    }
-    if active.wire.is_empty() {
-        transport.send_stream_chunk(socket, APPLICATION, stream_id, 0, &[], true)?;
-    }
-    Ok(())
 }
 
 /// Send the queued stream-abort frames from a context that owns the socket
@@ -2372,37 +2336,34 @@ fn send_stream_signals(
     socket: &UdpSocket,
     pending: &mut Vec<PendingStreamSignal>,
 ) -> Result<()> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let signals = std::mem::take(pending);
-    for signal in signals {
-        let mut frames = Vec::with_capacity(2);
-        if let Some(final_size) = signal.reset_final_size {
-            frames.push(QFrame::ResetStream {
+    let mut sent = 0;
+    for signal in pending.iter() {
+        let frames = [
+            QFrame::ResetStream {
                 stream_id: signal.stream_id,
                 app_error_code: u64::from(signal.code),
-                final_size,
-            });
-        }
-        frames.push(QFrame::StopSending {
-            stream_id: signal.stream_id,
-            app_error_code: u64::from(signal.code),
-        });
-        match transport.send_frames(socket, APPLICATION, &frames, false) {
-            Ok(()) => {}
-            Err(error) if error.kind == ErrorKind::WouldBlock => {
-                if pending.len() < MAX_STREAM_SIGNALS {
-                    pending.push(signal);
-                }
-            }
+                final_size: signal.reset_final_size.unwrap_or_default(),
+            },
+            QFrame::StopSending {
+                stream_id: signal.stream_id,
+                app_error_code: u64::from(signal.code),
+            },
+        ];
+        let start = usize::from(signal.reset_final_size.is_none());
+        let end = 1 + usize::from(signal.stop_sending);
+        match transport.send_frames(socket, APPLICATION, &frames[start..end], false) {
+            Ok(()) => sent += 1,
+            Err(error) if error.kind == ErrorKind::WouldBlock => break,
             Err(error) => return Err(error),
         }
     }
+    pending.drain(..sent);
     Ok(())
 }
 
 struct ServerConnection {
+    ticket: Ticket,
+    handler_queued: bool,
     transport: QuicTransport,
     tls: QuicServer,
     tls_ready: bool,
@@ -2415,17 +2376,12 @@ struct ServerConnection {
     idle_timeout: Duration,
     handshake_deadline: Instant,
     last_activity: Instant,
-    streams: BTreeMap<u64, ReceiveStream>,
-    /// Recently completed request-stream ids, so a late retransmission is
-    /// dropped instead of re-creating receive state (see
-    /// `MAX_COMPLETED_STREAMS`).
-    completed_streams: VecDeque<u64>,
-    pending_requests: VecDeque<PendingRequest>,
+    streams: Buffers<BTreeMap<u64, ReceiveStream>>,
+    pending_requests: Buffers<VecDeque<PendingRequest>>,
     /// Stream errors queued by a malformed request, flushed on the next tick
     /// once the socket is in hand (see [`send_stream_signals`]).
     pending_stream_signals: Vec<PendingStreamSignal>,
     qpack: QpackConnection,
-    peer_transport: Option<TransportParameters>,
     initial_crypto: CryptoReassembly,
     handshake_crypto: CryptoReassembly,
     initial_tls: Vec<u8>,
@@ -2433,19 +2389,45 @@ struct ServerConnection {
     pending_initial: Vec<u8>,
     pending_handshake: Vec<u8>,
     peer_goaway: Option<u64>,
-    /// Highest client-initiated request stream id accepted; the GOAWAY
-    /// value we advertise so peers know which requests were processed.
-    max_request_stream_id: u64,
     /// True once GOAWAY has been sent on the control stream (RFC 9114 §7.2.8).
     goaway_sent: bool,
     /// True once the peer sent CONNECTION_CLOSE (RFC 9000 §10.2): the
     /// close is then normal termination, not a protocol error.
     peer_closed: bool,
-    stats: Option<Arc<Stats>>,
-    active_streams: BTreeSet<u64>,
 }
 
 impl ServerConnection {
+    fn next_tick(&self, now: Instant, retry: Duration) -> Option<Instant> {
+        let transport = &self.transport;
+        let mut next = self.last_activity.checked_add(self.idle_timeout);
+        let mut include = |at: Instant| next = Some(next.map_or(at, |d| d.min(at)));
+        if !self.handshake_complete {
+            include(self.handshake_deadline);
+        }
+        if let Some(at) = transport.earliest_deadline() {
+            include(at);
+        }
+        // An unsent frame may be waiting for socket writability rather
+        // than a peer packet. Keep retry pacing only while work remains.
+        if !transport.queued_streams.is_empty()
+            || !self.pending_stream_signals.is_empty()
+            || self.qpack.has_encoder_out()
+            || self.qpack.has_decoder_out()
+            || (!self.control_sent && self.handshake_complete)
+            || !self.pending_initial.is_empty()
+            || !self.pending_handshake.is_empty()
+            || transport.credit_pending
+            || transport.resend_blocked
+            || transport
+                .spaces
+                .iter()
+                .any(|space| space.ack_pending && space.ack_deadline.is_none())
+        {
+            include(now + retry);
+        }
+        next
+    }
+
     fn accept(
         peer: SocketAddr,
         initial: &[u8],
@@ -2454,7 +2436,7 @@ impl ServerConnection {
         alpn: Vec<Vec<u8>>,
         config: &ServerConfig,
         reset_key: &[u8; 32],
-    ) -> Result<(Self, Vec<u8>)> {
+    ) -> Result<Self> {
         let meta = PacketMeta::parse(initial, 8)?;
         if meta.long_type != Some(LongType::Initial) || meta.dcid.is_empty() || meta.scid.is_empty()
         {
@@ -2482,6 +2464,8 @@ impl ServerConnection {
         transport.stateless_reset_token = Some(reset_token);
         transport.peer = Some(peer);
         let connection = Self {
+            ticket: Ticket::default(),
+            handler_queued: false,
             transport,
             tls,
             tls_ready: false,
@@ -2496,12 +2480,10 @@ impl ServerConnection {
                 .checked_add(config.handshake_timeout.unwrap_or(Duration::from_secs(10)))
                 .unwrap_or_else(Instant::now),
             last_activity: Instant::now(),
-            streams: BTreeMap::new(),
-            completed_streams: VecDeque::new(),
-            pending_requests: VecDeque::new(),
+            streams: Buffers::default(),
+            pending_requests: Buffers::default(),
             pending_stream_signals: Vec::new(),
             qpack: QpackConnection::new(QPACK_MAX_TABLE_CAPACITY, QPACK_BLOCKED_STREAMS),
-            peer_transport: None,
             initial_crypto: CryptoReassembly::default(),
             handshake_crypto: CryptoReassembly::default(),
             initial_tls: Vec::new(),
@@ -2509,13 +2491,10 @@ impl ServerConnection {
             pending_initial: Vec::new(),
             pending_handshake: Vec::new(),
             peer_goaway: None,
-            max_request_stream_id: 0,
             goaway_sent: false,
             peer_closed: false,
-            stats: config.stats.clone(),
-            active_streams: BTreeSet::new(),
         };
-        Ok((connection, initial.to_vec()))
+        Ok(connection)
     }
 
     fn on_datagram(
@@ -2567,7 +2546,7 @@ impl ServerConnection {
                     QFrame::Crypto { offset, data } if level == INITIAL => {
                         let ready = self.initial_crypto.insert(offset, &data)?;
                         if !ready.is_empty() {
-                            if self.tls_ready {
+                            if self.tls_ready || !self.pending_initial.is_empty() {
                                 return Err(protocol("unexpected QUIC client Initial CRYPTO"));
                             }
                             self.initial_tls.extend_from_slice(&ready);
@@ -2583,9 +2562,13 @@ impl ServerConnection {
                                 .tls
                                 .on_client_hello(&self.initial_tls)
                                 .map_err(tls_error)?;
-                            self.initial_tls.clear();
-                            self.peer_transport.clone_from(&flight.peer_transport);
-                            if let Some(parameters) = self.peer_transport.as_ref() {
+                            self.initial_tls = Vec::new();
+                            self.pending_initial = flight.initial;
+                            if self.tls.retry_pending() {
+                                self.flush_pending_crypto(socket)?;
+                                continue;
+                            }
+                            if let Some(parameters) = flight.peer_transport.as_ref() {
                                 self.transport.set_peer_transport(parameters);
                             }
                             self.transport.set_handshake_keys(
@@ -2596,7 +2579,6 @@ impl ServerConnection {
                                 packet_keys_from_flight(flight.application_read)?,
                                 packet_keys_from_flight(flight.application_write)?,
                             );
-                            self.pending_initial = flight.initial;
                             self.pending_handshake = flight.handshake;
                             self.tls_ready = true;
                             self.flush_pending_crypto(socket)?;
@@ -2631,7 +2613,43 @@ impl ServerConnection {
                             if h3_packet_trace() {
                                 eprintln!("H3TRACE|client|handshake-complete");
                             }
-                            self.send_control(socket)?;
+                        }
+                    }
+                    QFrame::MaxStreamData { stream_id, max } if level == APPLICATION => {
+                        if stream_id::is_unidirectional(stream_id)
+                            || self.transport.observe_request(stream_id)?.is_some()
+                        {
+                            self.transport.update_send_limit(stream_id, max)?;
+                        }
+                    }
+                    QFrame::ResetStream {
+                        stream_id,
+                        final_size,
+                        app_error_code,
+                    } if level == APPLICATION && !stream_id::is_unidirectional(stream_id) => {
+                        if self.transport.observe_request(stream_id)? == Some(Phase::Receiving) {
+                            self.transport.accept_reset(
+                                stream_id,
+                                final_size,
+                                self.streams.get(&stream_id),
+                            )?;
+                            self.cancel_response(
+                                stream_id,
+                                u32::try_from(app_error_code).unwrap_or(H3_REQUEST_CANCELLED),
+                                false,
+                            );
+                        }
+                    }
+                    QFrame::StopSending {
+                        stream_id,
+                        app_error_code,
+                    } if level == APPLICATION && !stream_id::is_unidirectional(stream_id) => {
+                        if let Some(phase) = self.transport.observe_request(stream_id)? {
+                            self.cancel_response(
+                                stream_id,
+                                u32::try_from(app_error_code).unwrap_or(H3_REQUEST_CANCELLED),
+                                phase == Phase::Receiving,
+                            );
                         }
                     }
                     QFrame::Stream {
@@ -2670,100 +2688,40 @@ impl ServerConnection {
         )?;
         self.flush_pending_crypto(socket)?;
         if self.handshake_complete && !self.control_sent {
-            self.send_control(socket)?;
+            self.control_sent =
+                self.transport
+                    .start_control(socket, &self.qpack, self.max_header_list)?;
         }
-        self.flush_qpack(socket)?;
+        if self.control_sent {
+            self.transport.flush_qpack(socket, &mut self.qpack)?;
+        }
         self.transport.flush_acks(socket)?;
         self.transport
             .check_path_validation_timeout(socket, Instant::now())?;
-        self.transport.replenish_connection_window(socket)?;
-        self.transport.replenish_stream_windows(socket)?;
-        // Stream-count limits too (RFC 9000 §4.6): a long-lived connection
-        // must not stop at the initial MAX_STREAMS.
-        self.transport.replenish_stream_limits(socket)?;
         self.transport.retransmit(socket)?;
+        // Do not issue replacement slots while resets still await the socket.
+        if self.pending_stream_signals.is_empty() {
+            self.transport.flush_receive_credit(socket)?;
+        }
         self.transport.maybe_key_update();
         Ok(())
     }
 
-    /// Deliver the TLS flight incrementally. `send_crypto` resumes from
-    /// the last CRYPTO offset written, so this is safe to call on every
-    /// tick and becomes a no-op once both flights are fully delivered.
+    /// The Initial stream can carry both HelloRetryRequest and ServerHello.
+    /// Its absolute offset survives the interval between the two flights.
     fn flush_pending_crypto(&mut self, socket: &UdpSocket) -> Result<()> {
         if !self.pending_initial.is_empty() {
             self.transport
-                .send_crypto(socket, INITIAL, &self.pending_initial)?;
-            if self.transport.crypto_send_offsets[INITIAL] < self.pending_initial.len() as u64 {
+                .flush_crypto(socket, INITIAL, &mut self.pending_initial)?;
+            if !self.pending_initial.is_empty() {
                 return Ok(());
             }
         }
         if !self.pending_handshake.is_empty() {
             self.transport
-                .send_crypto(socket, HANDSHAKE, &self.pending_handshake)?;
+                .flush_crypto(socket, HANDSHAKE, &mut self.pending_handshake)?;
         }
         Ok(())
-    }
-
-    fn send_control(&mut self, socket: &UdpSocket) -> Result<()> {
-        if self.control_sent {
-            return Ok(());
-        }
-        let settings = h3frame::Frame::Settings(vec![
-            (
-                h3frame::SETTINGS_QPACK_MAX_TABLE_CAPACITY,
-                self.qpack.capacity(),
-            ),
-            (
-                h3frame::SETTINGS_QPACK_BLOCKED_STREAMS,
-                self.qpack.blocked_limit(),
-            ),
-            (
-                h3frame::SETTINGS_MAX_FIELD_SECTION_SIZE,
-                self.max_header_list as u64,
-            ),
-        ])
-        .to_bytes();
-        match self
-            .transport
-            .send_stream(socket, APPLICATION, 3, &control_stream(settings), false)
-        {
-            Ok(()) => {}
-            Err(error) if error.kind == ErrorKind::WouldBlock => {
-                if std::env::var_os("COURIERUST_H3_TRACE").is_some() {
-                    eprintln!(
-                        "H3TRACE|server|control-deferred: cwnd={} unacked={}",
-                        self.transport.congestion_window,
-                        self.transport.unacknowledged_bytes()
-                    );
-                }
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        }
-        match self.transport.send_stream(
-            socket,
-            APPLICATION,
-            SERVER_QPACK_ENCODER_STREAM,
-            &stream_type(H3_QPACK_ENCODER_STREAM),
-            false,
-        ) {
-            Ok(()) => {}
-            Err(error) if error.kind == ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        match self.transport.send_stream(
-            socket,
-            APPLICATION,
-            SERVER_QPACK_DECODER_STREAM,
-            &stream_type(H3_QPACK_DECODER_STREAM),
-            false,
-        ) {
-            Ok(()) => {}
-            Err(error) if error.kind == ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        self.control_sent = true;
-        self.flush_qpack(socket)
     }
 
     /// Send a GOAWAY frame on the control stream before closing so the
@@ -2772,7 +2730,10 @@ impl ServerConnection {
         if self.goaway_sent || !self.control_sent {
             return Ok(());
         }
-        let goaway = h3frame::Frame::GoAway(self.max_request_stream_id).to_bytes();
+        let Some(first) = self.transport.requests.first_unaccepted() else {
+            return Ok(()); // all representable request IDs have been used
+        };
+        let goaway = h3frame::Frame::GoAway(first).to_bytes();
         match self
             .transport
             .send_stream_append(socket, APPLICATION, 3, &goaway)
@@ -2780,41 +2741,6 @@ impl ServerConnection {
             Ok(()) => self.goaway_sent = true,
             Err(error) if error.kind == ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
-        }
-        Ok(())
-    }
-
-    /// Send any pending QPACK encoder/decoder stream instructions.
-    fn flush_qpack(&mut self, socket: &UdpSocket) -> Result<()> {
-        if self.qpack.has_encoder_out() {
-            let bytes = self.qpack.take_encoder_out();
-            match self.transport.send_stream_append(
-                socket,
-                APPLICATION,
-                SERVER_QPACK_ENCODER_STREAM,
-                &bytes,
-            ) {
-                Ok(()) => {}
-                Err(error) if error.kind == ErrorKind::WouldBlock => {
-                    self.qpack.restore_encoder_out(bytes);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if self.qpack.has_decoder_out() {
-            let bytes = self.qpack.take_decoder_out();
-            match self.transport.send_stream_append(
-                socket,
-                APPLICATION,
-                SERVER_QPACK_DECODER_STREAM,
-                &bytes,
-            ) {
-                Ok(()) => {}
-                Err(error) if error.kind == ErrorKind::WouldBlock => {
-                    self.qpack.restore_decoder_out(bytes);
-                }
-                Err(error) => return Err(error),
-            }
         }
         Ok(())
     }
@@ -2837,7 +2763,6 @@ impl ServerConnection {
     }
 
     fn receive_stream_inner(&mut self, id: u64, offset: u64, data: &[u8], fin: bool) -> Result<()> {
-        self.transport.accept_stream_data(id, offset, data.len())?;
         if stream_id::is_unidirectional(id) {
             if !stream_id::is_client_initiated(id) {
                 return Err(protocol(
@@ -2850,36 +2775,17 @@ impl ServerConnection {
                     stream_id::stream_index(id)
                 )));
             }
-        } else if !stream_id::is_client_initiated(id) {
-            return Err(protocol("request stream has invalid initiator"));
-        }
-        if !stream_id::is_unidirectional(id)
-            && !self.streams.contains_key(&id)
-            && self.completed_streams.contains(&id)
-        {
+        } else if self.transport.observe_request(id)? != Some(Phase::Receiving) {
+            // Both a pending response and a fully closed stream have
+            // already consumed the request. Do not debit credit twice.
             return Ok(());
         }
-        if !self.streams.contains_key(&id)
-            && self.streams.len() >= MAX_H3_STREAMS + MAX_H3_UNI_STREAMS
-        {
-            return Err(protocol("HTTP/3 stream state limit exceeded"));
-        }
-        if !stream_id::is_unidirectional(id) && !self.streams.contains_key(&id) {
-            h3_open_stream(self.stats.as_ref(), &mut self.active_streams, id);
-        }
-        if !stream_id::is_unidirectional(id) {
-            self.max_request_stream_id = self.max_request_stream_id.max(id);
-        }
+        self.transport.accept_stream_data(id, offset, data.len())?;
         let (unblocked, remove_stream) = {
-            let stream = self.streams.entry(id).or_insert_with(|| ReceiveStream {
-                id,
-                ..Default::default()
-            });
             let max = self.max_body.saturating_add(self.max_header_list);
-            let ready = stream.reassembly.insert(offset, data, fin, max)?;
-            stream.frame_buf.extend_from_slice(&ready);
+            let mut stream = self.streams.receive(id, offset, data, fin, max)?;
             let unblocked = process_server_stream(
-                stream,
+                &mut stream,
                 &mut self.local_settings_received,
                 &mut self.peer_goaway,
                 &mut self.peer_max_header_list,
@@ -2924,7 +2830,7 @@ impl ServerConnection {
             Some(stream) => stream,
             None => return Ok(()), // request stream already released
         };
-        stream.headers = Some(fields);
+        stream.accept_fields(fields, MessageKind::Request)?;
         stream.blocked = false;
         process_server_stream(
             &mut stream,
@@ -2946,13 +2852,9 @@ impl ServerConnection {
         Ok(())
     }
 
-    /// Remember a completed request stream so a late retransmission is
-    /// dropped without re-creating its receive state.
     fn note_completed_stream(&mut self, id: u64) {
-        if self.completed_streams.len() >= MAX_COMPLETED_STREAMS {
-            self.completed_streams.pop_front();
-        }
-        self.completed_streams.push_back(id);
+        self.transport.retire_receive_stream(id);
+        self.transport.requests.received(id);
     }
 
     /// Abort one request stream with an HTTP/3 application error.
@@ -2962,42 +2864,29 @@ impl ServerConnection {
     /// stop sending the rest of it and our send direction is reset — the
     /// connection keeps serving every other request multiplexed on it.
     fn abort_request_stream(&mut self, id: u64, code: u32) {
+        self.cancel_response(id, code, true);
+    }
+
+    fn cancel_response(&mut self, id: u64, code: u32, stop_sending: bool) {
         self.streams.remove(&id);
-        // The request never ran; drop it defensively anyway (a handler may
-        // already have dequeued nothing at all, but the invariant is "no
-        // request for an aborted stream is ever handed out").
         self.pending_requests
             .retain(|pending| pending.stream_id != id);
-        // A late retransmission must not re-create the stream state — and
-        // must not re-trigger the abort for every retransmitted frame.
-        self.note_completed_stream(id);
-        h3_close_stream(self.stats.as_ref(), &mut self.active_streams, id);
+        self.transport.retire_receive_stream(id);
         self.qpack.cancel_stream(id);
-        // Final size = bytes already written on our send direction. Nothing
-        // has been answered for a malformed request, so this is 0; reading
-        // the recorded offset keeps the frame valid even if that changes.
-        let reset_final_size = Some(
-            self.transport
-                .sent_stream_data
-                .get(&id)
-                .copied()
-                .unwrap_or(0),
-        );
-        if self.pending_stream_signals.len() < MAX_STREAM_SIGNALS {
-            self.pending_stream_signals.push(PendingStreamSignal {
-                stream_id: id,
-                code,
-                reset_final_size,
-            });
-        }
-    }
-
-    fn take_request(&mut self) -> Option<PendingRequest> {
-        self.pending_requests.pop_front()
-    }
-
-    fn push_request_front(&mut self, request: PendingRequest) {
-        self.pending_requests.push_front(request);
+        let final_size = self
+            .transport
+            .sent_stream_data
+            .get(&id)
+            .copied()
+            .unwrap_or(0);
+        self.transport.discard_stream_data(id);
+        self.transport.retire_send_stream(id);
+        self.pending_stream_signals.push(PendingStreamSignal {
+            stream_id: id,
+            code,
+            stop_sending,
+            reset_final_size: Some(final_size),
+        });
     }
 
     /// Emit the worker→reactor handoff time when it exceeded the trace
@@ -3026,49 +2915,41 @@ impl ServerConnection {
         );
     }
 
-    fn queue_response(&mut self, stream_id: u64, result: Result<Response<Body>>) {
-        h3_close_stream(self.stats.as_ref(), &mut self.active_streams, stream_id);
-        let response = match result {
-            Ok(response) => response,
-            Err(_) => {
-                self.queue_service_unavailable(stream_id);
-                return;
-            }
-        };
-        let outbound_limit = self.max_header_list.min(self.peer_max_header_list);
-        // No HEAD flag: the response body was already emptied where the
-        // request's method was still known (the worker's
-        // `materialize_response`), so this layer only re-materialises what
-        // it is handed.
-        if let Ok(wire) = build_response_wire(
-            response,
-            &mut self.qpack,
-            outbound_limit,
-            self.max_body,
-            false,
-        ) {
-            let _ = self.transport.queue_stream_wire(stream_id, wire);
-        } else {
-            self.queue_service_unavailable(stream_id);
+    fn queue_response(&mut self, stream_id: u64, result: Result<Response<crate::Bytes>>) {
+        if !self.transport.requests.responding(stream_id) {
+            return; // The peer cancelled while the handler was running.
+        }
+        if result
+            .and_then(|response| self.enqueue_response(stream_id, response))
+            .is_ok()
+        {
+            return;
+        }
+        let response = Response::<crate::Bytes>::with_status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(
+                HeaderName::from_static("content-length"),
+                HeaderValue::from_static("0"),
+            );
+        if self.enqueue_response(stream_id, response).is_err() {
+            self.transport.retire_send_stream(stream_id);
+            self.pending_stream_signals.push(PendingStreamSignal {
+                stream_id,
+                code: 0x0102, // H3_INTERNAL_ERROR
+                stop_sending: false,
+                reset_final_size: Some(0),
+            });
         }
     }
 
-    fn queue_service_unavailable(&mut self, stream_id: u64) {
-        h3_close_stream(self.stats.as_ref(), &mut self.active_streams, stream_id);
-        let response = Response::<Body>::with_status(StatusCode::SERVICE_UNAVAILABLE).header(
-            HeaderName::from_static("content-length"),
-            HeaderValue::from_static("0"),
-        );
-        let outbound_limit = self.max_header_list.min(self.peer_max_header_list);
-        if let Ok(wire) = build_response_wire(
-            response,
-            &mut self.qpack,
-            outbound_limit,
-            self.max_body,
-            false,
-        ) {
-            let _ = self.transport.queue_stream_wire(stream_id, wire);
+    fn enqueue_response(&mut self, id: u64, response: Response<crate::Bytes>) -> Result<()> {
+        let limit = self.max_header_list.min(self.peer_max_header_list);
+        let wire = build_response_wire(response, &mut self.qpack, limit)?;
+        // Reserve room for received data and requests awaiting a worker
+        // as well as responses already queued on this connection.
+        if wire.len() > MAX_H3_CONNECTION_BUFFER.saturating_sub(self.buffered_bytes()) {
+            return Err(Error::overflow("HTTP/3 response exceeds connection budget"));
         }
+        self.transport.queue_stream_wire(id, wire)
     }
 
     fn ensure_buffer_budget(&self) -> Result<()> {
@@ -3079,34 +2960,39 @@ impl ServerConnection {
     }
 
     fn buffered_bytes(&self) -> usize {
-        let pending = self
-            .pending_requests
-            .iter()
-            .map(|request| request.request.body.len().unwrap_or(self.max_body))
-            .fold(0usize, usize::saturating_add);
         self.streams
-            .values()
-            .map(ReceiveStream::buffered_len)
-            .fold(0usize, usize::saturating_add)
-            .saturating_add(pending)
-            .saturating_add(self.transport.queued_bytes())
+            .bytes()
+            .saturating_add(self.pending_requests.bytes())
+            .saturating_add(self.qpack.buffered_bytes())
+            .saturating_add(self.transport.queued_bytes)
     }
 }
 
+fn permits_response_body(status: StatusCode, is_head: bool) -> bool {
+    !is_head
+        && !status.is_informational()
+        && !matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+}
+
 fn materialize_response(
-    response: Response<Body>,
+    mut response: Response<Body>,
     max_body: usize,
     is_head: bool,
-) -> Result<Response<Body>> {
-    // A HEAD response has no content, so the handler's body is not
-    // materialized at all: draining a streaming body to do nothing with it
-    // would hold a worker for as long as the producer keeps sending, and
-    // that producer is entitled to stream forever.
-    if is_head {
-        return Ok(Response {
-            body: Body::Empty,
-            ..response
-        });
+) -> Result<Response<crate::Bytes>> {
+    // A producer may keep its channel open indefinitely. Release it before
+    // waiting for any chunk when the response cannot carry content.
+    if !permits_response_body(response.status, is_head) {
+        if matches!(
+            response.status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT
+        ) {
+            response.headers.remove("content-length");
+        }
+        response.trailers = None;
+        return Ok(response.with_body(crate::Bytes::new()));
     }
     let Response {
         status,
@@ -3125,13 +3011,7 @@ fn materialize_response(
         status,
         version,
         headers,
-        // RFC 9113 §8.1: the fields stay those of the GET response;
-        // the content is what a HEAD response leaves out.
-        body: if is_head {
-            Body::Empty
-        } else {
-            Body::from(bytes)
-        },
+        body: bytes,
         trailers,
     })
 }
@@ -3140,10 +3020,12 @@ fn materialize_response(
 struct ReceiveStream {
     id: u64,
     reassembly: StreamReassembly,
-    frame_buf: Vec<u8>,
+    /// Offset of the next frame or instruction in the contiguous prefix.
+    cursor: usize,
     headers: Option<Vec<FieldLine>>,
     trailers: Option<HeaderMap>,
-    body: Vec<u8>,
+    field_bytes: usize,
+    body_len: usize,
     completed: bool,
     stream_type: Option<u64>,
     control_started: bool,
@@ -3162,20 +3044,32 @@ struct ReceiveStream {
 struct StreamReassembly {
     next: u64,
     chunks: BTreeMap<u64, Vec<u8>>,
+    out_of_order: usize,
     final_size: Option<u64>,
     delivered: Vec<u8>,
 }
 
 impl StreamReassembly {
-    fn insert(&mut self, offset: u64, data: &[u8], fin: bool, max: usize) -> Result<Vec<u8>> {
+    fn insert(&mut self, offset: u64, data: &[u8], fin: bool, max: usize) -> Result<&[u8]> {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| protocol("QUIC stream offset overflow"))?;
         let max_u64 = u64::try_from(max).map_err(|_| protocol("stream limit does not fit u64"))?;
-        if end > max_u64 || offset > max_u64 {
+        // Message streams retain bytes through FIN. Long-lived control and
+        // QPACK streams release parsed prefixes and keep absolute offsets.
+        let base = self.next - self.delivered.len() as u64;
+        if end.saturating_sub(base) > max_u64 {
             return Err(protocol("QUIC stream flow-control limit exceeded"));
         }
         if fin {
+            if end < self.next
+                || self
+                    .chunks
+                    .last_key_value()
+                    .is_some_and(|(&start, chunk)| start + chunk.len() as u64 > end)
+            {
+                return Err(protocol("QUIC final size precedes received stream data"));
+            }
             if let Some(previous) = self.final_size {
                 if previous != end {
                     return Err(protocol("inconsistent QUIC final stream size"));
@@ -3187,47 +3081,72 @@ impl StreamReassembly {
                 return Err(protocol("QUIC data exceeds final stream size"));
             }
         }
+        if data.is_empty() {
+            return Ok(&[]);
+        }
         if offset < self.next {
-            let overlap = (self.next - offset).min(data.len() as u64);
-            let overlap_len = usize::try_from(overlap)
-                .map_err(|_| protocol("QUIC stream overlap does not fit usize"))?;
-            let history_start = usize::try_from(offset)
-                .map_err(|_| protocol("QUIC stream history offset does not fit usize"))?;
-            let history_end = history_start
-                .checked_add(overlap_len)
-                .ok_or_else(|| protocol("QUIC stream history offset overflow"))?;
-            if history_end > self.delivered.len()
-                || self.delivered[history_start..history_end] != data[..overlap_len]
-            {
-                return Err(protocol("overlapping QUIC stream data is not identical"));
+            let start = offset.max(base);
+            let stop = end.min(self.next);
+            if start < stop {
+                // The overlap lies within both existing slices, even when
+                // the absolute stream offset exceeds usize::MAX.
+                let history = (start - base) as usize..(stop - base) as usize;
+                let incoming = (start - offset) as usize..(stop - offset) as usize;
+                if self.delivered[history] != data[incoming] {
+                    return Err(protocol("overlapping QUIC stream data is not identical"));
+                }
             }
             if end <= self.next {
-                return self.take_ready();
+                return Ok(&[]);
             }
-            let skip = overlap_len;
+            let skip = (self.next - offset) as usize;
             let data = &data[skip..];
             return self.insert(self.next, data, fin, max);
         }
-        let affected: Vec<(u64, Vec<u8>)> = self
-            .chunks
-            .range(..end)
-            .filter(|(s, c)| s.saturating_add(c.len() as u64) > offset)
-            .map(|(s, c)| (*s, c.clone()))
-            .collect();
+        let start = self.delivered.len();
+        // Ordered STREAM frames can append directly. Only a gap or an
+        // overlap requires an entry in the reassembly tree.
+        if offset == self.next
+            && self
+                .chunks
+                .first_key_value()
+                .map_or(true, |(&first, _)| first >= end)
+        {
+            self.delivered.extend_from_slice(data);
+            self.next = end;
+            return Ok(self.take_ready(start));
+        }
+        // Disjoint intervals before the immediate predecessor cannot
+        // overlap. A retransmission contained in one interval needs no copy.
+        let mut first = offset;
+        if let Some((&start, chunk)) = self.chunks.range(..=offset).next_back() {
+            let stop = start + chunk.len() as u64;
+            if stop >= end {
+                let skip = (offset - start) as usize;
+                if &chunk[skip..skip + data.len()] != data {
+                    return Err(protocol("conflicting QUIC stream retransmission"));
+                }
+                return Ok(&[]);
+            }
+            if stop > offset {
+                first = start;
+            }
+        }
+        let affected: Vec<u64> = self.chunks.range(first..end).map(|(&s, _)| s).collect();
         if affected.is_empty() {
             if self.chunks.len() >= MAX_STREAM_CHUNKS {
                 return Err(protocol("too many out-of-order QUIC stream chunks"));
             }
             self.chunks.insert(offset, data.to_vec());
+            self.out_of_order += data.len();
         } else {
-            let merged_start = core::cmp::min(offset, affected[0].0);
-            let last_end = affected
-                .last()
-                .map(|(s, c)| s.saturating_add(c.len() as u64))
-                .unwrap_or(end);
+            let merged_start = offset.min(affected[0]);
+            let last = affected[affected.len() - 1];
+            let last_end = last + self.chunks[&last].len() as u64;
             let merged_end = core::cmp::max(end, last_end);
             // Verify every overlapped region carries identical bytes.
-            for (s, c) in &affected {
+            for s in &affected {
+                let c = &self.chunks[s];
                 let a_start = core::cmp::max(*s, offset);
                 let a_end = core::cmp::min(s.saturating_add(c.len() as u64), end);
                 if a_start >= a_end {
@@ -3250,33 +3169,30 @@ impl StreamReassembly {
             }
             let mut combined = vec![0u8; total];
             let base = merged_start;
-            for (s, c) in &affected {
-                let idx = usize::try_from(*s - base)
+            for s in affected {
+                let c = self.chunks.remove(&s).expect("overlapping chunk");
+                self.out_of_order -= c.len();
+                let idx = usize::try_from(s - base)
                     .map_err(|_| protocol("QUIC stream merge does not fit usize"))?;
-                combined[idx..idx + c.len()].copy_from_slice(c);
+                combined[idx..idx + c.len()].copy_from_slice(&c);
             }
             let new_idx = usize::try_from(offset - base)
                 .map_err(|_| protocol("QUIC stream merge does not fit usize"))?;
             combined[new_idx..new_idx + data.len()].copy_from_slice(data);
-            for (s, _) in &affected {
-                self.chunks.remove(s);
-            }
             self.chunks.insert(merged_start, combined);
+            self.out_of_order += total;
         }
-        self.take_ready()
+        Ok(self.take_ready(start))
     }
 
-    fn take_ready(&mut self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+    fn take_ready(&mut self, start: usize) -> &[u8] {
         while let Some(chunk) = self.chunks.remove(&self.next) {
-            self.next = self
-                .next
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| protocol("QUIC stream offset overflow"))?;
+            // Every inserted interval has already passed the end bound.
+            self.out_of_order -= chunk.len();
+            self.next += chunk.len() as u64;
             self.delivered.extend_from_slice(&chunk);
-            out.extend_from_slice(&chunk);
         }
-        Ok(out)
+        &self.delivered[start..]
     }
 
     fn finished(&self) -> bool {
@@ -3284,11 +3200,7 @@ impl StreamReassembly {
     }
 
     fn buffered_len(&self) -> usize {
-        self.chunks
-            .values()
-            .map(Vec::len)
-            .fold(0usize, usize::saturating_add)
-            .saturating_add(self.delivered.len())
+        self.out_of_order + self.delivered.len()
     }
 }
 
@@ -3409,31 +3321,6 @@ fn complete_tls_message(buf: &[u8]) -> Result<Option<usize>> {
     Ok((buf.len() >= total).then_some(total))
 }
 
-impl ReceiveStream {
-    fn buffered_len(&self) -> usize {
-        let fields = self.headers.as_ref().map_or(0, |fields| {
-            fields.iter().fold(0usize, |total, field| {
-                total
-                    .saturating_add(field.name.len())
-                    .saturating_add(field.value.len())
-            })
-        });
-        let trailers = self.trailers.as_ref().map_or(0, |headers| {
-            headers.iter().fold(0usize, |total, (name, value)| {
-                total
-                    .saturating_add(name.as_str().len())
-                    .saturating_add(value.as_bytes().len())
-            })
-        });
-        self.reassembly
-            .buffered_len()
-            .saturating_add(self.frame_buf.len())
-            .saturating_add(self.body.len())
-            .saturating_add(fields)
-            .saturating_add(trailers)
-    }
-}
-
 /// Process a unidirectional stream (control / QPACK encoder / QPACK
 /// decoder). Returns `Ok(None)` when the stream is a bidirectional
 /// request/response stream that still needs draining; `Ok(Some(...))`
@@ -3449,8 +3336,9 @@ fn process_unidirectional_stream(
     limits: H3Limits,
     client_side: bool,
 ) -> Result<Option<Vec<UnblockedSection>>> {
-    if stream.stream_type.is_none() && stream_id::is_unidirectional(stream_id_of(stream)) {
-        let (kind, used) = match varint::decode(&stream.frame_buf) {
+    let wire = &stream.reassembly.delivered;
+    if stream.stream_type.is_none() && stream_id::is_unidirectional(stream.id) {
+        let (kind, used) = match varint::decode(&wire[stream.cursor..]) {
             Ok(v) => v,
             Err(error) if error.kind == ErrorKind::UnexpectedEof => {
                 if stream.reassembly.finished() {
@@ -3462,17 +3350,16 @@ fn process_unidirectional_stream(
             }
             Err(error) => return Err(error),
         };
-        stream.frame_buf.drain(..used);
+        stream.cursor += used;
         stream.stream_type = Some(kind);
     }
     let Some(kind) = stream.stream_type else {
         return Ok(None);
     };
     let first_time = !core::mem::replace(&mut stream.type_registered, true);
-    match kind {
+    let unblocked = match kind {
         H3_CONTROL_STREAM => {
-            let mut pos = 0;
-            while let Some(frame) = h3frame::Frame::decode(&stream.frame_buf, &mut pos)? {
+            while let Some(frame) = h3frame::Frame::decode(wire, &mut stream.cursor)? {
                 if !stream.control_started {
                     let h3frame::Frame::Settings(settings) = frame else {
                         return Err(protocol("HTTP/3 SETTINGS must be the first control frame"));
@@ -3480,9 +3367,8 @@ fn process_unidirectional_stream(
                     if *control_received {
                         return Err(protocol("duplicate HTTP/3 SETTINGS"));
                     }
-                    let peer_capacity =
-                        validate_settings(&settings, limits.max_header_list, peer_max_header_list)?;
-                    qpack.set_peer_capacity(peer_capacity);
+                    let (capacity, blocked) = validate_settings(&settings, peer_max_header_list)?;
+                    qpack.set_peer_settings(capacity, blocked);
                     stream.control_started = true;
                     *control_received = true;
                 } else {
@@ -3500,13 +3386,10 @@ fn process_unidirectional_stream(
                     }
                 }
             }
-            if pos != 0 {
-                stream.frame_buf.drain(..pos);
-            }
             if stream.reassembly.finished() {
                 return Err(protocol("HTTP/3 control stream cannot be closed"));
             }
-            Ok(Some(Vec::new()))
+            Vec::new()
         }
         H3_QPACK_ENCODER_STREAM => {
             // RFC 9204 §4.2: only one encoder stream per peer.
@@ -3516,16 +3399,20 @@ fn process_unidirectional_stream(
             // Apply the peer's encoder-stream instructions (Set Capacity,
             // inserts, duplicates) and retry any field sections that were
             // waiting on the entries they define.
-            if stream.frame_buf.len() > limits.max_header_list {
-                return Err(protocol("QPACK encoder stream exceeds limit"));
+            stream.cursor += qpack.on_encoder_stream(&wire[stream.cursor..])?;
+            // Bound one incomplete instruction, independent of how many
+            // complete instructions arrived in the same datagram.
+            // Huffman codes can occupy up to 30 bits per decoded byte.
+            let limit = (qpack.capacity() as usize)
+                .saturating_mul(4)
+                .saturating_add(32);
+            if wire.len() - stream.cursor > limit {
+                return Err(protocol("QPACK encoder instruction exceeds limit"));
             }
-            let consumed = qpack.on_encoder_stream(&stream.frame_buf)?;
-            stream.frame_buf.drain(..consumed);
             if stream.reassembly.finished() {
                 return Err(protocol("HTTP/3 QPACK encoder stream cannot be closed"));
             }
-            let unblocked = qpack.retry_blocked(limits.max_header_list)?;
-            Ok(Some(unblocked))
+            qpack.retry_blocked(limits.max_header_list)?
         }
         H3_QPACK_DECODER_STREAM => {
             // RFC 9204 §4.2: only one decoder stream per peer.
@@ -3534,30 +3421,27 @@ fn process_unidirectional_stream(
             }
             // Apply the peer's decoder-stream instructions: Insert Count
             // Increment raises our encoder-side Known Received Count.
-            let consumed = qpack.on_decoder_stream(&stream.frame_buf)?;
-            stream.frame_buf.drain(..consumed);
+            stream.cursor += qpack.on_decoder_stream(&wire[stream.cursor..])?;
             if stream.reassembly.finished() {
                 return Err(protocol("HTTP/3 QPACK decoder stream cannot be closed"));
             }
-            Ok(Some(Vec::new()))
+            Vec::new()
         }
         _ => {
-            process_unknown_unidirectional_stream(stream)?;
-            Ok(Some(Vec::new()))
+            // RFC 9114 §6.2.3 includes reserved (grease) stream types.
+            stream.cursor = wire.len();
+            Vec::new()
+        }
+    };
+    if stream.cursor > 0 {
+        let buffer = &mut stream.reassembly.delivered;
+        buffer.drain(..stream.cursor);
+        stream.cursor = 0;
+        if buffer.capacity() > 64 * 1024 && buffer.len() < buffer.capacity() / 4 {
+            buffer.shrink_to_fit();
         }
     }
-}
-
-/// Ignore an unknown HTTP/3 unidirectional stream type.
-///
-/// RFC 9114 §6.2.3: unknown stream types — including the reserved
-/// `0x1f * N + 0x21` grease types that compliant peers (e.g. the `h3`
-/// crate) MAY open at any time — MUST be ignored, not rejected. Drain and
-/// discard any buffered bytes; the stream may legally stay open and send
-/// more padding later, so each arrival simply clears the buffer again.
-fn process_unknown_unidirectional_stream(stream: &mut ReceiveStream) -> Result<bool> {
-    stream.frame_buf.clear();
-    Ok(true)
+    Ok(Some(unblocked))
 }
 
 fn process_server_stream(
@@ -3567,7 +3451,7 @@ fn process_server_stream(
     peer_max_header_list: &mut usize,
     qpack: &mut QpackConnection,
     limits: H3Limits,
-    requests: &mut VecDeque<PendingRequest>,
+    requests: &mut Buffers<VecDeque<PendingRequest>>,
 ) -> Result<Vec<UnblockedSection>> {
     if let Some(unblocked) = process_unidirectional_stream(
         stream,
@@ -3580,249 +3464,32 @@ fn process_server_stream(
     )? {
         return Ok(unblocked);
     }
-    if stream.blocked {
-        return Ok(Vec::new());
-    }
-    drain_request_frames(
-        stream,
-        control_received,
-        qpack,
-        limits.max_header_list,
-        limits.max_body,
-        requests,
-    )?;
-    Ok(Vec::new())
-}
-
-fn process_client_stream(
-    stream: &mut ReceiveStream,
-    control_received: &mut bool,
-    peer_goaway: &mut Option<u64>,
-    peer_max_header_list: &mut usize,
-    qpack: &mut QpackConnection,
-    limits: H3Limits,
-    response: &mut Option<Response<Body>>,
-) -> Result<Vec<UnblockedSection>> {
-    if let Some(unblocked) = process_unidirectional_stream(
-        stream,
-        control_received,
-        peer_goaway,
-        peer_max_header_list,
-        qpack,
-        limits,
-        true,
-    )? {
-        return Ok(unblocked);
-    }
-    if stream.blocked {
-        return Ok(Vec::new());
-    }
-    drain_response_frames(
-        stream,
-        control_received,
-        qpack,
-        limits.max_header_list,
-        limits.max_body,
-        response,
-    )?;
-    Ok(Vec::new())
-}
-
-fn stream_id_of(stream: &ReceiveStream) -> u64 {
-    stream.id
-}
-
-fn drain_request_frames(
-    stream: &mut ReceiveStream,
-    control_received: &bool,
-    qpack: &mut QpackConnection,
-    max_header_list: usize,
-    max_body: usize,
-    requests: &mut VecDeque<PendingRequest>,
-) -> Result<()> {
-    let mut pos = 0;
-    let mut became_blocked = false;
-    while let Some(frame) = h3frame::Frame::decode(&stream.frame_buf, &mut pos)? {
-        match frame {
-            h3frame::Frame::Headers(block) if stream.headers.is_none() => {
-                if block.len() > max_header_list {
-                    return Err(protocol("HTTP/3 request headers exceed configured limit"));
-                }
-                match qpack.decode(stream.id, &block, max_header_list)? {
-                    Some(fields) => stream.headers = Some(fields),
-                    // The section references dynamic entries we have not
-                    // processed yet: consume the frame and pause the
-                    // stream until the encoder stream catches up.
-                    None => {
-                        became_blocked = true;
-                        break;
-                    }
-                }
-            }
-            h3frame::Frame::Data(data) => {
-                if stream.headers.is_none() {
-                    return Err(protocol("HTTP/3 DATA before request HEADERS"));
-                }
-                let next = stream
-                    .body
-                    .len()
-                    .checked_add(data.len())
-                    .ok_or_else(|| protocol("HTTP/3 request body length overflow"))?;
-                if next > max_body {
-                    return Err(protocol("HTTP/3 request body exceeds configured limit"));
-                }
-                stream.body.extend_from_slice(&data);
-            }
-            h3frame::Frame::Unknown { .. } => {}
-            h3frame::Frame::Headers(_) => {
-                return Err(protocol("duplicate HTTP/3 request HEADERS"));
-            }
-            _ => return Err(protocol("invalid frame on HTTP/3 request stream")),
-        }
-    }
-    if became_blocked {
-        // The HEADERS frame is now buffered in the QPACK connection; the
-        // remaining frames stay in frame_buf and are drained on unblock.
-        stream.frame_buf.drain(..pos);
-        stream.blocked = true;
-        return Ok(());
-    }
-    if pos != 0 {
-        stream.frame_buf.drain(..pos);
-    }
-    if stream.reassembly.finished() && !stream.completed {
-        if stream.blocked {
-            qpack.cancel_stream(stream.id);
-            stream.completed = true;
-            return Ok(());
-        }
-        if !*control_received {
-            return Err(protocol("HTTP/3 request arrived before peer SETTINGS"));
-        }
+    if let Some((fields, body)) = stream.message(qpack, limits, MessageKind::Request)? {
+        // Request and control streams can arrive in either order. Until
+        // SETTINGS arrives, the response encoder uses the protocol defaults.
         if requests.len() >= MAX_H3_PENDING_REQUESTS {
-            return Err(protocol("HTTP/3 pending request limit exceeded"));
-        }
-        let fields = stream
-            .headers
-            .take()
-            .ok_or_else(|| protocol("HTTP/3 request ended without HEADERS"))?;
-        let request = request_from_fields(fields, core::mem::take(&mut stream.body))?;
-        stream.completed = true;
-        if std::env::var_os("COURIERUST_H3_DEBUG").is_some()
-            && request.body.len().unwrap_or(0) > 100 * 1024
-        {
-            eprintln!(
-                "H3SERVER request-pushed: stream={} body={} finished=true",
-                stream.id,
-                request.body.len().unwrap_or(0)
-            );
+            return Err(Error::h3_stream(
+                H3_REQUEST_REJECTED,
+                "HTTP/3 pending request limit exceeded",
+            ));
         }
         requests.push_back(PendingRequest {
             stream_id: stream.id,
-            request,
+            request: request_from_fields(fields, body)?,
             received_at: Instant::now(),
         });
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
-fn drain_response_frames(
-    stream: &mut ReceiveStream,
-    _control_received: &bool,
-    qpack: &mut QpackConnection,
-    max_header_list: usize,
-    max_body: usize,
-    response: &mut Option<Response<Body>>,
-) -> Result<()> {
-    let mut pos = 0;
-    let mut became_blocked = false;
-    while let Some(frame) = h3frame::Frame::decode(&stream.frame_buf, &mut pos)? {
-        match frame {
-            h3frame::Frame::Headers(block) => {
-                if block.len() > max_header_list {
-                    return Err(protocol("HTTP/3 response headers exceed configured limit"));
-                }
-                match qpack.decode(stream.id, &block, max_header_list)? {
-                    Some(fields) => {
-                        if stream.headers.is_none() {
-                            let interim = fields.iter().any(|f| {
-                                f.name == ":status"
-                                    && f.value.len() == 3
-                                    && f.value.iter().all(u8::is_ascii_digit)
-                                    && f.value[0] == b'1'
-                            });
-                            if interim {
-                                continue;
-                            }
-                            stream.headers = Some(fields);
-                        } else {
-                            if stream.trailers.is_some() {
-                                return Err(protocol("multiple HTTP/3 response trailer blocks"));
-                            }
-                            stream.trailers = Some(response_trailers_from_fields(fields)?);
-                        }
-                    }
-                    None => {
-                        became_blocked = true;
-                        break;
-                    }
-                }
-            }
-            h3frame::Frame::Data(data) => {
-                if stream.trailers.is_some() {
-                    return Err(protocol("HTTP/3 DATA follows response trailers"));
-                }
-                let next = stream
-                    .body
-                    .len()
-                    .checked_add(data.len())
-                    .ok_or_else(|| protocol("HTTP/3 response body length overflow"))?;
-                if next > max_body {
-                    return Err(protocol("HTTP/3 response body exceeds configured limit"));
-                }
-                stream.body.extend_from_slice(&data);
-            }
-            h3frame::Frame::Unknown { .. } => {}
-            _ => return Err(protocol("invalid frame on HTTP/3 response stream")),
-        }
-    }
-    if became_blocked {
-        stream.frame_buf.drain(..pos);
-        stream.blocked = true;
-        return Ok(());
-    }
-    if pos != 0 {
-        stream.frame_buf.drain(..pos);
-    }
-    if stream.reassembly.finished() && !stream.completed {
-        if stream.blocked {
-            qpack.cancel_stream(stream.id);
-            stream.completed = true;
-            return Ok(());
-        }
-        let fields = stream
-            .headers
-            .take()
-            .ok_or_else(|| protocol("HTTP/3 response ended without HEADERS"))?;
-        *response = Some(response_from_fields(
-            fields,
-            core::mem::take(&mut stream.body),
-            stream.trailers.take(),
-        )?);
-        stream.completed = true;
-    }
-    Ok(())
-}
-
-/// Validate the peer's SETTINGS. Returns the peer's advertised QPACK
-/// dynamic-table capacity (0 when absent, RFC 9204 §3.2.2).
+/// Both QPACK settings default to zero (RFC 9204 §5).
 fn validate_settings(
     settings: &[(u64, u64)],
-    _max_header_list: usize,
     peer_max_header_list: &mut usize,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     let mut seen = BTreeSet::new();
     let mut peer_qpack_capacity = 0u64;
+    let mut blocked = 0u64;
     for (id, value) in settings {
         if !seen.insert(*id) {
             return Err(protocol("duplicate HTTP/3 SETTINGS identifier"));
@@ -3831,8 +3498,8 @@ fn validate_settings(
             h3frame::SETTINGS_QPACK_MAX_TABLE_CAPACITY => {
                 peer_qpack_capacity = *value;
             }
-            h3frame::SETTINGS_QPACK_BLOCKED_STREAMS
-            | h3frame::SETTINGS_ENABLE_CONNECT_PROTOCOL
+            h3frame::SETTINGS_QPACK_BLOCKED_STREAMS => blocked = *value,
+            h3frame::SETTINGS_ENABLE_CONNECT_PROTOCOL
             | h3frame::SETTINGS_H3_DATAGRAM
             | h3frame::SETTINGS_WEBTRANSPORT_MAX_SESSIONS => {}
             h3frame::SETTINGS_MAX_FIELD_SECTION_SIZE => {
@@ -3844,10 +3511,10 @@ fn validate_settings(
             _ => {}
         }
     }
-    Ok(peer_qpack_capacity)
+    Ok((peer_qpack_capacity, blocked))
 }
 
-fn validate_content_length(headers: &HeaderMap, actual: usize) -> Result<()> {
+fn validate_content_length(headers: &HeaderMap, actual: Option<usize>) -> Result<()> {
     let mut declared = None;
     for value in headers.get_all("content-length") {
         let bytes = value.as_bytes();
@@ -3878,7 +3545,10 @@ fn validate_content_length(headers: &HeaderMap, actual: usize) -> Result<()> {
         }
         declared = Some(length);
     }
-    if declared.is_some_and(|length| length != actual) {
+    if declared
+        .zip(actual)
+        .is_some_and(|(length, size)| length != size)
+    {
         return Err(protocol("HTTP/3 content-length does not match body"));
     }
     Ok(())
@@ -3918,6 +3588,32 @@ fn request_from_fields(fields: Vec<FieldLine>, body: Vec<u8>) -> Result<Request<
     request_from_fields_inner(fields, body).map_err(as_malformed)
 }
 
+fn connection_specific(name: &str) -> bool {
+    matches!(
+        name,
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+    )
+}
+
+fn field_value(value: Vec<u8>) -> Result<HeaderValue> {
+    if !crate::courierust_http::header::is_valid_field_value(&value) {
+        return Err(Error::invalid_header_value());
+    }
+    Ok(value.into())
+}
+
+fn append_field(headers: &mut HeaderMap, field: FieldLine) -> Result<()> {
+    if field.name.starts_with(':')
+        || field.name.bytes().any(|b| b.is_ascii_uppercase())
+        || connection_specific(&field.name)
+    {
+        return Err(protocol("invalid HTTP/3 regular field name"));
+    }
+    let name = HeaderName::from_bytes(field.name.as_bytes())?;
+    headers.append(name, field_value(field.value)?);
+    Ok(())
+}
+
 fn request_from_fields_inner(fields: Vec<FieldLine>, body: Vec<u8>) -> Result<Request<Body>> {
     let mut method = None;
     let mut path = None;
@@ -3939,17 +3635,7 @@ fn request_from_fields_inner(fields: Vec<FieldLine>, body: Vec<u8>) -> Result<Re
             }
         } else {
             regular = true;
-            let name = HeaderName::from_bytes(field.name.as_bytes())?;
-            if matches!(
-                name.as_str(),
-                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-            ) {
-                return Err(protocol(
-                    "HTTP/3 request contains a connection-specific header",
-                ));
-            }
-            let value = HeaderValue::from_bytes(&field.value)?;
-            headers.append(name, value);
+            append_field(&mut headers, field)?;
         }
     }
     if scheme.as_deref() != Some(b"https") {
@@ -3965,12 +3651,9 @@ fn request_from_fields_inner(fields: Vec<FieldLine>, body: Vec<u8>) -> Result<Re
             .ok_or_else(|| protocol("HTTP/3 request lacks :path"))?,
     )?;
     if let Some(authority) = authority {
-        headers.insert(
-            HeaderName::from_static("host"),
-            HeaderValue::from_bytes(&authority)?,
-        );
+        headers.insert(HeaderName::from_static("host"), field_value(authority)?);
     }
-    validate_content_length(&headers, body.len())?;
+    validate_content_length(&headers, Some(body.len()))?;
     let head = RequestHead {
         method,
         uri: path,
@@ -3984,50 +3667,52 @@ fn response_from_fields(
     fields: Vec<FieldLine>,
     body: Vec<u8>,
     trailers: Option<HeaderMap>,
+    is_head: bool,
 ) -> Result<Response<Body>> {
-    response_from_fields_inner(fields, body, trailers).map_err(as_malformed)
+    response_from_fields_inner(fields, body, trailers, is_head).map_err(as_malformed)
 }
 
 fn response_from_fields_inner(
     fields: Vec<FieldLine>,
     body: Vec<u8>,
     trailers: Option<HeaderMap>,
+    is_head: bool,
 ) -> Result<Response<Body>> {
-    let mut status = None;
-    let mut headers = HeaderMap::new();
-    let mut regular = false;
-    for field in fields {
-        if field.name == ":status" {
-            if regular
-                || status.is_some()
-                || field.value.len() != 3
-                || !field.value.iter().all(u8::is_ascii_digit)
-            {
-                return Err(protocol("invalid HTTP/3 :status"));
-            }
-            let value = (field.value[0] - b'0') as u16 * 100
-                + (field.value[1] - b'0') as u16 * 10
-                + (field.value[2] - b'0') as u16;
-            status = Some(StatusCode::from_u16(value));
-        } else if field.name.starts_with(':') {
-            return Err(protocol("unsupported HTTP/3 response pseudo-header"));
-        } else {
-            regular = true;
-            let name = HeaderName::from_bytes(field.name.as_bytes())?;
-            let value = HeaderValue::from_bytes(&field.value)?;
-            headers.append(name, value);
-        }
+    // :status is the only response pseudo-field and must come first. The
+    // regular-field validator rejects any subsequent pseudo-field.
+    let mut fields = fields.into_iter();
+    let first = fields
+        .next()
+        .filter(|field| field.name == ":status")
+        .ok_or_else(|| protocol("HTTP/3 response lacks a leading :status"))?;
+    let [hundreds @ b'1'..=b'5', tens @ b'0'..=b'9', ones @ b'0'..=b'9'] = first.value[..] else {
+        return Err(protocol("invalid HTTP/3 :status"));
+    };
+    let status = StatusCode::from_u16(
+        u16::from(hundreds - b'0') * 100 + u16::from(tens - b'0') * 10 + u16::from(ones - b'0'),
+    );
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(protocol("HTTP/3 does not support 101 Switching Protocols"));
     }
-    let status = status.ok_or_else(|| protocol("HTTP/3 response lacks :status"))?;
-    if (status.is_informational()
-        || status == StatusCode::NO_CONTENT
-        || status == StatusCode::RESET_CONTENT
-        || status == StatusCode::NOT_MODIFIED)
-        && !body.is_empty()
+    let mut headers = HeaderMap::with_capacity(fields.len());
+    for field in fields {
+        append_field(&mut headers, field)?;
+    }
+    if (status.is_informational() || status == StatusCode::NO_CONTENT)
+        && headers.contains_key("content-length")
     {
+        return Err(protocol("HTTP/3 response status forbids content-length"));
+    }
+    // For HEAD and 304, Content-Length describes the selected representation
+    // and can be nonzero even though no content is sent (RFC 9110 §8.6).
+    let metadata_only = is_head || status == StatusCode::NOT_MODIFIED;
+    if !permits_response_body(status, is_head) && !body.is_empty() {
         return Err(protocol("HTTP/3 response status forbids a body"));
     }
-    validate_content_length(&headers, body.len())?;
+    if (metadata_only || status == StatusCode::NO_CONTENT) && trailers.is_some() {
+        return Err(protocol("unexpected HTTP/3 response trailers"));
+    }
+    validate_content_length(&headers, (!metadata_only).then_some(body.len()))?;
     Ok(Response {
         status,
         version: Version::HTTP_3,
@@ -4042,24 +3727,12 @@ fn response_trailers_from_fields(fields: Vec<FieldLine>) -> Result<HeaderMap> {
 }
 
 fn response_trailers_from_fields_inner(fields: Vec<FieldLine>) -> Result<HeaderMap> {
-    let mut trailers = HeaderMap::new();
+    let mut trailers = HeaderMap::with_capacity(fields.len());
     for field in fields {
-        if field.name.starts_with(':')
-            || matches!(
-                field.name.as_str(),
-                "connection"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "transfer-encoding"
-                    | "upgrade"
-                    | "content-length"
-            )
-        {
+        if field.name == "content-length" {
             return Err(protocol("invalid HTTP/3 response trailer field"));
         }
-        let name = HeaderName::from_bytes(field.name.as_bytes())?;
-        let value = HeaderValue::from_bytes(&field.value)?;
-        trailers.append(name, value);
+        append_field(&mut trailers, field)?;
     }
     Ok(trailers)
 }
@@ -4070,7 +3743,7 @@ fn build_request_wire(
     qpack: &mut QpackConnection,
     max_header_list: usize,
     max_body: usize,
-) -> Result<Vec<u8>> {
+) -> Result<MessageWire> {
     let Request {
         method,
         uri,
@@ -4078,106 +3751,61 @@ fn build_request_wire(
         body,
         ..
     } = request;
-    let bytes = body
-        .collect_limited(max_body)
-        .map_err(|error| match error.kind {
-            ErrorKind::Overflow => protocol("HTTP/3 request body exceeds configured limit"),
-            _ => error,
-        })?;
-    let mut fields = vec![
-        (":method".to_string(), method.as_str().as_bytes().to_vec()),
-        (":scheme".to_string(), b"https".to_vec()),
-        (":authority".to_string(), authority.as_bytes().to_vec()),
-        (":path".to_string(), uri.as_bytes().to_vec()),
+    let bytes = match body {
+        Body::Empty => crate::Bytes::new(),
+        Body::Bytes(bytes) if bytes.len() <= max_body => bytes,
+        Body::Bytes(_) => return Err(protocol("HTTP/3 request body exceeds configured limit")),
+        _ => return Err(protocol("HTTP/3 driver requires a buffered request")),
+    };
+    let pseudo = [
+        (":method", method.as_str().as_bytes()),
+        (":scheme", b"https".as_slice()),
+        (":authority", authority.as_bytes()),
+        (":path", uri.as_bytes()),
     ];
-    for (name, value) in headers.iter() {
-        if name.is_pseudo()
-            || matches!(
-                name.as_str(),
-                "host"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "transfer-encoding"
-                    | "upgrade"
-            )
-        {
-            continue;
-        }
-        fields.push((name.as_str().to_string(), value.as_bytes().to_vec()));
-    }
-    let header_block = qpack.encode(&fields, max_header_list)?;
-    let mut wire = h3frame::Frame::Headers(header_block).to_bytes();
-    if !bytes.is_empty() {
-        wire.extend_from_slice(&h3frame::Frame::Data(bytes.to_vec()).to_bytes());
-    }
-    Ok(wire)
+    let fields = outbound_fields(&headers).filter(|(name, _)| *name != "host");
+    let header_block = qpack.encode_fields(pseudo.into_iter().chain(fields), max_header_list)?;
+    Ok(MessageWire::new(header_block, bytes, None))
+}
+
+fn outbound_fields(headers: &HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
+    headers
+        .iter()
+        .filter(|(name, _)| !name.is_pseudo() && !connection_specific(name.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
 }
 
 fn build_response_wire(
-    response: Response<Body>,
+    response: Response<crate::Bytes>,
     qpack: &mut QpackConnection,
     max_header_list: usize,
-    max_body: usize,
-    is_head: bool,
-) -> Result<Vec<u8>> {
-    let response = materialize_response(response, max_body, is_head)?;
-    let body = response.body.as_bytes().unwrap_or(&[]).to_vec();
-    let mut fields = vec![(
-        ":status".to_string(),
-        response.status.as_u16().to_string().into_bytes(),
-    )];
-    for (name, value) in response.headers.iter() {
-        if name.is_pseudo()
-            || matches!(
-                name.as_str(),
-                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-            )
-        {
-            continue;
-        }
-        fields.push((name.as_str().to_string(), value.as_bytes().to_vec()));
+) -> Result<MessageWire> {
+    let body = response.body;
+    let code = response.status.as_u16();
+    if !(200..=599).contains(&code) {
+        return Err(protocol("invalid HTTP/3 final response status"));
     }
-    let header_block = qpack.encode(&fields, max_header_list)?;
-    let mut wire = h3frame::Frame::Headers(header_block).to_bytes();
-    if !body.is_empty() {
-        wire.extend_from_slice(&h3frame::Frame::Data(body).to_bytes());
-    }
+    let digits = [
+        b'0' + (code / 100) as u8,
+        b'0' + (code / 10 % 10) as u8,
+        b'0' + (code % 10) as u8,
+    ];
+    let fields =
+        core::iter::once((":status", digits.as_slice())).chain(outbound_fields(&response.headers));
+    let header_block = qpack.encode_fields(fields, max_header_list)?;
+    let mut trailer_block = None;
     if let Some(trailers) = response.trailers {
-        let mut tfields = Vec::new();
-        for (name, value) in trailers.iter() {
+        for (name, _) in trailers.iter() {
             let n = name.as_str();
-            if n.starts_with(':')
-                || matches!(
-                    n,
-                    "connection"
-                        | "keep-alive"
-                        | "proxy-connection"
-                        | "transfer-encoding"
-                        | "upgrade"
-                        | "content-length"
-                )
-            {
+            if name.is_pseudo() || connection_specific(n) || n == "content-length" {
                 return Err(protocol("invalid HTTP/3 response trailer field"));
             }
-            tfields.push((n.to_string(), value.as_bytes().to_vec()));
         }
-        if !tfields.is_empty() {
-            let trailer_block = qpack.encode(&tfields, max_header_list)?;
-            wire.extend_from_slice(&h3frame::Frame::Headers(trailer_block).to_bytes());
+        if !trailers.is_empty() {
+            trailer_block = Some(qpack.encode_fields(outbound_fields(&trailers), max_header_list)?);
         }
     }
-    Ok(wire)
-}
-
-fn control_stream(settings: Vec<u8>) -> Vec<u8> {
-    let mut out = stream_type(H3_CONTROL_STREAM);
-    out.extend_from_slice(&settings);
-    out
-}
-
-fn stream_type(kind: u64) -> Vec<u8> {
-    varint::encode(kind)
+    Ok(MessageWire::new(header_block, body, trailer_block))
 }
 
 fn packet_keys_from_flight(key: Option<PacketKey>) -> Result<PacketKey> {
@@ -4389,6 +4017,7 @@ struct PacketSpace {
     largest_sent: Option<u64>,
     received: BTreeSet<u64>,
     sent: BTreeMap<u64, SentPacket>,
+    bytes_in_flight: usize,
     ack_pending: bool,
     ack_deadline: Option<Instant>,
 }
@@ -4403,12 +4032,37 @@ struct SentPacket {
     pending_resend: bool,
 }
 
+impl PacketSpace {
+    fn track(&mut self, pn: u64, packet: SentPacket) {
+        self.bytes_in_flight += packet.size;
+        let previous = self.sent.insert(pn, packet);
+        debug_assert!(previous.is_none());
+    }
+
+    fn take(&mut self, pn: u64) -> Option<SentPacket> {
+        let packet = self.sent.remove(&pn)?;
+        self.bytes_in_flight -= packet.size;
+        Some(packet)
+    }
+}
+
+impl SentPacket {
+    /// Stop charging congestion credit immediately. Keep the frames until
+    /// an ACK arrives or the transport can resend them under a fresh number.
+    fn schedule_resend(&mut self, bytes_in_flight: &mut usize) {
+        debug_assert!(!self.pending_resend);
+        *bytes_in_flight -= core::mem::take(&mut self.size);
+        self.pending_resend = true;
+        self.retransmits = self.retransmits.saturating_add(1);
+    }
+}
+
 /// A response body queued for the wire. `queued_at` feeds the tail
 /// instrumentation that splits worker→reactor handoff from the actual
 /// flush — the two surfaces where a slow response hides from the client.
 struct QueuedStream {
     id: u64,
-    wire: Vec<u8>,
+    wire: MessageWire,
     offset: usize,
     queued_at: Instant,
 }
@@ -4451,10 +4105,14 @@ struct QuicTransport {
     application_send_phase: bool,
     application_recv_phase: bool,
     key_phase_packets: u64,
+    key_update_interval: u64,
     send_update_pending: bool,
     spaces: [PacketSpace; 3],
     crypto_send_offsets: [u64; 3],
     queued_streams: VecDeque<QueuedStream>,
+    /// A partially transmitted message still owns its entire body.
+    queued_bytes: usize,
+    resend_blocked: bool,
     congestion_window: usize,
     slow_start_threshold: usize,
     smoothed_rtt: Option<Duration>,
@@ -4468,18 +4126,21 @@ struct QuicTransport {
     sent_data: u64,
     sent_stream_data: BTreeMap<u64, u64>,
     local_max_data: u64,
+    receive_window: u64,
     local_max_stream_data_bidi_local: u64,
     local_max_stream_data_bidi_remote: u64,
     local_max_stream_data_uni: u64,
     local_stream_limits: BTreeMap<u64, u64>,
+    /// Only streams crossing a receive threshold need MAX_STREAM_DATA.
+    pending_stream_limits: BTreeMap<u64, u64>,
+    credit_pending: bool,
     received_data: u64,
     received_stream_data: BTreeMap<u64, u64>,
     peer_max_streams_bidi: u64,
     peer_max_streams_uni: u64,
     local_max_streams_bidi: u64,
     local_max_streams_uni: u64,
-    received_streams_bidi: u64,
-    received_streams_uni: u64,
+    requests: Requests,
     peer_stateless_reset_token: Option<[u8; 16]>,
     stateless_reset_token: Option<[u8; 16]>,
     stats: Option<Arc<Stats>>,
@@ -4557,6 +4218,7 @@ impl QuicTransport {
             application_send_phase: false,
             application_recv_phase: false,
             key_phase_packets: 0,
+            key_update_interval: key_update_threshold(),
             send_update_pending: false,
             spaces: [
                 PacketSpace::default(),
@@ -4565,6 +4227,8 @@ impl QuicTransport {
             ],
             crypto_send_offsets: [0; 3],
             queued_streams: VecDeque::new(),
+            queued_bytes: 0,
+            resend_blocked: false,
             congestion_window: initial_congestion_window(),
             slow_start_threshold: usize::MAX,
             smoothed_rtt: None,
@@ -4578,18 +4242,20 @@ impl QuicTransport {
             sent_data: 0,
             sent_stream_data: BTreeMap::new(),
             local_max_data: MAX_H3_CONNECTION_BUFFER as u64,
+            receive_window: MAX_H3_CONNECTION_BUFFER as u64,
             local_max_stream_data_bidi_local: 16 * 1024 * 1024,
             local_max_stream_data_bidi_remote: 16 * 1024 * 1024,
             local_max_stream_data_uni: 1024 * 1024,
             local_stream_limits: BTreeMap::new(),
+            pending_stream_limits: BTreeMap::new(),
+            credit_pending: false,
             received_data: 0,
             received_stream_data: BTreeMap::new(),
             peer_max_streams_bidi: 1024,
             peer_max_streams_uni: 16,
-            local_max_streams_bidi: 1024,
-            local_max_streams_uni: 16,
-            received_streams_bidi: 0,
-            received_streams_uni: 0,
+            local_max_streams_bidi: MAX_H3_STREAMS as u64,
+            local_max_streams_uni: MAX_H3_UNI_STREAMS as u64,
+            requests: Requests::default(),
             peer_stateless_reset_token: None,
             stateless_reset_token: None,
             stats,
@@ -4667,6 +4333,7 @@ impl QuicTransport {
         self.spaces[INITIAL] = PacketSpace::default();
         self.spaces[HANDSHAKE] = PacketSpace::default();
         self.spaces[APPLICATION] = PacketSpace::default();
+        self.resend_blocked = false;
         self.crypto_send_offsets = [0; 3];
         self.handshake_send = None;
         self.handshake_recv = None;
@@ -4680,6 +4347,8 @@ impl QuicTransport {
         self.sent_stream_data.clear();
         self.peer_stream_limits.clear();
         self.local_stream_limits.clear();
+        self.pending_stream_limits.clear();
+        self.credit_pending = false;
         self.received_data = 0;
         self.received_stream_data.clear();
         self.latest_rtt = None;
@@ -4691,6 +4360,7 @@ impl QuicTransport {
 
     fn set_local_transport(&mut self, parameters: &TransportParameters) {
         self.local_max_data = parameters.initial_max_data;
+        self.receive_window = parameters.initial_max_data;
         self.local_max_stream_data_bidi_local = parameters.initial_max_stream_data_bidi_local;
         self.local_max_stream_data_bidi_remote = parameters.initial_max_stream_data_bidi_remote;
         self.local_max_stream_data_uni = parameters.initial_max_stream_data_uni;
@@ -4720,21 +4390,96 @@ impl QuicTransport {
             .unwrap_or(default_limit)
     }
 
-    fn accept_stream_data(&mut self, id: u64, offset: u64, length: usize) -> Result<()> {
-        if length == 0 {
-            return Ok(());
+    /// The connection-wide counters are cumulative. Only per-stream
+    /// offsets and outstanding MAX_STREAM_DATA updates can be retired.
+    fn retire_receive_stream(&mut self, id: u64) {
+        self.received_stream_data.remove(&id);
+        self.local_stream_limits.remove(&id);
+        self.pending_stream_limits.remove(&id);
+    }
+
+    fn retire_send_stream(&mut self, id: u64) {
+        self.sent_stream_data.remove(&id);
+        self.peer_stream_limits.remove(&id);
+        if self.server && self.requests.close(id) {
+            self.credit_pending = true;
+            if let Some(stats) = self.stats.as_deref() {
+                Stats::decrement(&stats.h3_streams_active, 1);
+            }
         }
+    }
+
+    fn observe_request(&mut self, id: u64) -> Result<Option<Phase>> {
+        let active = self.requests.active();
+        let phase = self.requests.observe(id, self.local_max_streams_bidi)?;
+        if self.requests.active() != active {
+            h3_open_stream(self.stats.as_deref(), self.requests.active());
+            self.credit_pending |= stream_id::stream_index(id) + 1 == self.local_max_streams_bidi;
+        }
+        Ok(phase)
+    }
+
+    fn update_send_limit(&mut self, id: u64, max: u64) -> Result<()> {
+        if stream_id::is_unidirectional(id)
+            && (stream_id::is_client_initiated(id) == self.server
+                || stream_id::stream_index(id) >= 3)
+        {
+            return Err(protocol(
+                "MAX_STREAM_DATA on an invalid unidirectional stream",
+            ));
+        }
+        if max > self.peer_stream_send_limit(id) {
+            self.peer_stream_limits.insert(id, max);
+        }
+        Ok(())
+    }
+
+    fn accept_reset(
+        &mut self,
+        id: u64,
+        final_size: u64,
+        stream: Option<&ReceiveStream>,
+    ) -> Result<()> {
+        if self
+            .received_stream_data
+            .get(&id)
+            .is_some_and(|&end| end > final_size)
+            || stream
+                .and_then(|s| s.reassembly.final_size)
+                .is_some_and(|end| end != final_size)
+        {
+            return Err(protocol("inconsistent QUIC reset final size"));
+        }
+        // RFC 9000 §4.5 charges even the missing bytes through final_size.
+        self.accept_stream_data(id, final_size, 0)
+    }
+
+    /// Drop the original send buffer and its retransmission copies. Bytes
+    /// already on the wire remain in flight until acknowledged or lost.
+    fn discard_stream_data(&mut self, id: u64) {
+        if let Some(index) = self.queued_streams.iter().position(|q| q.id == id) {
+            let queued = self.queued_streams.remove(index).expect("queued stream");
+            self.queued_bytes -= queued.wire.len();
+        }
+        if self.sent_stream_data.contains_key(&id) {
+            for packet in self.spaces[APPLICATION].sent.values_mut() {
+                packet
+                    .frames
+                    .retain(|f| !matches!(f, QFrame::Stream { stream_id, .. } if *stream_id == id));
+            }
+        }
+    }
+
+    fn accept_stream_data(&mut self, id: u64, offset: u64, length: usize) -> Result<()> {
         if stream_id::is_client_initiated(id) == self.server {
-            let (limit, counter) = if stream_id::is_unidirectional(id) {
-                (self.local_max_streams_uni, &mut self.received_streams_uni)
+            let limit = if stream_id::is_unidirectional(id) {
+                self.local_max_streams_uni
             } else {
-                (self.local_max_streams_bidi, &mut self.received_streams_bidi)
+                self.local_max_streams_bidi
             };
-            let index = stream_id::stream_index(id);
-            if index >= limit {
+            if stream_id::stream_index(id) >= limit {
                 return Err(protocol("QUIC peer stream limit exceeded"));
             }
-            *counter = (*counter).max(index + 1);
         }
         let end = offset
             .checked_add(length as u64)
@@ -4761,8 +4506,17 @@ impl QuicTransport {
                 "QUIC local connection flow-control limit exceeded",
             ));
         }
-        self.received_data = self.received_data.saturating_add(newly_received);
-        self.received_stream_data.insert(id, previous.max(end));
+        if newly_received != 0 {
+            self.received_data += newly_received;
+            self.received_stream_data.insert(id, end);
+            self.credit_pending = true;
+            if advertised - end <= default_limit / 2 {
+                let limit = end.saturating_add(default_limit).min(varint::MAX);
+                if limit > advertised {
+                    self.pending_stream_limits.insert(id, limit);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4775,14 +4529,14 @@ impl QuicTransport {
             Err(_) => return Ok(None),
         };
         let (level, key) = if meta.long_type == Some(LongType::Initial) {
-            (INITIAL, self.initial_recv.clone())
+            (INITIAL, &self.initial_recv)
         } else if meta.long_type == Some(LongType::Handshake) {
-            let Some(key) = self.handshake_recv.clone() else {
+            let Some(key) = self.handshake_recv.as_ref() else {
                 return Ok(None);
             };
             (HANDSHAKE, key)
         } else if meta.long_type.is_none() {
-            let Some(key) = self.application_recv.clone() else {
+            let Some(key) = self.application_recv.as_ref() else {
                 return Ok(None);
             };
             (APPLICATION, key)
@@ -4808,16 +4562,10 @@ impl QuicTransport {
         } else {
             None
         };
-        let mut opened = None;
-        if let Some((pn, plaintext)) =
-            open_packet_with_key(datagram, &meta, &key, expected, current_phase)?
-        {
-            opened = Some((pn, plaintext));
-        }
-        let mut candidate = key;
-        let mut next_phase = false;
+        let mut opened = open_packet_with_key(datagram, &meta, key, expected, current_phase)?;
+        let mut next_key = None;
         if opened.is_none() && level == APPLICATION {
-            if let Ok(next) = candidate.next_key_phase() {
+            if let Ok(next) = key.next_key_phase() {
                 if let Some((pn, plaintext)) = open_packet_with_key(
                     datagram,
                     &meta,
@@ -4826,13 +4574,12 @@ impl QuicTransport {
                     Some(!self.application_recv_phase),
                 )? {
                     opened = Some((pn, plaintext));
-                    candidate = next;
-                    next_phase = true;
+                    next_key = Some(next);
                 }
             }
         }
         let Some((pn, plaintext)) = opened else {
-            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+            if h3_debug() {
                 let phase_bit = if meta.long_type.is_none() {
                     Some((datagram[0] >> 2) & 1)
                 } else {
@@ -4875,8 +4622,8 @@ impl QuicTransport {
             }
             return Ok(None);
         };
-        if level == APPLICATION && next_phase {
-            self.application_recv = Some(candidate);
+        if let Some(next) = next_key {
+            self.application_recv = Some(next);
             self.application_recv_phase = !self.application_recv_phase;
             if self.application_send_phase != self.application_recv_phase {
                 if let Some(next_send) = self
@@ -4892,7 +4639,7 @@ impl QuicTransport {
                 self.send_update_pending = false;
             }
             self.key_phase_packets = 0;
-            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+            if h3_debug() {
                 eprintln!(
                     "H3 key-update: {} mirrored peer update -> send_phase={} recv_phase={} pending={} counter={}",
                     if self.server { "server" } else { "client" },
@@ -4903,19 +4650,16 @@ impl QuicTransport {
                 );
             }
         }
-        let adaptive_delay = self.current_ack_delay();
-        let server_side = self.server;
-        let stream_data_defaults = (
-            self.peer_max_stream_data_uni,
-            self.peer_max_stream_data_bidi_remote,
-            self.peer_max_stream_data_bidi_local,
-        );
-        let space = &mut self.spaces[level];
-        if !space.received.insert(pn) {
-            space.ack_pending = true;
-            space.ack_deadline = Some(Instant::now() + adaptive_delay);
+        if !self.spaces[level].received.insert(pn) {
+            // A duplicate must not postpone an ACK that is already due.
+            if !self.spaces[level].ack_pending {
+                let delay = self.current_ack_delay();
+                self.spaces[level].ack_pending = true;
+                self.spaces[level].ack_deadline = Instant::now().checked_add(delay);
+            }
             return Ok(Some((level, pn, Vec::new(), meta.packet_end)));
         }
+        let space = &mut self.spaces[level];
         if space.received.len() > 8192 {
             if let Some(first) = space.received.iter().next().copied() {
                 space.received.remove(&first);
@@ -4944,13 +4688,7 @@ impl QuicTransport {
                 ..
             } = frame
             {
-                space.largest_acked = Some(
-                    space
-                        .largest_acked
-                        .map_or(*largest_acked, |l| l.max(*largest_acked)),
-                );
-                let (bytes, sample) =
-                    acknowledge(&mut space.sent, space.largest_sent, *largest_acked, ranges)?;
+                let (bytes, sample) = acknowledge(space, *largest_acked, ranges)?;
                 acknowledged_bytes = acknowledged_bytes.saturating_add(bytes);
                 rtt_sample = rtt_sample.or(sample);
             }
@@ -4979,37 +4717,12 @@ impl QuicTransport {
                         self.peer_max_streams_bidi = self.peer_max_streams_bidi.max(*max);
                     }
                 }
-                QFrame::MaxStreamData { stream_id, max } => {
-                    if h3_packet_trace() {
-                        eprintln!(
-                            "H3TRACE|{}|credit stream={stream_id} max={max}",
-                            h3_role(self.server)
-                        );
-                    }
-                    let (uni_default, bidi_remote_default, bidi_local_default) =
-                        stream_data_defaults;
-                    let floor = if stream_id::is_unidirectional(*stream_id) {
-                        uni_default
-                    } else if stream_id::is_client_initiated(*stream_id) != server_side {
-                        bidi_remote_default
-                    } else {
-                        bidi_local_default
-                    };
-                    let entry = self.peer_stream_limits.entry(*stream_id).or_insert(floor);
-                    *entry = (*entry).max(*max);
-                }
                 _ => {}
             }
         }
         if ack_eliciting {
-            if !space.ack_pending {
-                space.ack_pending = true;
-                space.ack_deadline = None;
-            } else if let Some(deadline) = space.ack_deadline {
-                if deadline > Instant::now() {
-                    space.ack_deadline = Some(Instant::now() + adaptive_delay);
-                }
-            }
+            space.ack_pending = true;
+            space.ack_deadline = None;
         }
         if acknowledged_bytes != 0 {
             self.on_acknowledgement(acknowledged_bytes, rtt_sample, level);
@@ -5105,8 +4818,8 @@ impl QuicTransport {
         let reorder_window = (rtt / 8).max(Duration::from_millis(1));
         let space = &mut self.spaces[level];
         let largest_acked = space.largest_acked;
-        let mut lost: Vec<u64> = Vec::new();
-        for (&pn, packet) in &space.sent {
+        let mut lost = 0;
+        for (&pn, packet) in &mut space.sent {
             if !packet.ack_eliciting || packet.pending_resend {
                 continue;
             }
@@ -5115,17 +4828,14 @@ impl QuicTransport {
                 .is_some_and(|la| la.saturating_sub(pn) >= PACKET_THRESHOLD && pn < la)
                 && now.duration_since(packet.sent_at) >= reorder_window;
             if over_time || over_packet {
-                lost.push(pn);
+                packet.schedule_resend(&mut space.bytes_in_flight);
+                lost += 1;
             }
         }
-        if lost.is_empty() {
-            return 0;
+        if lost != 0 {
+            self.on_loss();
         }
-        for pn in &lost {
-            space.sent.remove(pn);
-        }
-        self.on_loss();
-        lost.len()
+        lost
     }
 
     /// RFC 9002 §5.1 congestion window reaction to loss.
@@ -5134,52 +4844,53 @@ impl QuicTransport {
         self.slow_start_threshold = self.congestion_window;
     }
 
-    fn send_crypto(&mut self, socket: &UdpSocket, level: LevelIndex, bytes: &[u8]) -> Result<()> {
+    fn flush_crypto(
+        &mut self,
+        socket: &UdpSocket,
+        level: LevelIndex,
+        pending: &mut Vec<u8>,
+    ) -> Result<()> {
+        let sent = self.send_crypto(socket, level, pending)?;
+        if sent == pending.len() {
+            *pending = Vec::new();
+        } else if sent != 0 {
+            pending.drain(..sent);
+        }
+        Ok(())
+    }
+
+    /// Append the unsent suffix and return the number of committed bytes.
+    fn send_crypto(
+        &mut self,
+        socket: &UdpSocket,
+        level: LevelIndex,
+        bytes: &[u8],
+    ) -> Result<usize> {
         if level > HANDSHAKE {
             return Err(protocol(
                 "CRYPTO is only valid in Initial or Handshake space",
             ));
         }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let sent = usize::try_from(self.crypto_send_offsets[level])
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        for chunk in bytes[sent..].chunks(MAX_CRYPTO_CHUNK) {
+        let mut sent = 0;
+        for chunk in bytes.chunks(MAX_CRYPTO_CHUNK) {
             let offset = self.crypto_send_offsets[level];
             let frame = QFrame::Crypto {
                 offset,
                 data: chunk.to_vec(),
             };
             match self.send_frames(socket, level, &[frame], level == INITIAL) {
-                Ok(()) => {}
-                Err(error) if error.kind == ErrorKind::WouldBlock => return Ok(()),
+                Ok(()) => sent += chunk.len(),
+                Err(error) if error.kind == ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error),
             }
             self.crypto_send_offsets[level] = offset
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| protocol("QUIC CRYPTO send offset overflow"))?;
         }
-        Ok(())
+        Ok(sent)
     }
 
-    fn send_stream(
-        &mut self,
-        socket: &UdpSocket,
-        level: LevelIndex,
-        id: u64,
-        bytes: &[u8],
-        fin: bool,
-    ) -> Result<()> {
-        self.send_stream_chunk(socket, level, id, 0, bytes, fin)
-    }
-
-    /// Append bytes to a stream at the next unwritten offset (unlike
-    /// [`Self::send_stream`], which always starts at offset 0). Used by
-    /// the QPACK encoder/decoder streams, which are written incrementally
-    /// as instructions are produced; `sent_stream_data` tracks the
-    /// per-stream send position.
+    /// Append a short control frame at the next committed send offset.
     fn send_stream_append(
         &mut self,
         socket: &UdpSocket,
@@ -5203,7 +4914,7 @@ impl QuicTransport {
         bytes: &[u8],
         fin: bool,
     ) -> Result<()> {
-        if level == APPLICATION && !bytes.is_empty() {
+        let progress = if level == APPLICATION && !bytes.is_empty() {
             let end = offset
                 .checked_add(bytes.len() as u64)
                 .ok_or_else(|| protocol("QUIC stream send offset overflow"))?;
@@ -5215,9 +4926,10 @@ impl QuicTransport {
             if self.sent_data.saturating_add(newly_sent) > self.peer_max_data {
                 return Err(Error::new(ErrorKind::WouldBlock));
             }
-            self.sent_data = self.sent_data.saturating_add(newly_sent);
-            self.sent_stream_data.insert(id, previous.max(end));
-        }
+            Some((newly_sent, previous.max(end)))
+        } else {
+            None
+        };
         let frame = QFrame::Stream {
             stream_id: id,
             offset: (offset != 0).then_some(offset),
@@ -5225,28 +4937,59 @@ impl QuicTransport {
             length: Some(bytes.len() as u64),
             fin,
         };
-        self.send_frames(socket, level, &[frame], false)
+        self.send_frames(socket, level, &[frame], false)?;
+        if let Some((newly_sent, end)) = progress {
+            self.sent_data += newly_sent;
+            self.sent_stream_data.insert(id, end);
+        }
+        Ok(())
     }
 
-    fn queue_stream_wire(&mut self, id: u64, wire: Vec<u8>) -> Result<()> {
+    fn send_credit(&self, id: u64, offset: u64) -> u64 {
+        self.peer_stream_send_limit(id)
+            .saturating_sub(offset)
+            .min(self.peer_max_data.saturating_sub(self.sent_data))
+    }
+
+    /// A zero return indicates exhausted flow credit. The sender can
+    /// continue on another stream and resume this one after a MAX_* frame.
+    fn send_message_chunk(
+        &mut self,
+        socket: &UdpSocket,
+        id: u64,
+        wire: &MessageWire,
+        offset: usize,
+    ) -> Result<usize> {
+        let credit = self.send_credit(id, offset as u64);
+        let bytes = wire.chunk(offset, credit);
+        if !bytes.is_empty() {
+            self.send_stream_chunk(
+                socket,
+                APPLICATION,
+                id,
+                offset as u64,
+                bytes,
+                offset + bytes.len() == wire.len(),
+            )?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn queue_stream_wire(&mut self, id: u64, wire: MessageWire) -> Result<()> {
         if wire.len() > 32 * 1024 * 1024 {
             return Err(protocol("HTTP/3 response stream exceeds queue limit"));
         }
-        let queued = self
-            .queued_streams
-            .iter()
-            .map(|s| s.wire.len().saturating_sub(s.offset))
-            .fold(0usize, usize::saturating_add);
-        if queued.saturating_add(wire.len()) > MAX_H3_CONNECTION_BUFFER {
+        if self.queued_bytes.saturating_add(wire.len()) > MAX_H3_CONNECTION_BUFFER {
             return Err(protocol("HTTP/3 response queue limit exceeded"));
         }
+        self.queued_bytes += wire.len();
         self.queued_streams.push_back(QueuedStream {
             id,
             wire,
             offset: 0,
             queued_at: Instant::now(),
         });
-        if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+        if h3_debug() {
             eprintln!(
                 "H3SERVER wire-queued: stream={} len={}",
                 id,
@@ -5259,15 +5002,13 @@ impl QuicTransport {
         Ok(())
     }
 
-    fn queued_bytes(&self) -> usize {
-        self.queued_streams
-            .iter()
-            .map(|s| s.wire.len().saturating_sub(s.offset))
-            .fold(0usize, usize::saturating_add)
-    }
-
     fn flush_queued_streams(&mut self, socket: &UdpSocket) -> Result<()> {
-        while let Some(queued) = self.queued_streams.pop_front() {
+        // One packet per stream per turn. Stop after a full round with no
+        // progress, or immediately on a socket/congestion stall.
+        let mut blocked = 0;
+        let mut sent_packets = 0;
+        while blocked < self.queued_streams.len() && sent_packets < MAX_DATAGRAMS_PER_POLL {
+            let mut queued = self.queued_streams.pop_front().expect("queued response");
             if let Some(threshold) = h3_trace_threshold_us() {
                 let wait = Instant::now().duration_since(queued.queued_at).as_micros() as u64;
                 if wait > threshold {
@@ -5281,61 +5022,24 @@ impl QuicTransport {
                     );
                 }
             }
-            let id = queued.id;
-            let wire = queued.wire;
-            let offset = queued.offset;
-            if wire.is_empty() {
-                if let Err(error) = self.send_stream_chunk(socket, APPLICATION, id, 0, &[], true) {
-                    if error.kind == ErrorKind::WouldBlock {
-                        self.queued_streams.push_front(QueuedStream {
-                            id,
-                            wire,
-                            offset,
-                            queued_at: queued.queued_at,
-                        });
-                        return Ok(());
-                    }
-                    return Err(error);
+            match self.send_message_chunk(socket, queued.id, &queued.wire, queued.offset) {
+                Ok(0) => blocked += 1,
+                Ok(sent) => {
+                    blocked = 0;
+                    sent_packets += 1;
+                    queued.offset += sent;
                 }
-                continue;
+                Err(error) if error.kind == ErrorKind::WouldBlock => {
+                    self.queued_streams.push_front(queued);
+                    break;
+                }
+                Err(error) => return Err(error),
             }
-            let mut offset = offset;
-            while offset < wire.len() {
-                let take = (wire.len() - offset).min(1000);
-                let end = offset + take;
-                let result = self.send_stream_chunk(
-                    socket,
-                    APPLICATION,
-                    id,
-                    offset as u64,
-                    &wire[offset..end],
-                    end == wire.len(),
-                );
-                if let Err(error) = result {
-                    if error.kind == ErrorKind::WouldBlock {
-                        if std::env::var_os("COURIERUST_H3_DEBUG").is_some()
-                            && wire.len() > 100 * 1024
-                        {
-                            eprintln!(
-                                "H3SERVER wire-deferred: stream={} offset={}/{} cwnd={} unacked={}",
-                                id,
-                                offset,
-                                wire.len(),
-                                self.congestion_window,
-                                self.unacknowledged_bytes()
-                            );
-                        }
-                        self.queued_streams.push_front(QueuedStream {
-                            id,
-                            wire,
-                            offset,
-                            queued_at: queued.queued_at,
-                        });
-                        return Ok(());
-                    }
-                    return Err(error);
-                }
-                offset = end;
+            if queued.offset < queued.wire.len() {
+                self.queued_streams.push_back(queued);
+            } else {
+                self.queued_bytes -= queued.wire.len();
+                self.retire_send_stream(queued.id);
             }
         }
         Ok(())
@@ -5349,7 +5053,8 @@ impl QuicTransport {
             return ack_delay();
         };
         let window = smoothed.saturating_mul(2);
-        window.clamp(min_ack_delay(), ack_delay())
+        let maximum = ack_delay();
+        window.clamp(min_ack_delay().min(maximum), maximum)
     }
 
     fn flush_ack(&mut self, socket: &UdpSocket, level: LevelIndex) -> Result<()> {
@@ -5381,7 +5086,11 @@ impl QuicTransport {
                 self.spaces[level].ack_deadline = None;
                 Ok(())
             }
-            Err(error) if error.kind == ErrorKind::WouldBlock => Ok(()),
+            Err(error) if error.kind == ErrorKind::WouldBlock => {
+                // The ACK is due. A blocked socket uses the retry timer.
+                self.spaces[level].ack_deadline = None;
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -5395,143 +5104,50 @@ impl QuicTransport {
         Ok(())
     }
 
-    /// Replenish the connection-level receive window as the application
-    /// consumes received data. Once the peer has used more than half of
-    /// the currently advertised credit, advertise a fresh full window via
-    /// `MAX_DATA`, so a long-lived connection is never capped at
-    /// `initial_max_data` (previously the connection was torn down as soon
-    /// as the cumulative transfer exceeded it).
-    fn replenish_connection_window(&mut self, socket: &UdpSocket) -> Result<()> {
-        let headroom = self.local_max_data.saturating_sub(self.received_data);
-        if headroom > self.local_max_data / 2 {
+    /// Publish credit only after the corresponding packet was sent. On
+    /// WouldBlock the unsent limits stay pending for the next writable turn.
+    fn flush_receive_credit(&mut self, socket: &UdpSocket) -> Result<()> {
+        if !self.credit_pending {
             return Ok(());
         }
-        let new_limit = self
-            .received_data
-            .saturating_add(self.local_max_data)
-            .min(crate::courierust_quic::varint::MAX);
-        if new_limit <= self.local_max_data {
-            return Ok(());
-        }
-        self.local_max_data = new_limit;
-        match self.send_frames(socket, APPLICATION, &[QFrame::MaxData(new_limit)], false) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind == ErrorKind::WouldBlock => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Replenish per-stream receive windows as the application consumes
-    /// data (RFC 9000 §4.1). Once a stream's peer has used more than
-    /// half of the currently advertised limit, advertise a fresh window
-    /// via `MAX_STREAM_DATA` so a long-lived stream is never capped at
-    /// `initial_max_stream_data_*`.
-    fn replenish_stream_windows(&mut self, socket: &UdpSocket) -> Result<()> {
-        let mut updates: Vec<(u64, u64)> = Vec::new();
-        for (&id, &received) in &self.received_stream_data {
-            let default_limit = if stream_id::is_unidirectional(id) {
-                self.local_max_stream_data_uni
-            } else if stream_id::is_client_initiated(id) != self.server {
-                self.local_max_stream_data_bidi_local
-            } else {
-                self.local_max_stream_data_bidi_remote
-            };
-            let headroom = default_limit.saturating_sub(received);
-            if headroom <= default_limit / 2 {
-                let new_limit = received
-                    .saturating_add(default_limit)
-                    .min(crate::courierust_quic::varint::MAX);
-                updates.push((id, new_limit));
-            }
-        }
-        for (id, new_limit) in updates {
-            let advertised = self.local_stream_limits.entry(id).or_insert(0);
-            if new_limit <= *advertised {
-                continue;
-            }
-            *advertised = new_limit;
-            match self.send_frames(
-                socket,
-                APPLICATION,
-                &[QFrame::MaxStreamData {
-                    stream_id: id,
-                    max: new_limit,
-                }],
-                false,
-            ) {
-                Ok(()) => {}
-                Err(error) if error.kind == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error),
-            }
+        match self.send_receive_credit(socket) {
+            Ok(()) => self.credit_pending = false,
+            Err(error) if error.kind == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
         }
         Ok(())
     }
 
-    /// Replenish the advertised stream-count limits as the peer opens
-    /// streams (RFC 9000 §4.6). Once the peer has used more than half of a
-    /// limit, advertise a fresh limit via MAX_STREAMS so a long-lived
-    /// connection can keep opening streams — otherwise a peer such as
-    /// quinn stops at the initial limit (1024 bidi streams) and the next
-    /// request times out.
-    fn replenish_stream_limits(&mut self, socket: &UdpSocket) -> Result<()> {
-        let mut updates = Vec::new();
-        let bidi_headroom = self
-            .local_max_streams_bidi
-            .saturating_sub(self.received_streams_bidi);
-        if bidi_headroom <= self.local_max_streams_bidi / 2 {
-            let new_limit = self
-                .received_streams_bidi
-                .saturating_add(self.local_max_streams_bidi)
-                .min(crate::courierust_quic::varint::MAX);
-            if new_limit > self.local_max_streams_bidi {
-                updates.push((false, new_limit));
+    fn send_receive_credit(&mut self, socket: &UdpSocket) -> Result<()> {
+        let limit = self.local_max_data;
+        // MAX_DATA is a cumulative offset. Renew a fixed window rather
+        // than growing the available credit with the connection's age.
+        if limit.saturating_sub(self.received_data) <= self.receive_window / 2 {
+            let next = self
+                .received_data
+                .saturating_add(self.receive_window)
+                .min(varint::MAX);
+            if next > limit {
+                self.send_frames(socket, APPLICATION, &[QFrame::MaxData(next)], false)?;
+                self.local_max_data = next;
             }
         }
-        let uni_headroom = self
-            .local_max_streams_uni
-            .saturating_sub(self.received_streams_uni);
-        if uni_headroom <= self.local_max_streams_uni / 2 {
-            let new_limit = self
-                .received_streams_uni
-                .saturating_add(self.local_max_streams_uni)
-                .min(crate::courierust_quic::varint::MAX);
-            if new_limit > self.local_max_streams_uni {
-                updates.push((true, new_limit));
-            }
+        while let Some((&stream_id, &max)) = self.pending_stream_limits.first_key_value() {
+            let update = QFrame::MaxStreamData { stream_id, max };
+            self.send_frames(socket, APPLICATION, &[update], false)?;
+            self.local_stream_limits.insert(stream_id, max);
+            self.pending_stream_limits.pop_first();
         }
-        for (unidirectional, new_limit) in updates {
-            let slot = if unidirectional {
-                &mut self.local_max_streams_uni
-            } else {
-                &mut self.local_max_streams_bidi
-            };
-            if new_limit <= *slot {
-                continue;
-            }
-            *slot = new_limit;
-            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
-                eprintln!(
-                    "H3 maxstreams: {} uni={} new_limit={} received_bidi={} received_uni={}",
-                    if self.server { "server" } else { "client" },
-                    unidirectional,
-                    new_limit,
-                    self.received_streams_bidi,
-                    self.received_streams_uni,
-                );
-            }
-            match self.send_frames(
-                socket,
-                APPLICATION,
-                &[QFrame::MaxStreams {
-                    unidirectional,
-                    max: new_limit,
-                }],
-                false,
-            ) {
-                Ok(()) => {}
-                // A full send buffer defers the update; retry next tick.
-                Err(error) if error.kind == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error),
+        // Only the server accepts new bidirectional request streams. Do
+        // not advertise unidirectional IDs beyond the receiver's limit.
+        if self.server {
+            if let Some(max) = self.requests.next_limit(self.local_max_streams_bidi) {
+                let update = QFrame::MaxStreams {
+                    unidirectional: false,
+                    max,
+                };
+                self.send_frames(socket, APPLICATION, &[update], false)?;
+                self.local_max_streams_bidi = max;
             }
         }
         Ok(())
@@ -5549,10 +5165,9 @@ impl QuicTransport {
     /// number, and continuing the sequence keeps the peer's packet-number
     /// recovery (`expected = largest_received + 1`) valid across phases.
     fn maybe_key_update(&mut self) {
-        let threshold = key_update_threshold();
         if self.send_update_pending
             || self.application_send.is_none()
-            || self.key_phase_packets < threshold
+            || self.key_phase_packets < self.key_update_interval
         {
             return;
         }
@@ -5565,7 +5180,7 @@ impl QuicTransport {
             self.application_send_phase = !self.application_send_phase;
             self.key_phase_packets = 0;
             self.send_update_pending = true;
-            if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
+            if h3_debug() {
                 eprintln!(
                     "H3 key-update: {} initiated -> send_phase={} recv_phase={} pending=true counter={} fp={:?}",
                     if self.server { "server" } else { "client" },
@@ -5582,81 +5197,32 @@ impl QuicTransport {
         let now = Instant::now();
         let lost_threshold = self.loss_detection_threshold();
         let pto = self.pto_timeout();
-        let mut resend: Vec<(u64, LevelIndex, Vec<QFrame>, bool, u8)> = Vec::new();
+        let mut resend = Vec::new();
         let mut lost = false;
         let mut probe_armed = false;
 
         for level in [INITIAL, HANDSHAKE, APPLICATION] {
-            let mut expired: Vec<(u64, Vec<QFrame>, bool, u8)> = Vec::new();
-            let mut earliest_ack_eliciting: Option<(u64, Instant)> = None;
-            {
-                let space = &mut self.spaces[level];
-                for (&pn, packet) in &mut space.sent {
-                    if !packet.ack_eliciting {
-                        continue;
-                    }
-                    let pending = packet.pending_resend;
-                    let aged_out = now.duration_since(packet.sent_at) >= lost_threshold;
-                    if pending || aged_out {
-                        if !pending {
-                            if packet.retransmits >= MAX_RETRANSMITS {
-                                if std::env::var_os("COURIERUST_H3_DEBUG").is_some() {
-                                    eprintln!(
-                                        "H3CLIENT retransmit-limit: level={level} pn={pn} retransmits={} sent_bytes={} cwnd={} largest_sent={:?} largest_acked={:?} sent_at_ms={}",
-                                        packet.retransmits,
-                                        self.sent_data,
-                                        self.congestion_window,
-                                        space.largest_sent,
-                                        space.largest_acked,
-                                        now.duration_since(packet.sent_at).as_millis(),
-                                    );
-                                }
-                                return Err(protocol(
-                                    "QUIC packet loss exceeded retransmission limit",
-                                ));
-                            }
-                            packet.retransmits += 1;
-                            lost = true;
-                        }
-                        expired.push((
-                            pn,
-                            packet.frames.clone(),
-                            packet.pad_initial,
-                            packet.retransmits,
-                        ));
-                    }
-                    let precedes = match earliest_ack_eliciting {
-                        Some((_, at)) => packet.sent_at < at,
-                        None => true,
-                    };
-                    if precedes {
-                        earliest_ack_eliciting = Some((pn, packet.sent_at));
-                    }
+            let space = &mut self.spaces[level];
+            let before = resend.len();
+            let mut oldest = None;
+            for (&pn, packet) in &mut space.sent {
+                if !packet.pending_resend && now.duration_since(packet.sent_at) >= lost_threshold {
+                    packet.schedule_resend(&mut space.bytes_in_flight);
+                    lost = true;
                 }
-                for (pn, _, _, _) in &expired {
-                    space.sent.remove(pn);
+                if packet.pending_resend {
+                    resend.push((level, pn));
+                } else if oldest.map_or(true, |(_, at)| packet.sent_at < at) {
+                    oldest = Some((pn, packet.sent_at));
                 }
             }
-            if expired.is_empty() && !probe_armed {
-                if let Some((pn, sent_at)) = earliest_ack_eliciting {
-                    if now.duration_since(sent_at) >= pto {
-                        if let Some(packet) = self.spaces[level].sent.get(&pn) {
-                            if packet.retransmits < MAX_RETRANSMITS {
-                                probe_armed = true;
-                                expired.push((
-                                    pn,
-                                    packet.frames.clone(),
-                                    packet.pad_initial,
-                                    packet.retransmits,
-                                ));
-                                self.spaces[level].sent.remove(&pn);
-                            }
-                        }
-                    }
+            if before == resend.len() && !probe_armed {
+                if let Some((pn, _)) = oldest.filter(|(_, at)| now.duration_since(*at) >= pto) {
+                    let packet = space.sent.get_mut(&pn).expect("oldest packet still queued");
+                    packet.schedule_resend(&mut space.bytes_in_flight);
+                    resend.push((level, pn));
+                    probe_armed = true;
                 }
-            }
-            for (pn, frames, pad_initial, retransmits) in expired {
-                resend.push((pn, level, frames, pad_initial, retransmits));
             }
         }
         if lost {
@@ -5669,29 +5235,30 @@ impl QuicTransport {
                 self.unacknowledged_bytes()
             );
         }
-        for (pn, level, frames, pad_initial, retransmits) in resend {
+        self.resend_blocked = false;
+        for (level, pn) in resend {
+            let packet = self.spaces[level]
+                .take(pn)
+                .expect("resend packet still queued");
+            if packet.frames.is_empty() {
+                continue; // Cancelled stream, already removed from flight.
+            }
+            if packet.retransmits > MAX_RETRANSMITS {
+                return Err(protocol("QUIC packet loss exceeded retransmission limit"));
+            }
             match self.send_frames_with_retransmits(
                 socket,
                 level,
-                &frames,
-                pad_initial,
-                retransmits,
+                &packet.frames,
+                packet.pad_initial,
+                packet.retransmits,
             ) {
                 Ok(()) => {}
                 Err(error) if error.kind == ErrorKind::WouldBlock => {
-                    let previous = self.spaces[level].sent.insert(
-                        pn,
-                        SentPacket {
-                            frames,
-                            pad_initial,
-                            sent_at: now,
-                            retransmits,
-                            ack_eliciting: true,
-                            size: 0,
-                            pending_resend: true,
-                        },
-                    );
-                    debug_assert!(previous.is_none());
+                    self.spaces[level].track(pn, packet);
+                    self.resend_blocked = true;
+                    // The other marked packets stay in the map for the next tick.
+                    break;
                 }
                 Err(error) => return Err(error),
             }
@@ -5749,51 +5316,42 @@ impl QuicTransport {
             && self.spaces[level]
                 .ack_deadline
                 .map_or(true, |deadline| deadline <= Instant::now());
-        let mut piggyback = Vec::new();
-        let frames = if due_ack {
-            if let Some(largest) = self.spaces[level].largest_received {
-                let ranges = ack_ranges(&self.spaces[level].received, largest);
-                piggyback.push(QFrame::Ack {
+        // Acknowledgements describe the current receive history and are
+        // regenerated when needed. Never copy them into retransmission state.
+        let mut piggyback =
+            self.spaces[level]
+                .largest_received
+                .filter(|_| due_ack)
+                .map(|largest| QFrame::Ack {
                     largest_acked: largest,
                     ack_delay: 0,
-                    ranges,
+                    ranges: ack_ranges(&self.spaces[level].received, largest),
                     ecn: None,
                 });
-                self.spaces[level].ack_pending = false;
-                self.spaces[level].ack_deadline = None;
-                piggyback.extend_from_slice(frames);
-                piggyback.as_slice()
-            } else {
-                frames
-            }
-        } else {
-            frames
-        };
         let key = match level {
-            INITIAL => self.initial_send.clone(),
+            INITIAL => &self.initial_send,
             HANDSHAKE => self
                 .handshake_send
-                .clone()
+                .as_ref()
                 .ok_or_else(|| protocol("QUIC handshake send key is unavailable"))?,
             APPLICATION => self
                 .application_send
-                .clone()
+                .as_ref()
                 .ok_or_else(|| protocol("QUIC application send key is unavailable"))?,
             _ => return Err(protocol("invalid QUIC packet-number space")),
         };
         let pn = self.spaces[level].next_send;
-        self.spaces[level].next_send = self.spaces[level]
-            .next_send
-            .checked_add(1)
-            .ok_or_else(|| protocol("QUIC packet number exhausted"))?;
-        self.spaces[level].largest_sent =
-            Some(self.spaces[level].largest_sent.map_or(pn, |l| l.max(pn)));
-        let mut plaintext = Vec::new();
+        let mut plaintext = if pad_initial {
+            Vec::with_capacity(MIN_INITIAL_DATAGRAM)
+        } else {
+            Vec::new()
+        };
         for frame in frames {
             frame.encode(&mut plaintext);
         }
-        if plaintext.len() < 4 {
-            plaintext.resize(4, 0);
+        let frame_bytes = plaintext.len();
+        if let Some(ack) = &piggyback {
+            ack.encode(&mut plaintext);
         }
         let long_type = match level {
             INITIAL => Some(LongType::Initial),
@@ -5801,12 +5359,15 @@ impl QuicTransport {
             _ => None,
         };
         let pn_len = 4usize;
-        let mut header;
-        let mut sealed;
-        let mut wire;
-        loop {
-            if let Some(packet_type) = long_type {
-                header = packet::encode_long(
+        let mut wire = loop {
+            // Account for the two-byte Length varint before padding an
+            // Initial. Otherwise a short final fragment can grow to 1201.
+            let min_plaintext = if pad_initial { 64 - pn_len - 16 } else { 4 };
+            if plaintext.len() < min_plaintext {
+                plaintext.resize(min_plaintext, 0);
+            }
+            let header = if let Some(packet_type) = long_type {
+                packet::encode_long(
                     packet_type,
                     &self.remote_cid,
                     &self.local_cid,
@@ -5818,27 +5379,24 @@ impl QuicTransport {
                         &[]
                     },
                     (pn_len + plaintext.len() + 16) as u64,
-                )?;
+                )?
             } else {
-                header = packet::encode_short(
-                    &self.remote_cid,
-                    pn,
-                    pn_len,
-                    self.application_send_phase,
-                )?;
-            }
-            sealed = key.seal(pn, &header, &plaintext)?;
-            wire = header.clone();
-            wire.extend_from_slice(&sealed);
-            if pad_initial && wire.len() < MIN_INITIAL_DATAGRAM {
-                plaintext.resize(plaintext.len() + (MIN_INITIAL_DATAGRAM - wire.len()), 0);
+                packet::encode_short(&self.remote_cid, pn, pn_len, self.application_send_phase)?
+            };
+            let size = header.len() + plaintext.len() + 16;
+            if size > self.max_packet_size && piggyback.take().is_some() {
+                // Fragmented ACK ranges can exceed the space remaining
+                // in a data packet. Leave the ACK pending for flush_ack.
+                plaintext.truncate(frame_bytes);
                 continue;
             }
-            break;
-        }
-        let pn_offset = header.len() - pn_len;
-        key.protect_header(&mut wire, pn_offset, long_type.is_some())?;
-        if wire.len() > self.max_packet_size {
+            if !pad_initial || size >= MIN_INITIAL_DATAGRAM {
+                break header;
+            }
+            plaintext.resize(plaintext.len() + MIN_INITIAL_DATAGRAM - size, 0);
+        };
+        let wire_size = wire.len() + plaintext.len() + 16;
+        if wire_size > self.max_packet_size {
             return Err(protocol(
                 "QUIC packet exceeds the peer's max_udp_payload_size",
             ));
@@ -5850,17 +5408,24 @@ impl QuicTransport {
             )
         });
         if ack_eliciting
-            && self.unacknowledged_bytes().saturating_add(wire.len()) > self.congestion_window
+            && self.unacknowledged_bytes().saturating_add(wire_size) > self.congestion_window
         {
-            if due_ack {
-                self.spaces[level].ack_pending = true;
-                self.spaces[level].ack_deadline = Some(Instant::now());
-            }
             if let Some(stats) = self.stats.as_deref() {
                 stats.h3_credit_stalls.fetch_add(1, Ordering::Relaxed);
             }
             return Err(Error::new(ErrorKind::WouldBlock));
         }
+        let pn_offset = wire.len() - pn_len;
+        // A congestion stall has not used the number. Once sealed, never
+        // reuse it, including after a socket write failure.
+        if pn > varint::MAX {
+            return Err(protocol("QUIC packet number exhausted"));
+        }
+        self.spaces[level].next_send = pn + 1;
+        let sealed = key.seal(pn, &wire, &plaintext)?;
+        wire.extend_from_slice(&sealed);
+        debug_assert_eq!(wire.len(), wire_size);
+        key.protect_header(&mut wire, pn_offset, long_type.is_some())?;
         if h3_packet_trace() {
             let mut stream_bytes = 0usize;
             let mut first_stream = None;
@@ -5882,11 +5447,16 @@ impl QuicTransport {
             );
         }
         self.send_wire(socket, &wire, dest)?;
+        self.spaces[level].largest_sent = Some(pn);
+        if piggyback.is_some() {
+            self.spaces[level].ack_pending = false;
+            self.spaces[level].ack_deadline = None;
+        }
         if level == APPLICATION {
             self.key_phase_packets = self.key_phase_packets.saturating_add(1);
         }
         if ack_eliciting {
-            self.spaces[level].sent.insert(
+            self.spaces[level].track(
                 pn,
                 SentPacket {
                     frames: frames.to_vec(),
@@ -5903,11 +5473,7 @@ impl QuicTransport {
     }
 
     fn unacknowledged_bytes(&self) -> usize {
-        self.spaces
-            .iter()
-            .flat_map(|space| space.sent.values())
-            .map(|packet| packet.size)
-            .fold(0usize, usize::saturating_add)
+        self.spaces.iter().map(|space| space.bytes_in_flight).sum()
     }
 
     /// The earliest instant at which a protocol timer fires: a pending
@@ -5918,7 +5484,6 @@ impl QuicTransport {
     /// deferred ACK or loss timer waits for the next fixed poll tick,
     /// which is the multi-millisecond H3 loopback tail.
     fn earliest_deadline(&self) -> Option<Instant> {
-        let now = Instant::now();
         let mut earliest: Option<Instant> = None;
         let loss = self.loss_detection_threshold();
         let pto = self.pto_timeout();
@@ -5926,14 +5491,10 @@ impl QuicTransport {
             if let Some(deadline) = space.ack_deadline {
                 earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
             }
-            let oldest = space
-                .sent
-                .values()
-                .filter(|packet| packet.ack_eliciting && !packet.pending_resend)
-                .map(|packet| packet.sent_at)
-                .min();
-            if let Some(oldest) = oldest {
-                let deadline = oldest + loss.min(pto);
+            // Successfully sent packet numbers are monotone, including
+            // retransmissions. A blocked resend has its own retry timer.
+            let oldest = space.sent.values().find(|packet| !packet.pending_resend);
+            if let Some(deadline) = oldest.and_then(|p| p.sent_at.checked_add(loss.min(pto))) {
                 earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
             }
         }
@@ -5941,7 +5502,7 @@ impl QuicTransport {
             let deadline = sent + PATH_VALIDATION_TIMEOUT;
             earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
         }
-        earliest.filter(|deadline| *deadline > now)
+        earliest
     }
 
     /// Whether any packet is in flight awaiting an ACK (drives the
@@ -6098,6 +5659,7 @@ fn send_datagram(socket: &UdpSocket, peer: Option<SocketAddr>, wire: &[u8]) -> R
 }
 
 fn ack_ranges(received: &BTreeSet<u64>, largest: u64) -> Vec<(u64, u64)> {
+    const MAX_ACK_RANGES: usize = 60;
     let mut ranges = Vec::new();
     let mut iter = received.range(..=largest).rev();
     let Some(mut high) = iter.next().copied() else {
@@ -6112,52 +5674,50 @@ fn ack_ranges(received: &BTreeSet<u64>, largest: u64) -> Vec<(u64, u64)> {
         }
         let gap = low.saturating_sub(*packet_number).saturating_sub(2);
         ranges.push((pending_gap.unwrap_or(0), high.saturating_sub(low)));
+        if ranges.len() == MAX_ACK_RANGES {
+            return ranges;
+        }
         pending_gap = Some(gap);
         high = *packet_number;
         low = *packet_number;
     }
     ranges.push((pending_gap.unwrap_or(0), high.saturating_sub(low)));
-    const MAX_ACK_RANGES: usize = 60;
-    ranges.truncate(MAX_ACK_RANGES);
     ranges
 }
 
 fn acknowledge(
-    sent: &mut BTreeMap<u64, SentPacket>,
-    largest_sent_ever: Option<u64>,
+    space: &mut PacketSpace,
     largest: u64,
     ranges: &[(u64, u64)],
 ) -> Result<(usize, Option<Duration>)> {
-    if largest_sent_ever.map_or(true, |max| largest > max) {
+    if space.largest_sent.map_or(true, |max| largest > max) {
         return Err(protocol("ACK acknowledges an unsent packet number"));
     }
+    space.largest_acked = Some(space.largest_acked.map_or(largest, |n| n.max(largest)));
     let now = Instant::now();
     let mut acknowledged_bytes = 0usize;
     let mut rtt_sample = None;
-    let mut high = largest;
-    for (index, (gap, length)) in ranges.iter().enumerate() {
-        let low = match high.checked_sub(*length) {
-            Some(v) => v,
-            None => break,
+    let mut previous_low = largest;
+    for (index, &(gap, length)) in ranges.iter().enumerate() {
+        // The gap precedes the range it belongs to (RFC 9000 §19.3.1).
+        let high = if index == 0 {
+            largest
+        } else {
+            previous_low
+                .checked_sub(gap)
+                .and_then(|n| n.checked_sub(2))
+                .ok_or_else(|| protocol("invalid QUIC ACK gap"))?
         };
-        let acknowledged: Vec<u64> = sent.range(low..=high).map(|(&pn, _)| pn).collect();
-        for pn in acknowledged {
-            if let Some(packet) = sent.remove(&pn) {
-                acknowledged_bytes = acknowledged_bytes.saturating_add(packet.size);
-                if index == 0 && pn == high && rtt_sample.is_none() {
-                    rtt_sample = now.checked_duration_since(packet.sent_at);
-                }
+        let low = high
+            .checked_sub(length)
+            .ok_or_else(|| protocol("invalid QUIC ACK range"))?;
+        previous_low = low;
+        while let Some((&pn, _)) = space.sent.range(low..=high).next() {
+            let packet = space.take(pn).expect("packet in ACK range");
+            acknowledged_bytes += packet.size;
+            if pn == largest && !packet.pending_resend {
+                rtt_sample = now.checked_duration_since(packet.sent_at);
             }
-        }
-        if index + 1 < ranges.len() {
-            let gap_plus_two = match gap.checked_add(2) {
-                Some(value) => value,
-                None => break,
-            };
-            high = match low.checked_sub(gap_plus_two) {
-                Some(v) => v,
-                None => break,
-            };
         }
     }
     Ok((acknowledged_bytes, rtt_sample))
@@ -6183,8 +5743,8 @@ fn decode_quic_frames(buf: &[u8]) -> Result<Vec<QFrame>> {
     Ok(frames)
 }
 
-/// Try to open one packet with a specific key: header protection is
-/// removed in place on a single copy, then the AEAD tag is verified.
+/// Remove header protection in place and verify the AEAD tag. Only the
+/// flags and up to four packet number bytes can change before a retry.
 /// Returns `Ok(None)` when the header cannot be unprotected or the tag
 /// does not verify (wrong key, key phase, or corrupted packet).
 fn open_packet_with_key(
@@ -6194,33 +5754,32 @@ fn open_packet_with_key(
     expected_pn: u64,
     expected_phase: Option<bool>,
 ) -> Result<Option<(u64, Vec<u8>)>> {
-    let header_room = meta.pn_offset.saturating_add(4).min(datagram.len());
-    let saved = expected_phase
-        .is_some()
-        .then(|| datagram[..header_room].to_vec());
+    let Some(number) = datagram.get(meta.pn_offset..meta.pn_offset.saturating_add(4)) else {
+        return Ok(None);
+    };
+    let saved: [u8; 4] = number.try_into().expect("four packet number bytes");
+    let flags = datagram[0];
+    let restore = |packet: &mut [u8]| {
+        packet[0] = flags;
+        packet[meta.pn_offset..meta.pn_offset + 4].copy_from_slice(&saved);
+    };
     let pn_len = match key.unprotect_header(datagram, meta.pn_offset, meta.long_type.is_some()) {
         Ok(pn_len) => pn_len,
         Err(_) => {
-            if let Some(saved) = &saved {
-                datagram[..header_room].copy_from_slice(saved);
-            }
+            restore(datagram);
             return Ok(None);
         }
     };
     if let Some(expected_phase) = expected_phase {
         let phase = datagram[0] & 0x04 != 0;
         if phase != expected_phase {
-            if let Some(saved) = &saved {
-                datagram[..header_room].copy_from_slice(saved);
-            }
+            restore(datagram);
             return Ok(None);
         }
     }
     let payload_start = meta.pn_offset.saturating_add(pn_len);
     if payload_start > meta.packet_end {
-        if let Some(saved) = &saved {
-            datagram[..header_room].copy_from_slice(saved);
-        }
+        restore(datagram);
         return Ok(None);
     }
     let pn = packet::decode_pn(
@@ -6235,9 +5794,7 @@ fn open_packet_with_key(
     ) {
         Ok(plaintext) => Ok(Some((pn, plaintext))),
         Err(_) => {
-            if let Some(saved) = &saved {
-                datagram[..header_room].copy_from_slice(saved);
-            }
+            restore(datagram);
             Ok(None)
         }
     }
@@ -6358,6 +5915,542 @@ impl PacketMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::courierust_server::TlsSettings;
+
+    #[test]
+    fn retained_bytes_follow_reassembly_blocked_headers_and_completion() {
+        let mut client = raw_client_connection(vec![1; 8], vec![2; 8], vec![3; 8]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (tx, rx) = mpsc::channel();
+        client.queue_request(
+            Request::<Body>::new(Method::GET, "/").header("x", "one"),
+            tx,
+            deadline,
+        );
+        assert_eq!(client.buffered_bytes(), 8); // GET, /, x, one
+        client.control_received = true;
+        client.admit_requests();
+        let upload = client.active[&0].wire.len();
+        assert_eq!(client.buffered_bytes(), upload);
+
+        let mut encoder = QpackConnection::new(4096, 100);
+        encoder.set_peer_settings(4096, 100);
+        let block = encoder
+            .encode_fields([(":status", b"200".as_slice()), ("x-tag", b"alpha")], 4096)
+            .unwrap();
+        let blocked = block.len();
+        let wire = h3frame::Frame::Headers(block).to_bytes();
+        for _ in 0..2 {
+            client.receive_stream(0, 2, &wire[2..], false).unwrap();
+            assert_eq!(client.buffered_bytes(), upload + wire.len() - 2);
+        }
+        client.receive_stream(0, 0, &wire[..2], false).unwrap();
+        assert_eq!(client.buffered_bytes(), upload + wire.len() + blocked);
+        let mut instructions = vec![H3_QPACK_ENCODER_STREAM as u8];
+        instructions.extend(encoder.take_encoder_out());
+        client.receive_stream(7, 0, &instructions, false).unwrap();
+        let acknowledgements = client.qpack.take_decoder_out();
+        assert!(!acknowledgements.is_empty());
+        assert_eq!(
+            client.buffered_bytes(),
+            upload + wire.len() + b":status200x-tagalpha".len()
+        );
+        client
+            .receive_stream(0, wire.len() as u64, &[0, 2, 1, 2], true)
+            .unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().body.as_bytes(),
+            Some(&[1, 2][..])
+        );
+        assert_eq!(client.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn request_queue_releases_expired_bytes_before_next_admission() {
+        let mut client = raw_client_connection(vec![1; 8], vec![2; 8], vec![3; 8]);
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        client.queue_request(
+            Request::<Body>::new(Method::POST, "/a").with_body(Body::from(vec![5; 4096])),
+            tx.clone(),
+            now,
+        );
+        client.queue_request(
+            Request::<Body>::new(Method::GET, "/b"),
+            tx,
+            now + Duration::from_secs(10),
+        );
+        client.control_received = true;
+        client.transport.peer_max_streams_bidi = 0;
+        client.admit_requests();
+        assert!(client.active.is_empty());
+        assert_eq!(client.earliest_deadline(), Some(now));
+        assert_eq!(client.buffered_bytes(), 4096 + 6 + 5);
+        client.check_timeouts(now);
+        assert_eq!(rx.try_recv().unwrap().unwrap_err().kind, ErrorKind::Timeout);
+        assert_eq!(client.buffered_bytes(), 5);
+        client.transport.peer_max_streams_bidi = 1;
+        client.admit_requests();
+        assert_eq!(client.uploads, [0]);
+        assert_eq!(client.buffered_bytes(), client.active[&0].wire.len());
+        client.fail_all(Error::eof());
+        assert_eq!(client.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn control_stream_retains_only_the_partial_instruction_across_retransmission() {
+        let mut client = raw_client_connection(vec![1; 8], vec![2; 8], vec![3; 8]);
+        client.max_body = 64;
+        client.max_header_list = 64;
+        let id = 7;
+        // QPACK Set Capacity(32) occupies two bytes, 0x3f and 0x01.
+        client.receive_stream(id, 0, &[2, 0x3f], false).unwrap();
+        for n in 0..512 {
+            let offset = 1 + 2 * n;
+            let stream = &client.streams[&id];
+            assert_eq!(stream.reassembly.delivered, [0x3f]);
+            assert_eq!(client.buffered_bytes(), 1);
+            assert_eq!(stream.reassembly.next, offset + 1);
+            client
+                .receive_stream(id, offset, &[0x3f, 1, 0x3f], false)
+                .unwrap();
+        }
+        client.receive_stream(id, 0, &[2, 0x3f], false).unwrap();
+        assert!(client.receive_stream(id, 1025, &[0x40], false).is_err());
+        assert_eq!(client.buffered_bytes(), 1);
+        client.receive_stream(id, 1026, &[1], false).unwrap();
+        assert_eq!(client.streams[&id].buffered_len(), 0);
+        assert_eq!(client.buffered_bytes(), 0);
+        assert_eq!(client.transport.received_data, 1027);
+    }
+
+    #[test]
+    fn initial_crypto_resumes_after_a_blocked_second_flight() {
+        let mut tx = QuicTransport::client(vec![1; 8], vec![2; 8], vec![3; 8], None).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.peer = Some(socket.local_addr().unwrap());
+        let mut first = vec![1; 48];
+        tx.flush_crypto(&socket, INITIAL, &mut first).unwrap();
+        assert!(first.is_empty());
+        let mut later = vec![2; MAX_CRYPTO_CHUNK + 5];
+        tx.congestion_window = tx.unacknowledged_bytes() + 1250;
+        tx.flush_crypto(&socket, INITIAL, &mut later).unwrap();
+        assert_eq!(later, [2; 5]);
+        tx.congestion_window += 1250;
+        tx.flush_crypto(&socket, INITIAL, &mut later).unwrap();
+        assert!(later.is_empty());
+        let offsets: Vec<_> = tx.spaces[INITIAL]
+            .sent
+            .values()
+            .flat_map(|packet| &packet.frames)
+            .filter_map(|frame| match frame {
+                QFrame::Crypto { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offsets, [0, 48, 48 + MAX_CRYPTO_CHUNK as u64]);
+    }
+
+    #[test]
+    fn blocked_response_yields_and_resumes_at_the_advertised_offset() {
+        let mut conn = QuicTransport::client(vec![1; 8], vec![2; 8], vec![3; 8], None).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        conn.peer = Some(socket.local_addr().unwrap());
+        conn.set_application_keys(
+            PacketKey::from_secret(0x1301, &[0x42; 32]).unwrap(),
+            PacketKey::from_secret(0x1301, &[0x43; 32]).unwrap(),
+        );
+        let large = MessageWire::new(vec![0, 0], crate::Bytes::from(vec![1; 3000]), None);
+        let small = MessageWire::new(vec![0, 0], crate::Bytes::new(), None);
+        let size = large.len();
+        let total = size + small.len();
+        conn.peer_stream_limits.insert(0, 19);
+        conn.queue_stream_wire(0, large).unwrap();
+        conn.queue_stream_wire(4, small).unwrap();
+        conn.flush_queued_streams(&socket).unwrap();
+        assert_eq!(conn.queued_streams.len(), 1);
+        assert_eq!(conn.queued_streams[0].id, 0);
+        assert_eq!(conn.queued_streams[0].offset, 19);
+        assert_eq!(conn.queued_bytes, size);
+        conn.peer_stream_limits.insert(0, size as u64);
+        conn.flush_queued_streams(&socket).unwrap();
+        assert_eq!(conn.queued_bytes, 0);
+        assert_eq!(conn.sent_data, total as u64);
+        assert!(conn.sent_stream_data.is_empty());
+        assert!(conn.peer_stream_limits.is_empty());
+    }
+
+    #[test]
+    fn late_data_does_not_reopen_a_finished_client_stream() {
+        let mut conn = raw_client_connection(vec![1; 8], vec![2; 8], vec![3; 8]);
+        conn.next_stream_index = 1;
+        conn.transport.stats = Some(Stats::new());
+        conn.receive_stream(0, 0, b"late", true).unwrap();
+        assert!(conn.streams.is_empty());
+        assert_eq!(
+            conn.transport
+                .stats
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .h3_streams_total,
+            0
+        );
+        assert!(conn.transport.received_stream_data.is_empty());
+        assert_eq!(conn.transport.received_data, 0);
+        assert!(conn.receive_stream(4, 0, b"unrequested", true).is_err());
+    }
+
+    #[test]
+    fn uploads_rotate_and_timeout_resets_only_the_committed_prefix() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut conn = raw_client_connection(vec![1; 8], vec![2; 8], vec![3; 8]);
+        conn.transport.peer = Some(peer.local_addr().unwrap());
+        conn.transport.set_application_keys(
+            PacketKey::from_secret(0x1301, &[0x42; 32]).unwrap(),
+            PacketKey::from_secret(0x1301, &[0x43; 32]).unwrap(),
+        );
+        conn.handshake_complete = true;
+        conn.control_received = true;
+        conn.control_sent = true;
+        conn.transport.peer_max_data = 2000;
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        conn.queue_request(
+            Request::<Body>::new(Method::POST, "/upload").with_body(Body::from(vec![1; 8192])),
+            tx,
+            now + Duration::from_secs(5),
+        );
+        let (tx, _other) = mpsc::channel();
+        conn.queue_request(
+            Request::<Body>::new(Method::GET, "/short"),
+            tx,
+            now + Duration::from_secs(20),
+        );
+        conn.admit_requests();
+        conn.flush_uploads(&socket).unwrap();
+        assert!(conn.active[&4].sent_at.is_some());
+        let committed = conn.active[&0].offset as u64;
+        assert!(committed > 0 && committed < 2000);
+        assert_eq!(conn.transport.sent_data, 2000);
+        assert_eq!(conn.uploads, [0]);
+        let in_flight = conn.transport.unacknowledged_bytes();
+        conn.check_timeouts(now + Duration::from_secs(6));
+        assert_eq!(rx.try_recv().unwrap().unwrap_err().kind, ErrorKind::Timeout);
+        assert!(conn.active.contains_key(&4));
+        assert!(conn.uploads.is_empty());
+        assert_eq!(conn.buffered_bytes(), 0);
+        assert_eq!(conn.transport.unacknowledged_bytes(), in_flight);
+        assert!(conn.transport.spaces[APPLICATION]
+            .sent
+            .values()
+            .flat_map(|p| &p.frames)
+            .all(|f| !matches!(f, QFrame::Stream { stream_id: 0, .. })));
+        let pending = &mut conn.pending_stream_signals;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].reset_final_size, Some(committed));
+        assert_eq!(pending[0].code, H3_REQUEST_CANCELLED);
+        conn.transport.congestion_window = 0;
+        send_stream_signals(&mut conn.transport, &socket, pending).unwrap();
+        assert_eq!(pending.len(), 1);
+        conn.transport.congestion_window = 12_000;
+        send_stream_signals(&mut conn.transport, &socket, pending).unwrap();
+        assert!(pending.is_empty());
+        let frames = &conn.transport.spaces[APPLICATION]
+            .sent
+            .last_key_value()
+            .unwrap()
+            .1
+            .frames;
+        assert!(
+            matches!(&frames[..], [QFrame::ResetStream { stream_id: 0, final_size, .. }, QFrame::StopSending { stream_id: 0, .. }] if *final_size == committed)
+        );
+    }
+
+    #[test]
+    fn reset_accounts_for_missing_bytes_and_rejects_inconsistent_sizes() {
+        let mut conn = QuicTransport::server(vec![1; 8], vec![2; 8], vec![3; 8], None).unwrap();
+        conn.local_max_data = 64;
+        conn.accept_stream_data(0, 20, 10).unwrap();
+        assert!(conn.accept_reset(0, 29, None).is_err());
+        assert!(conn.accept_reset(0, 65, None).is_err());
+        let mut stream = ReceiveStream::default();
+        stream.reassembly.insert(48, &[], true, 64).unwrap();
+        assert!(conn.accept_reset(0, 47, Some(&stream)).is_err());
+        conn.accept_reset(0, 48, Some(&stream)).unwrap();
+        assert_eq!(conn.received_data, 48);
+        conn.retire_receive_stream(0);
+        assert!(conn.received_stream_data.is_empty());
+    }
+
+    #[test]
+    fn cancelled_response_releases_queue_and_ignores_late_frames_and_handler() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut initial =
+            packet::encode_long(LongType::Initial, &[1; 8], &[2; 8], 0, 4, &[], 20).unwrap();
+        initial.extend_from_slice(&[0; 16]);
+        let mut server = ServerConnection::accept(
+            peer.local_addr().unwrap(),
+            &initial,
+            None,
+            crate::courierust_tls::testdata::server_identity(),
+            vec![b"h3".to_vec()],
+            &ServerConfig::default(),
+            &[3; 32],
+        )
+        .unwrap();
+        server.handshake_complete = true;
+        let mut client = QuicTransport::client(
+            vec![2; 8],
+            server.transport.local_cid.clone(),
+            vec![1; 8],
+            None,
+        )
+        .unwrap();
+        client.peer = Some(socket.local_addr().unwrap());
+        let read = PacketKey::from_secret(0x1301, &[0x42; 32]).unwrap();
+        let write = PacketKey::from_secret(0x1301, &[0x43; 32]).unwrap();
+        server
+            .transport
+            .set_application_keys(read.clone(), write.clone());
+        client.set_application_keys(write, read);
+        let wire = build_request_wire(
+            Request::<Body>::new(Method::GET, "/"),
+            "localhost",
+            &mut QpackConnection::new(0, 0),
+            4096,
+            4096,
+        )
+        .unwrap();
+        // The request can precede SETTINGS on an independent QUIC stream.
+        server
+            .receive_stream(0, 0, wire.chunk(0, u64::MAX), true)
+            .unwrap();
+        server.receive_stream(2, 0, &[0, 4, 0], false).unwrap();
+        assert!(server.local_settings_received);
+        let queued = server.buffered_bytes();
+        let removed = server.pending_requests.pop_front().unwrap();
+        assert!(queued > 0);
+        assert_eq!(removed.buffered_len(), queued);
+        assert_eq!(server.buffered_bytes(), 0);
+        let response = || {
+            Ok(Response::<crate::Bytes>::with_status(StatusCode::OK)
+                .with_body(crate::Bytes::from(vec![1; 4096])))
+        };
+        server.queue_response(0, response());
+        server.transport.peer_stream_limits.insert(0, 45);
+        server.transport.flush_queued_streams(&socket).unwrap();
+        assert!(server.transport.queued_bytes >= 4096);
+        let received = server.transport.received_data;
+        client
+            .send_frames(
+                &peer,
+                APPLICATION,
+                &[
+                    QFrame::StopSending {
+                        stream_id: 0,
+                        app_error_code: H3_REQUEST_CANCELLED as u64,
+                    },
+                    QFrame::MaxStreamData {
+                        stream_id: 0,
+                        max: 1 << 30,
+                    },
+                    QFrame::Stream {
+                        stream_id: 0,
+                        offset: None,
+                        data: wire.chunk(0, u64::MAX).to_vec(),
+                        length: Some(wire.len() as u64),
+                        fin: true,
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        let mut buf = [0; 1500];
+        let (n, src) = socket.recv_from(&mut buf).unwrap();
+        server.on_datagram(&socket, src, &mut buf[..n]).unwrap();
+        server.queue_response(0, response());
+        assert!(server.pending_requests.is_empty());
+        assert!(server.transport.queued_streams.is_empty());
+        assert_eq!(server.transport.queued_bytes, 0);
+        assert_eq!(server.buffered_bytes(), 0);
+        assert_eq!(server.transport.received_data, received);
+        assert!(server.transport.peer_stream_limits.is_empty());
+        assert_eq!(server.pending_stream_signals.len(), 1);
+        assert_eq!(server.pending_stream_signals[0].reset_final_size, Some(45));
+    }
+
+    #[test]
+    fn goaway_rejects_waiters_and_only_streams_at_or_above_the_cutoff() {
+        let mut client = raw_client_connection(vec![1; 8], vec![2; 8], vec![3; 8]);
+        let stats = Stats::new();
+        client.transport.stats = Some(stats.clone());
+        client.transport.peer_max_streams_bidi = 2;
+        let mut control = vec![H3_CONTROL_STREAM as u8];
+        h3frame::Frame::Settings(Vec::new()).encode(&mut control);
+        client.receive_stream(3, 0, &control, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let [first, rejected, waiting] = std::array::from_fn(|_| {
+            let (tx, rx) = mpsc::channel();
+            client.queue_request(Request::<Body>::new(Method::GET, "/"), tx, deadline);
+            rx
+        });
+        client.admit_requests();
+        assert_eq!(client.uploads, [0, 4]);
+        let offset = control.len() as u64;
+        let goaway = h3frame::Frame::GoAway(4).to_bytes();
+        client.receive_stream(3, offset, &goaway, false).unwrap();
+        assert!(matches!(first.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(
+            rejected.try_recv().unwrap().unwrap_err().h3_stream_code(),
+            Some(H3_REQUEST_REJECTED)
+        );
+        assert_eq!(
+            waiting.try_recv().unwrap().unwrap_err().kind,
+            ErrorKind::Canceled
+        );
+        assert_eq!(client.uploads, [0]);
+        assert_eq!(stats.snapshot().h3_streams_active, 1);
+        client.transport.peer_max_streams_bidi = 3;
+        client.admit_requests();
+        assert_eq!(client.next_stream_index, 2);
+        client
+            .receive_stream(
+                3,
+                offset + goaway.len() as u64,
+                &h3frame::Frame::GoAway(0).to_bytes(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            first.try_recv().unwrap().unwrap_err().h3_stream_code(),
+            Some(H3_REQUEST_REJECTED)
+        );
+        assert!(client.is_idle());
+        assert_eq!(client.buffered_bytes(), 0);
+        assert_eq!(stats.snapshot().h3_streams_active, 0);
+    }
+
+    #[test]
+    fn server_yields_after_one_batch_and_tracks_the_stream_through_fin() {
+        let stats = Stats::new();
+        let mut tx =
+            QuicTransport::server(vec![1; 8], vec![2; 8], vec![3; 8], Some(stats.clone())).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.peer = Some(socket.local_addr().unwrap());
+        tx.set_application_keys(
+            PacketKey::from_secret(0x1301, &[0x42; 32]).unwrap(),
+            PacketKey::from_secret(0x1301, &[0x43; 32]).unwrap(),
+        );
+        tx.congestion_window = 1024 * 1024;
+        tx.observe_request(4).unwrap();
+        tx.requests.received(4);
+        let body = crate::Bytes::from(vec![1; message::MAX_CHUNK * MAX_DATAGRAMS_PER_POLL]);
+        tx.queue_stream_wire(4, MessageWire::new(vec![0, 0], body, None))
+            .unwrap();
+        tx.flush_queued_streams(&socket).unwrap();
+        assert_eq!(tx.spaces[APPLICATION].sent.len(), MAX_DATAGRAMS_PER_POLL);
+        assert_eq!(tx.queued_streams.len(), 1);
+        assert_eq!(stats.snapshot().h3_streams_active, 1);
+        tx.flush_queued_streams(&socket).unwrap();
+        assert!(tx.queued_streams.is_empty());
+        assert_eq!(tx.queued_bytes, 0);
+        assert_eq!(stats.snapshot().h3_streams_active, 0);
+        assert_eq!(stats.snapshot().h3_streams_total, 1);
+    }
+
+    #[test]
+    fn large_ack_is_sent_separately_when_a_data_packet_has_no_room() {
+        let mut tx = QuicTransport::client(vec![1; 8], vec![2; 8], vec![3; 8], None).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.peer = Some(socket.local_addr().unwrap());
+        tx.set_application_keys(
+            PacketKey::from_secret(0x1301, &[0x42; 32]).unwrap(),
+            PacketKey::from_secret(0x1301, &[0x43; 32]).unwrap(),
+        );
+        let space = &mut tx.spaces[APPLICATION];
+        space.received.extend((0..60).map(|i| i * 100));
+        space.largest_received = Some(5900);
+        space.ack_pending = true;
+        tx.send_stream_append(&socket, APPLICATION, 2, &[1; message::MAX_CHUNK])
+            .unwrap();
+        assert!(tx.spaces[APPLICATION].ack_pending);
+        assert_eq!(tx.spaces[APPLICATION].sent[&0].frames.len(), 1);
+        tx.flush_acks(&socket).unwrap();
+        assert!(!tx.spaces[APPLICATION].ack_pending);
+        assert_eq!(tx.spaces[APPLICATION].largest_sent, Some(1));
+    }
+
+    #[test]
+    fn blocked_credit_and_piggybacked_ack_are_committed_only_after_send() {
+        let mut conn = QuicTransport::server(vec![1; 8], vec![2; 8], vec![3; 8], None).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        conn.peer = Some(socket.local_addr().unwrap());
+        conn.set_application_keys(
+            PacketKey::from_secret(0x1301, &[0x42; 32]).unwrap(),
+            PacketKey::from_secret(0x1301, &[0x43; 32]).unwrap(),
+        );
+        conn.local_max_stream_data_bidi_remote = 128;
+        let initial = MAX_H3_STREAMS as u64;
+        conn.local_max_data = 128;
+        conn.receive_window = 128;
+        conn.observe_request(0).unwrap();
+        conn.retire_send_stream(0);
+        let id = (initial - 1) * 4;
+        conn.observe_request(id).unwrap();
+        conn.accept_stream_data(id, 0, 64).unwrap();
+        conn.accept_stream_data(id, 32, 64).unwrap();
+        conn.accept_stream_data(id, 0, 64).unwrap();
+        conn.spaces[APPLICATION].ack_pending = true;
+        conn.spaces[APPLICATION].largest_received = Some(3);
+        conn.spaces[APPLICATION].received.insert(3);
+        conn.congestion_window = 0;
+        conn.flush_receive_credit(&socket).unwrap();
+        assert!(conn.credit_pending);
+        assert_eq!(conn.unacknowledged_bytes(), 0);
+        assert_eq!(conn.spaces[APPLICATION].largest_sent, None);
+        assert_eq!(conn.spaces[APPLICATION].next_send, 0);
+        assert_eq!(
+            conn.send_stream_append(&socket, APPLICATION, 3, b"abc")
+                .unwrap_err()
+                .kind,
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(conn.sent_data, 0);
+        assert!(conn.sent_stream_data.is_empty());
+        assert!(conn.spaces[APPLICATION].ack_pending);
+        assert_eq!(conn.local_max_data, 128);
+        assert_eq!(conn.local_max_streams_bidi, initial);
+        assert!(conn.local_stream_limits.is_empty());
+        assert_eq!(conn.pending_stream_limits.get(&id), Some(&224));
+        conn.congestion_window = 12_000;
+        conn.flush_receive_credit(&socket).unwrap();
+        assert!(!conn.credit_pending);
+        assert!(!conn.spaces[APPLICATION].ack_pending);
+        assert_eq!(conn.local_max_data, 224);
+        assert_eq!(conn.local_max_streams_bidi, initial + 1);
+        assert_eq!(conn.local_stream_limits.get(&id), Some(&224));
+        assert!(conn.pending_stream_limits.is_empty());
+        conn.accept_stream_data(id, 96, 1).unwrap();
+        conn.flush_receive_credit(&socket).unwrap();
+        assert_eq!(conn.spaces[APPLICATION].sent.len(), 3);
+        assert!(conn.spaces[APPLICATION]
+            .sent
+            .values()
+            .all(|p| p.frames.len() == 1));
+        conn.accept_stream_data(id, 97, 63).unwrap();
+        conn.flush_receive_credit(&socket).unwrap();
+        assert_eq!(conn.local_max_data, 160 + 128);
+        conn.send_stream_append(&socket, APPLICATION, 3, b"abc")
+            .unwrap();
+        assert_eq!(conn.sent_data, 3);
+        assert_eq!(conn.sent_stream_data[&3], 3);
+    }
 
     /// RFC 9000 §10.3.3: a packet that fails to authenticate MUST NOT
     /// close the connection — it is dropped. Regression test for the
@@ -6396,10 +6489,10 @@ mod tests {
         conn.spaces[APPLICATION].largest_acked = Some(100);
         let now = Instant::now();
         let insert = |conn: &mut QuicTransport, pn: u64, age: Duration| {
-            conn.spaces[APPLICATION].sent.insert(
+            conn.spaces[APPLICATION].track(
                 pn,
                 SentPacket {
-                    frames: Vec::new(),
+                    frames: vec![QFrame::Ping],
                     pad_initial: false,
                     sent_at: now - age,
                     retransmits: 0,
@@ -6411,8 +6504,35 @@ mod tests {
         };
         insert(&mut conn, 96, reorder_window - Duration::from_micros(100));
         assert_eq!(conn.detect_lost_packets(APPLICATION, now), 0);
-        insert(&mut conn, 96, reorder_window + Duration::from_micros(100));
+        conn.spaces[APPLICATION].sent.get_mut(&96).unwrap().sent_at =
+            now - reorder_window - Duration::from_micros(100);
+        assert_eq!(conn.unacknowledged_bytes(), 1200);
         assert_eq!(conn.detect_lost_packets(APPLICATION, now), 1);
+        assert_eq!(conn.unacknowledged_bytes(), 0);
+        assert_eq!(conn.detect_lost_packets(APPLICATION, now), 0);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        conn.peer = Some(socket.local_addr().unwrap());
+        conn.spaces[APPLICATION].next_send = 101;
+        conn.set_application_keys(
+            PacketKey::from_secret(0x1301, &[0x42; 32]).unwrap(),
+            PacketKey::from_secret(0x1301, &[0x43; 32]).unwrap(),
+        );
+        conn.congestion_window = 0;
+        conn.retransmit(&socket).unwrap();
+        assert_eq!(conn.unacknowledged_bytes(), 0);
+        assert!(conn.spaces[APPLICATION].sent[&96].pending_resend);
+        conn.congestion_window = 12_000;
+        conn.retransmit(&socket).unwrap();
+        let space = &mut conn.spaces[APPLICATION];
+        assert_eq!(space.sent.len(), 1);
+        let (&pn, packet) = space.sent.first_key_value().unwrap();
+        assert!(pn >= 101);
+        assert_eq!(packet.retransmits, 1);
+        assert!(matches!(packet.frames.as_slice(), [QFrame::Ping]));
+        assert_eq!(space.bytes_in_flight, packet.size);
+        assert!(space.bytes_in_flight > 0);
+        acknowledge(space, pn, &[(0, 0)]).unwrap();
+        assert_eq!(conn.unacknowledged_bytes(), 0);
     }
 
     /// The same guarantee at the `on_datagram` level (client role): the
@@ -6457,9 +6577,11 @@ mod tests {
     /// already-acknowledged packet is legal and must be accepted.
     #[test]
     fn ack_of_unsent_packet_is_protocol_error() {
-        use std::collections::BTreeMap;
-        let mut sent: BTreeMap<u64, SentPacket> = BTreeMap::new();
-        sent.insert(
+        let mut space = PacketSpace {
+            largest_sent: Some(5),
+            ..Default::default()
+        };
+        space.track(
             5,
             SentPacket {
                 frames: Vec::new(),
@@ -6471,17 +6593,47 @@ mod tests {
                 pending_resend: false,
             },
         );
-        let err = acknowledge(&mut sent, Some(5), 99, &[(0, 0)])
-            .expect_err("unsent ACK must be an error");
+        let err = acknowledge(&mut space, 99, &[(0, 0)]).expect_err("unsent ACK must be an error");
         assert!(matches!(err.kind, ErrorKind::Protocol), "got {err:?}");
-        assert!(acknowledge(&mut sent, Some(5), 5, &[(0, 0)]).is_ok());
-        sent.remove(&5);
-        assert!(acknowledge(&mut sent, Some(5), 5, &[(0, 0)]).is_ok());
+        assert_eq!(acknowledge(&mut space, 5, &[(0, 0)]).unwrap().0, 64);
+        assert_eq!(acknowledge(&mut space, 5, &[(0, 0)]).unwrap().0, 0);
+        assert_eq!(space.bytes_in_flight, 0);
+    }
+
+    #[test]
+    fn disjoint_ack_ranges_preserve_unacknowledged_packets_and_credit() {
+        let mut space = PacketSpace {
+            largest_sent: Some(12),
+            ..Default::default()
+        };
+        for pn in 0..=12 {
+            space.track(
+                pn,
+                SentPacket {
+                    frames: vec![QFrame::Ping],
+                    pad_initial: false,
+                    sent_at: Instant::now(),
+                    retransmits: 0,
+                    ack_eliciting: true,
+                    size: 64,
+                    pending_resend: false,
+                },
+            );
+        }
+        let received = BTreeSet::from([0, 1, 4, 8, 9, 11, 12]);
+        let ranges = ack_ranges(&received, 12);
+        assert_eq!(ranges, [(0, 1), (0, 1), (2, 0), (1, 1)]);
+        assert_eq!(acknowledge(&mut space, 12, &ranges).unwrap().0, 7 * 64);
+        assert_eq!(
+            space.sent.keys().copied().collect::<Vec<_>>(),
+            [2, 3, 5, 6, 7, 10]
+        );
+        assert_eq!(space.bytes_in_flight, 6 * 64);
     }
 
     /// RFC 9114 §7.2.8: a graceful shutdown sends GOAWAY on the control
-    /// stream before CONNECTION_CLOSE, advertising the last request
-    /// stream id the peer's requests will be processed up to. The send
+    /// stream before CONNECTION_CLOSE. The client advertises the first
+    /// rejected push ID, zero because it does not accept pushes. The send
     /// must (a) be a no-op before the control stream exists, (b) append
     /// after SETTINGS instead of overwriting offset 0, and (c) be
     /// idempotent.
@@ -6501,13 +6653,11 @@ mod tests {
                 TransportParameters::default(),
                 vec![0x66; 8],
             ),
-            Vec::new(),
             "localhost".into(),
             H3Limits {
                 max_header_list: 16 * 1024,
                 max_body: 16 * 1024 * 1024,
             },
-            None,
         )
         .unwrap();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -6536,7 +6686,7 @@ mod tests {
             advanced >= 2,
             "GOAWAY advanced the control stream send offset, got {advanced}"
         );
-        // A second GOAWAY is idempotent (RFC 9114: at most one).
+        // Repeating the same shutdown request is idempotent.
         conn.send_goaway(&socket).unwrap();
         assert_eq!(
             conn.transport
@@ -6565,10 +6715,13 @@ mod tests {
     #[test]
     fn unknown_unidirectional_stream_type_is_ignored() {
         let mut stream = ReceiveStream {
-            id: 14,                                  // 4th client-initiated unidirectional stream (grease)
-            frame_buf: vec![0x21, 0x01, 0x02, 0x03], // grease type + padding
+            id: 14, // 4th client-initiated unidirectional stream (grease)
             ..Default::default()
         };
+        stream
+            .reassembly
+            .insert(0, &[0x21, 1, 2, 3], false, 128)
+            .unwrap();
         let mut control_received = false;
         let mut peer_goaway = None;
         let mut peer_max_header_list = 0usize;
@@ -6592,7 +6745,7 @@ mod tests {
             "unknown uni stream must be consumed, not rejected"
         );
         assert!(
-            stream.frame_buf.is_empty(),
+            stream.cursor == stream.reassembly.delivered.len(),
             "ignored stream data must be drained"
         );
         assert!(!control_received, "grease stream must not act as control");
@@ -6605,11 +6758,10 @@ mod tests {
     fn unknown_unidirectional_stream_type_tolerates_eof() {
         let mut stream = ReceiveStream {
             id: 14,
-            frame_buf: vec![0x21],
             completed: true,
             ..Default::default()
         };
-        stream.reassembly.final_size = Some(1);
+        stream.reassembly.insert(0, &[0x21], true, 128).unwrap();
         let mut control_received = false;
         let mut peer_goaway = None;
         let mut peer_max_header_list = 0usize;
@@ -6661,11 +6813,17 @@ mod tests {
         assert!(stream.insert(20, b"uv", false, 64).unwrap().is_empty());
         let payload = b"ijklmnopqrstuvwx";
         assert!(stream.insert(8, payload, false, 64).unwrap().is_empty());
+        let stored = stream.chunks[&8].as_ptr();
+        assert!(stream.insert(10, b"kl", false, 64).unwrap().is_empty());
+        assert_eq!(stream.chunks[&8].as_ptr(), stored);
+        assert_eq!(stream.buffered_len(), payload.len());
         // Fill the head (offsets 0..8) and read the whole stream in order.
         assert_eq!(
             stream.insert(0, b"abcdefgh", false, 64).unwrap(),
             b"abcdefghijklmnopqrstuvwx"
         );
+        assert_eq!(stream.out_of_order, 0);
+        assert_eq!(stream.buffered_len(), 24);
     }
 
     #[test]
@@ -6698,38 +6856,130 @@ mod tests {
             HeaderName::from_static("content-length"),
             HeaderValue::from_static("2"),
         );
-        validate_content_length(&headers, 2).unwrap();
-        assert!(validate_content_length(&headers, 1).is_err());
+        validate_content_length(&headers, Some(2)).unwrap();
+        validate_content_length(&headers, None).unwrap();
+        assert!(validate_content_length(&headers, Some(1)).is_err());
 
         headers.append(
             HeaderName::from_static("content-length"),
             HeaderValue::from_static("3"),
         );
-        assert!(validate_content_length(&headers, 2).is_err());
+        assert!(validate_content_length(&headers, Some(2)).is_err());
+        assert!(validate_content_length(&headers, None).is_err());
 
         headers.insert(
             HeaderName::from_static("content-length"),
             HeaderValue::from_static("not-a-number"),
         );
-        assert!(validate_content_length(&headers, 2).is_err());
+        assert!(validate_content_length(&headers, Some(2)).is_err());
+        assert!(validate_content_length(&headers, None).is_err());
     }
 
     /// RFC 9114 §4.1.2: a response that violates the message rules (here a
     /// status that forbids a body, carrying one) is a *stream* error.
     #[test]
     fn response_statuses_forbid_http3_body() {
-        let fields = vec![FieldLine {
-            name: ":status".into(),
-            value: b"204".to_vec(),
+        for status in ["200", "204", "205", "304"] {
+            let fields = vec![FieldLine {
+                name: ":status".into(),
+                value: status.as_bytes().to_vec(),
+                never_indexed: false,
+            }];
+            let error = response_from_fields(fields, b"body".to_vec(), None, status == "200")
+                .expect_err("unexpected response content");
+            assert_eq!(error.h3_stream_code(), Some(H3_MESSAGE_ERROR), "{status}");
+        }
+    }
+
+    #[test]
+    fn response_metadata_requires_one_leading_status_and_valid_framing() {
+        let field = |name: &str, value: &str| FieldLine {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
             never_indexed: false,
-        }];
-        let error = response_from_fields(fields, b"body".to_vec(), None)
-            .expect_err("a 204 with a body is malformed");
-        assert_eq!(
-            error.h3_stream_code(),
-            Some(H3_MESSAGE_ERROR),
-            "got {error:?}"
-        );
+        };
+        for fields in [
+            vec![],
+            vec![field("x-hint", "1"), field(":status", "103")],
+            vec![field(":status", "200"), field(":status", "103")],
+            vec![field(":status", "200"), field(":path", "/")],
+            vec![field(":status", "099")],
+            vec![field(":status", "600")],
+            vec![field(":status", "2a0")],
+            vec![field(":status", "2000")],
+            vec![field(":status", "204"), field("content-length", "0")],
+        ] {
+            let error = response_from_fields(fields, Vec::new(), None, false).unwrap_err();
+            assert_eq!(error.h3_stream_code(), Some(H3_MESSAGE_ERROR));
+        }
+        for code in ["200", "204", "304"] {
+            let error = response_from_fields(
+                vec![field(":status", code)],
+                Vec::new(),
+                Some(HeaderMap::new()),
+                code == "200",
+            )
+            .unwrap_err();
+            assert_eq!(error.h3_stream_code(), Some(H3_MESSAGE_ERROR));
+        }
+    }
+
+    #[test]
+    fn interim_fields_are_validated_even_when_qpack_delays_them() {
+        for delayed in [false, true] {
+            for (status, extra, valid) in [
+                ("103", "link", true),
+                ("103", ":status", false),
+                ("103", "connection", false),
+                ("103", "content-length", false),
+                ("101", "link", false),
+            ] {
+                let mut client = raw_client_connection(vec![1; 8], vec![2; 8], vec![3; 8]);
+                let (tx, rx) = mpsc::channel();
+                client.control_received = true;
+                client.queue_request(
+                    Request::<Body>::new(Method::GET, "/"),
+                    tx,
+                    Instant::now() + Duration::from_secs(5),
+                );
+                client.admit_requests();
+                let mut encoder = QpackConnection::new(4096, 100);
+                if delayed {
+                    encoder.set_peer_settings(4096, 100);
+                }
+                let interim = encoder
+                    .encode_fields(
+                        [
+                            (":status", status.as_bytes()),
+                            (extra, b"200"),
+                            ("x-hint", b"not-final"),
+                        ],
+                        4096,
+                    )
+                    .unwrap();
+                let final_head = encoder
+                    .encode_fields([(":status", b"200".as_slice())], 4096)
+                    .unwrap();
+                let mut wire = h3frame::Frame::Headers(interim).to_bytes();
+                h3frame::Frame::Headers(final_head).encode(&mut wire);
+                client.receive_stream(0, 0, &wire, true).unwrap();
+                if delayed {
+                    assert!(client.streams[&0].blocked);
+                    let mut instructions = vec![H3_QPACK_ENCODER_STREAM as u8];
+                    instructions.extend(encoder.take_encoder_out());
+                    client.receive_stream(7, 0, &instructions, false).unwrap();
+                }
+                let result = rx.try_recv().unwrap();
+                if valid {
+                    let response = result.unwrap();
+                    assert_eq!(response.status, StatusCode::OK);
+                    assert!(response.headers.is_empty());
+                } else {
+                    assert_eq!(result.unwrap_err().h3_stream_code(), Some(H3_MESSAGE_ERROR));
+                }
+                assert!(client.active.is_empty());
+            }
+        }
     }
 
     /// A pooled HTTP/3 client for loopback tests. Requests go through the
@@ -6763,15 +7013,18 @@ mod tests {
     /// test can steal the port between probing and binding (the socket
     /// is held open the whole time).
     fn spawn_h3_server(
-        tls: &TlsSettings,
         handler: Arc<dyn Handler>,
         config: ServerConfig,
     ) -> (SocketAddr, Http3Handle) {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
-        let handle =
-            crate::courierust_h3::runtime::spawn_server_with_socket(socket, tls, handler, config)
-                .unwrap();
+        let handle = crate::courierust_h3::runtime::spawn_server_with_socket(
+            socket,
+            handler,
+            config,
+            ServerStop::new(),
+        )
+        .unwrap();
         (addr, handle)
     }
 
@@ -6788,11 +7041,11 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 1024 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
 
         let client = h3_client(1024 * 1024, Duration::from_secs(5));
         let response = client
@@ -6801,6 +7054,70 @@ mod tests {
         assert_eq!(response.version, Version::HTTP_3);
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.body.as_bytes(), Some(&b"quic-ok"[..]));
+    }
+
+    #[test]
+    fn saturated_handlers_resume_and_idle_connections_expire_without_new_packets() {
+        let tls = TlsSettings {
+            identity: crate::courierust_tls::testdata::server_identity(),
+            alpn: vec![b"h3".to_vec()],
+            ..Default::default()
+        };
+        let stats = Stats::new();
+        let config = ServerConfig {
+            http3: true,
+            tls: Some(tls),
+            threads: 1,
+            stats: Some(stats.clone()),
+            idle_timeout: Some(Duration::from_millis(800)),
+            ..Default::default()
+        };
+        // Hold the only worker until all streams have reached the server.
+        // The pool must fill four connections and the reactor must retain
+        // the other ten requests beyond its two outstanding handler slots.
+        let progress = stats.clone();
+        let handler = Arc::new(move |request: Request<Body>| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while progress.snapshot().h3_streams_total < 12 {
+                assert!(
+                    Instant::now() < deadline,
+                    "requests did not reach the reactor"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            Response::<Body>::with_status(StatusCode::OK)
+                .with_body(Body::from(request.uri.as_str().to_owned()))
+        });
+        let (addr, _server) = spawn_h3_server(handler, config);
+        let client = h3_client(1 << 20, Duration::from_secs(5));
+        let barrier = std::sync::Barrier::new(12);
+        thread::scope(|scope| {
+            for index in 0..12 {
+                let client = &client;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let url = format!("https://localhost:{}/{index}", addr.port());
+                    assert_eq!(
+                        client.get(&url).unwrap().text().unwrap(),
+                        format!("/{index}")
+                    );
+                });
+            }
+        });
+        let seen = stats.snapshot();
+        assert_eq!(seen.h3_connections, 4);
+        assert_eq!(seen.h3_streams_active_peak, 12);
+        assert_eq!(seen.h3_streams_total, 12);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stats.snapshot().h3_connections_active != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "server did not reap idle QUIC connections"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(stats.snapshot().connections_active, 0);
     }
 
     #[test]
@@ -6817,11 +7134,11 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 1024 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
 
         let client = h3_client(1024 * 1024, Duration::from_secs(5));
         for i in 0..50 {
@@ -6854,13 +7171,11 @@ mod tests {
                 TransportParameters::default(),
                 vec![0x66; 8],
             ),
-            Vec::new(),
             "localhost".into(),
             H3Limits {
                 max_header_list: 16 * 1024,
                 max_body: 16 * 1024 * 1024,
             },
-            None,
         )
         .unwrap()
     }
@@ -6933,19 +7248,18 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 1024 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
 
         let options = ClientRequestOptions {
-            roots: crate::courierust_tls::testdata::root_store(),
+            roots: &crate::courierust_tls::testdata::root_store(),
             verify: true,
             now: crate::courierust_tls::testdata::NOW,
             max_header_list: 16 * 1024,
             max_body: 1024 * 1024,
-            timeout: Some(Duration::from_secs(8)),
             stats: None,
         };
         let (socket1, mut conn) = build_client_connection(
@@ -7010,11 +7324,11 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 128 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
         let client = h3_client(128 * 1024, Duration::from_secs(10));
         let response = client
             .get(&format!("https://localhost:{}/large", addr.port()))
@@ -7043,11 +7357,11 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 128 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
         let client = h3_client(128 * 1024, Duration::from_secs(15));
         let body = vec![b'p'; expected_len];
         let request = Request::<Body>::new(Method::POST, "/upload").with_body(Body::from(body));
@@ -7082,11 +7396,11 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 1024 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
 
         let client = h3_client(1024 * 1024, Duration::from_secs(5));
         let url = format!("https://localhost:{}/bench", addr.port());
@@ -7139,11 +7453,11 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 1024 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
 
         let client = h3_client(1024 * 1024, Duration::from_secs(5));
         let response = client
@@ -7207,15 +7521,14 @@ mod tests {
         conn.active.insert(
             0,
             ActiveRequest {
-                wire: vec![0u8; 64],
+                wire: MessageWire::new(vec![0u8; 62], crate::Bytes::new(), None),
                 offset: 0,
                 reply,
-                response: None,
+                is_head: false,
                 deadline: Instant::now() + Duration::from_secs(5),
                 created: Instant::now(),
                 sent_at: None,
                 headers_at: None,
-                credit_blocked: false,
             },
         );
 
@@ -7253,13 +7566,14 @@ mod tests {
             !conn.active.contains_key(&0),
             "the aborted stream must be released"
         );
+        assert_eq!(conn.buffered_bytes(), 0);
         assert_eq!(conn.pending_stream_signals.len(), 1);
         let signal = &conn.pending_stream_signals[0];
         assert_eq!(signal.stream_id, 0);
         assert_eq!(signal.code, H3_MESSAGE_ERROR);
-        // The request FIN was never sent (offset 0 of 64 wire bytes), so the
-        // abort also resets the send direction at the committed size.
-        assert_eq!(signal.reset_final_size, Some(64));
+        // None of the 64 buffered bytes reached the wire.
+        assert_eq!(signal.reset_final_size, Some(0));
+        assert!(signal.stop_sending);
         assert!(
             conn.waiting.is_empty(),
             "unrelated work must be unaffected by the abort"
@@ -7309,19 +7623,18 @@ mod tests {
         });
         let config = ServerConfig {
             http3: true,
-            tls: Some(tls.clone()),
+            tls: Some(tls),
             max_body: 1024 * 1024,
             ..ServerConfig::default()
         };
-        let (addr, _server) = spawn_h3_server(&tls, handler, config);
+        let (addr, _server) = spawn_h3_server(handler, config);
 
         let options = ClientRequestOptions {
-            roots: crate::courierust_tls::testdata::root_store(),
+            roots: &crate::courierust_tls::testdata::root_store(),
             verify: true,
             now: crate::courierust_tls::testdata::NOW,
             max_header_list: 16 * 1024,
             max_body: 1024 * 1024,
-            timeout: Some(Duration::from_secs(8)),
             stats: None,
         };
         let (socket, mut conn) = build_client_connection(
@@ -7367,7 +7680,7 @@ mod tests {
         let mut wire = h3frame::Frame::Headers(block).to_bytes();
         wire.extend_from_slice(&h3frame::Frame::Data(b"hi".to_vec()).to_bytes());
         conn.transport
-            .send_stream(&socket, APPLICATION, stream_id, &wire, true)
+            .send_stream_chunk(&socket, APPLICATION, stream_id, 0, &wire, true)
             .unwrap();
         drain_for(&socket, &mut conn, Duration::from_millis(250));
 

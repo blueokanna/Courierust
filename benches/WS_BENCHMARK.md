@@ -27,7 +27,7 @@ of being noticed later.
 ## Methodology
 
 - **Codec layer** (no sockets): each sample runs `iters` operations and reports the median of 15 samples. Batching matters: `Instant::now()` on Windows has ~100 ns granularity, so timing a single 64-byte frame would measure the clock.
-- **Echo layer**: N request/response round trips on loopback TCP with `TCP_NODELAY`, warmup discarded, best of 3 runs. Both peers in one process, both servers listening at the same time, rows interleaved so a thermal or load drift hits all implementations equally.
+- **Echo layer** measures N request/response round trips on loopback TCP with `TCP_NODELAY`. The current harness discards warmup and reports the median of three runs per implementation. It measures each implementation's three runs consecutively. The separate phase split selects the run with the lowest combined send and receive time.
 - **Push layer**: one direction only (server pushes, client reads). A round trip mixes four phases; a one-way measurement tells you which half is slow.
 - **Fairness fixes that were applied after the first run** (they changed the picture, so they are worth naming): the tungstenite encode rows build the `Frame` once and clone it inside the loop (`Frame` holds a `Bytes`, so the clone is a refcount bump) instead of copying the payload per iteration; both implementations get a reused output buffer; our rows never include an allocation the benchmark itself added.
 - **Control experiments** are part of the result: a raw-TCP echo with the same write pattern (a small header write followed by the payload write) establishes the floor that any WebSocket implementation can reach on this machine, and the "no framing" row is what makes the remaining gap attributable.

@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn wake_interrupts_the_poll_promptly() {
-        use crate::courierust_server::event::{drain_wake, wake_nudge, wakeup_pair};
+        use crate::courierust_net::wake::{drain_wake, wake_nudge, wakeup_pair};
         let (reader, writer) = wakeup_pair().unwrap();
         let mut p = Poller::new();
         let wfd = fd_of(&reader);
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn wake_interrupts_already_blocked_wait() {
-        use crate::courierust_server::event::{drain_wake, wake_nudge, wakeup_pair};
+        use crate::courierust_net::wake::{drain_wake, wake_nudge, wakeup_pair};
         use std::sync::mpsc::sync_channel;
         use std::time::Duration;
 

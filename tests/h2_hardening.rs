@@ -447,6 +447,81 @@ fn h2_rejects_websocket_upgrade_header_over_h2() {
 // Client-side strict response validation
 // ---------------------------------------------------------------------
 
+/// Check credit on the wire after four END_STREAMs. A PING round trip
+/// synchronizes both sides without an assumption about socket timing.
+#[test]
+fn completed_responses_return_only_consumed_or_discarded_connection_credit() {
+    const WAIT: Duration = Duration::from_secs(5);
+    const CHUNK: usize = 16 * 1024;
+    const WINDOW: u32 = 256 * 1024;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let (ready, observed) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        let mut peer = RawH2Peer { stream };
+        assert!(peer.read_preface());
+        let (0x4, 0, 0, settings) = peer.read_frame().unwrap() else {
+            panic!("expected client SETTINGS");
+        };
+        assert!(settings
+            .chunks_exact(6)
+            .any(|s| s[..2] == [0, 4] && s[2..] == WINDOW.to_be_bytes()));
+        let expect_credit = |peer: &mut RawH2Peer, increment: u32| {
+            assert_eq!(
+                peer.read_frame().unwrap(),
+                (0x8, 0, 0, increment.to_be_bytes().to_vec())
+            );
+        };
+        expect_credit(&mut peer, 4 * WINDOW - 65_535);
+        peer.send_frame(0x4, 0, 0, &[]);
+        peer.send_frame(0x4, 1, 0, &[]);
+        for sid in [1, 3, 5, 7] {
+            loop {
+                match peer.read_frame().unwrap() {
+                    (0x4, 1, 0, _) | (0x10, _, 0, _) => continue,
+                    (0x1, _, id, _) if id == sid => break,
+                    frame => panic!("unexpected frame before request {sid}: {frame:?}"),
+                }
+            }
+            peer.send_frame(0x1, 4, sid, &[0x88]); // END_HEADERS, :status 200
+            for index in 0..16 {
+                peer.send_frame(0, u8::from(index == 15), sid, &[sid as u8; CHUNK]);
+            }
+        }
+        peer.send_frame(0x6, 0, 0, b"all-data");
+        assert_eq!(
+            peer.read_frame().unwrap(),
+            (0x6, 1, 0, b"all-data".to_vec())
+        );
+        ready.send(()).unwrap();
+        expect_credit(&mut peer, CHUNK as u32);
+        ready.send(()).unwrap();
+        expect_credit(&mut peer, WINDOW - CHUNK as u32);
+    });
+    let client = Client::with_config(ClientConfig {
+        http2: true,
+        max_connections_per_host: 1,
+        h2_ping_interval: None,
+        read_timeout: Some(WAIT),
+        ..Default::default()
+    });
+    let mut bodies: Vec<_> = (0..4).map(|_| client.get(&url).unwrap().body).collect();
+    observed.recv_timeout(WAIT).unwrap();
+    let last = bodies.pop().unwrap().into_stream().unwrap();
+    assert_eq!(&*last.recv_timeout(WAIT).unwrap().unwrap(), &[7; CHUNK]);
+    observed.recv_timeout(WAIT).unwrap();
+    drop(last);
+    server.join().unwrap();
+    for (body, byte) in bodies.into_iter().zip([1, 3, 5]) {
+        let bytes = body.collect().unwrap();
+        assert_eq!(bytes.len(), WINDOW as usize);
+        assert!(bytes.iter().all(|&b| b == byte));
+    }
+}
+
 #[test]
 fn h2_client_rejects_pseudo_after_regular_response() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

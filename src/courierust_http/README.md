@@ -1,29 +1,27 @@
 # courierust_http
 
-The HTTP message model: request, response, headers, URI, status, version, body.
+This module defines the HTTP message types shared by the HTTP/1, HTTP/2 and HTTP/3 codecs, the client, the server and gRPC. It builds with `no_std + alloc`.
 
-This is the **vocabulary** of the whole stack. Every layer above — h1, h2, h3, gRPC, client, server — speaks in terms of the types defined here. If you're going to read one module first, read this one.
+## Messages and request targets
 
-## Why it exists
+- `Request<B>` and `Response<B>` accept a body type. The default `courierust_http::Body` holds `Empty` or `Bytes`. With `std`, `courierust_body::Body` also supports channels and streams.
+- `Method`, `StatusCode` and `Version` represent the method, status and protocol version. `PathAndQuery` stores the request target. `uri::Url` parses an absolute URL into its scheme, host, port and target.
+- `form` encodes and decodes `application/x-www-form-urlencoded` data for query strings and form bodies. Use `decode_bytes` for values that may contain non-UTF-8 data.
 
-Every protocol layer needs a shared model of "what an HTTP message is". The obvious move is to depend on the `http` crate. The problem: I wanted the core to compile on `no_std` with **zero dependencies**, and `http` is not `no_std`-clean in the way I needed. So I wrote the model by hand. It's not hard — it's just that somebody has to do it.
+## Header storage and validation
 
-## What's inside
+`HeaderName::from_bytes` validates an RFC 9110 token and normalizes ASCII letters to lowercase. `from_hpack_bytes` requires lowercase input and permits a leading colon for pseudo-headers. Use `from_static` for a known valid regular field name. It borrows lowercase static text directly. Short parsed names fit inline, up to 22 bytes on 64-bit targets and 10 bytes on 32-bit targets. Longer names share storage across clones.
 
-- `Request` / `Response` — the message containers.
-- `HeaderMap` / `HeaderName` / `HeaderValue` — names validated as RFC 9110 tokens, values byte-checked. No silent lowercasing surprises; h2 pseudo-headers (`:method`, etc.) are first-class.
-- `Uri` / `PathAndQuery` / `Url` — absolute-form and origin-form targets, plus the client-side absolute URL type with authority/scheme splitting.
-- `Method`, `StatusCode`, `Version` — the enums you expect, with the ones you forget (like `CONNECT`).
-- `Body` — `Empty` / `Bytes` at this layer. The channel-backed streaming variant lives in `courierust_body` (std layer), so the core stays allocation-light and `no_std`.
-- `form` — the `application/x-www-form-urlencoded` byte serializer and its parser (`encode`, `serialize`, `decode`, `decode_bytes`, `parse`). Query strings and form bodies need the same escaping, and the client builder uses this rather than growing its own.
-- `header::is_valid_field_value` — the character class an RFC 9110 §5.5 field value may contain. h1 rejects a value carrying CR, LF or NUL when it writes the message; h2 and h3 use this same check, because there it is a *malformed message* (RFC 9113 §8.2.1, RFC 9114 §10.3) that a conforming peer resets rather than a framing accident.
+`HeaderValue::from_bytes` validates the field value and preserves its bytes. `header::is_valid_field_value` accepts horizontal tabs, spaces, visible ASCII and bytes from `0x80` through `0xff`. It rejects CR, LF, NUL, DEL and other control characters. `HeaderValue::from_static` assumes valid input. Use `as_bytes()` for opaque values and `to_str()` when UTF-8 is required.
 
-## The design calls
+`HeaderMap` stores ordered name-value pairs. Name lookup is case-insensitive and linear in the field count. Cloning a nonempty map allocates a new list of pairs. Values and long names retain their shared storage.
 
-- **One source of truth.** Nobody re-implements "what a header name is" anywhere else in the stack. If the validation is wrong, it's wrong in exactly one place.
-- **`no_std` first.** This module has no idea what a socket is. That's deliberate — it's what lets the same model run in a kernel module and on a server.
-- **Strict where it matters.** Header names are tokens, not "whatever bytes you typed". Being lenient here is how smuggling bugs start.
-
-## Scope
-
-It's a model, not a codec. Wire parsing/serialization lives in `courierust_h1` / `courierust_h2` / `courierust_h3`. This module just holds the state that moves through them.
+| Operation | Behavior |
+|---|---|
+| `append` | Adds one field and preserves duplicates. |
+| `insert` | Replaces all occurrences with one field at the end. Returns the last replaced value. |
+| `insert_pseudo` | Places a pseudo-header before the first regular field. |
+| `get` / `get_all` | Returns the first value or an iterator over all matching values in order. |
+| `remove` | Removes all occurrences and returns the first removed value. |
+| `iter` / `as_vec` | Borrows the ordered fields without copying them. |
+| `into_vec` | Transfers ownership of the backing vector. |

@@ -19,9 +19,8 @@ use crate::courierust_net::stats::{ActiveH2Streams, Counting, Stats};
 use crate::courierust_net::ConnStream;
 use crate::courierust_server::{Handler, ServerConfig};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
-use std::sync::Arc;
 
 /// A response body waiting for flow-control room.
 struct Deferred {
@@ -122,15 +121,9 @@ fn serve_inner(
     upgrade_is_head: bool,
     stats: Option<&Stats>,
 ) -> Result<()> {
-    // Transport call counters: real ones when stats are attached, inert
-    // dummies otherwise, so the connection type is uniform.
-    let (reads, writes) = match stats {
-        Some(s) => (s.h2_read_syscalls.clone(), s.h2_write_syscalls.clone()),
-        None => (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))),
-    };
     let mut conn = Connection::new(
-        Counting::new(stream, reads.clone(), writes.clone()),
-        Counting::new(stream, reads, writes),
+        Counting::h2(stream, stats),
+        Counting::h2(stream, stats),
         server_config(config),
     );
     if let Some(resp) = upgrade_resp {

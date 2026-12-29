@@ -1,7 +1,7 @@
 //! QPACK: field-line compression for HTTP/3 (RFC 9204).
 //!
-//! Implements the complete QPACK **codec**, verified against the RFC's
-//! own worked examples (Appendix B):
+//! The codec covers the following representations and includes the
+//! worked examples in Appendix B in its tests.
 //!
 //! * the 99-entry static table (RFC 9204 Appendix A, **0-indexed**),
 //! * prefix integers (§4.1.1) and N-bit-prefix string literals with
@@ -18,16 +18,11 @@
 //!   decoder-stream instructions (§4.4: section ack, stream
 //!   cancellation, insert-count increment).
 //!
-//! **Scope boundary:** this is the compression layer. The built-in HTTP/3
-//! runtime wires the encoder/decoder stream roles but deliberately advertises
-//! zero dynamic-table capacity, so blocked field sections and dynamic-table
-//! instructions are rejected rather than retained without accounting. Full
-//! dynamic-table eviction coordination, blocked-stream wakeups, and section
-//! acknowledgements remain outside that bounded runtime mode. The primitives
-//! here are individually complete and RFC-example-tested.
+//! [`super::QpackConnection`] coordinates the encoder and decoder streams,
+//! negotiated settings, acknowledgements and blocked field sections.
 
 use crate::courierust_error::{Error, Result};
-use crate::courierust_hpack::huffman::HuffmanDecoder;
+use crate::courierust_hpack::huffman::{self, HuffmanDecoder};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -199,18 +194,17 @@ pub fn decode_integer(buf: &[u8], prefix_bits: u32, pos: &mut usize) -> Result<u
     loop {
         let byte = *buf.get(*pos).ok_or_else(Error::eof)?;
         *pos += 1;
-        let part = ((byte & 0x7f) as u64)
-            .checked_shl(shift)
-            .ok_or_else(|| Error::overflow("QPACK integer too large"))?;
+        let digit = (byte & 0x7f) as u64;
+        if shift >= u64::BITS || digit > (u64::MAX >> shift) {
+            return Err(Error::overflow("QPACK integer too large"));
+        }
         value = value
-            .checked_add(part)
+            .checked_add(digit << shift)
             .ok_or_else(|| Error::overflow("QPACK integer overflow"))?;
         if byte & 0x80 == 0 {
             return Ok(value);
         }
-        shift = shift
-            .checked_add(7)
-            .ok_or_else(|| Error::overflow("QPACK integer too large"))?;
+        shift += 7;
     }
 }
 
@@ -221,27 +215,19 @@ pub fn decode_integer(buf: &[u8], prefix_bits: u32, pos: &mut usize) -> Result<u
 /// prefix. Huffman is used when it shortens the output.
 pub fn encode_string(value: &[u8], prefix_bits: u8, first_byte: u8, out: &mut Vec<u8>) {
     debug_assert!((2..=8).contains(&prefix_bits));
-    let mut huffman = Vec::new();
-    crate::courierust_hpack::huffman::encode(value, &mut huffman);
-    let use_huffman = huffman.len() < value.len();
-    let (payload, hbit) = if use_huffman {
-        (&huffman[..], 1u8 << (prefix_bits - 1))
+    let bits = u32::from(prefix_bits - 1);
+    if let Some(len) = huffman::shorter_len(value) {
+        encode_integer(len as u64, bits, first_byte | (1 << bits), out);
+        out.reserve(len);
+        huffman::encode(value, out);
     } else {
-        (value, 0u8)
-    };
-    encode_integer(
-        payload.len() as u64,
-        (prefix_bits - 1) as u32,
-        first_byte | hbit,
-        out,
-    );
-    out.extend_from_slice(payload);
+        encode_integer(value.len() as u64, bits, first_byte, out);
+        out.extend_from_slice(value);
+    }
 }
 
 /// Decode an N-bit-prefix string literal. Returns the raw bytes
-/// (Huffman-decoded when the flag was set). `huff` is the connection's
-/// reused decoder — building the four-level Huffman tables per string is
-/// measurable overhead on the H3 hot path.
+/// (Huffman-decoded when the flag was set).
 pub fn decode_string(
     buf: &[u8],
     prefix_bits: u8,
@@ -265,8 +251,8 @@ pub fn decode_string(
         // RFC 7541 Huffman expands by at most ~1.6×, so 2× bounds any
         // valid decode; the downstream max-header-list check re-bounds
         // the whole field section.
-        let mut out = Vec::new();
-        huff.decode(raw, &mut out, raw.len().saturating_mul(2).max(1024))
+        let mut out = Vec::with_capacity(raw.len());
+        huff.decode(raw, &mut out, raw.len().saturating_mul(2))
             .map_err(|_| Error::protocol("QPACK Huffman decode failed"))?;
         Ok(out)
     } else {
@@ -367,20 +353,25 @@ impl DynamicTable {
     /// decoder that answered the peer's mistake by wiping its own table
     /// would only add a second desynchronisation on top of the first.
     pub fn insert(&mut self, name: &str, value: &str) -> bool {
-        let entry_size = Self::entry_size(name, value);
-        if entry_size > self.capacity {
+        if Self::entry_size(name, value) > self.capacity {
             return false;
         }
-        while self.size.saturating_add(entry_size) > self.capacity {
-            self.evict_one();
-        }
-        self.entries.push_back(DynEntry {
+        self.insert_owned(DynEntry {
             name: name.into(),
             value: value.into(),
         });
+        true
+    }
+
+    fn insert_owned(&mut self, entry: DynEntry) {
+        let entry_size = Self::entry_size(&entry.name, &entry.value);
+        debug_assert!(entry_size <= self.capacity);
+        while self.size.saturating_add(entry_size) > self.capacity {
+            self.evict_one();
+        }
+        self.entries.push_back(entry);
         self.size = self.size.saturating_add(entry_size);
         self.insert_count = self.insert_count.wrapping_add(1);
-        true
     }
 
     /// Get an entry by absolute index (0 = oldest).
@@ -462,6 +453,9 @@ pub fn decode_field_section_prefix(
     let required = if enc == 0 {
         0
     } else {
+        if max_table_capacity < 32 || enc > full_range {
+            return Err(Error::protocol("QPACK Required Insert Count out of range"));
+        }
         let max_value = total_inserts
             .checked_add(max_entries)
             .ok_or_else(|| Error::overflow("QPACK insert count overflow"))?;
@@ -485,7 +479,8 @@ pub fn decode_field_section_prefix(
     };
     let base = if sign {
         required
-            .checked_sub(delta + 1)
+            .checked_sub(delta)
+            .and_then(|n| n.checked_sub(1))
             .ok_or_else(|| Error::protocol("QPACK negative base"))?
     } else {
         required
@@ -520,14 +515,14 @@ pub fn encode_field_line(
     base: u64,
     out: &mut Vec<u8>,
 ) {
-    let value_str = core::str::from_utf8(value).unwrap_or("");
+    let value_str = core::str::from_utf8(value).ok();
     // Exact static match → indexed, T=1.
-    if let Some(index) = static_index(name, value_str) {
+    if let Some(index) = value_str.and_then(|v| static_index(name, v)) {
         encode_integer(index, 6, 0xc0, out);
         return;
     }
     // Exact dynamic match.
-    if let Some(abs) = dyn_table.find(name, value_str) {
+    if let Some(abs) = value_str.and_then(|v| dyn_table.find(name, v)) {
         if abs < base {
             let rel = base - 1 - abs;
             encode_integer(rel, 6, 0x80, out);
@@ -573,6 +568,27 @@ pub fn decode_field_line(
     base: u64,
     huff: &HuffmanDecoder,
 ) -> Result<FieldLine> {
+    decode_referenced_field(buf, pos, dyn_table, base, huff, &mut 0)
+}
+
+/// Accumulate the Required Insert Count for all dynamic references,
+/// including literals that reference only the name (RFC 9204 §4.5.1).
+pub(super) fn decode_referenced_field(
+    buf: &[u8],
+    pos: &mut usize,
+    dyn_table: &DynamicTable,
+    base: u64,
+    huff: &HuffmanDecoder,
+    referenced: &mut u64,
+) -> Result<FieldLine> {
+    let mut dynamic = |abs: u64| {
+        let entry = dyn_table
+            .get(abs)
+            .ok_or_else(|| Error::protocol("QPACK dynamic table entry missing"))?;
+        // get only succeeds for abs < insert_count.
+        *referenced = (*referenced).max(abs + 1);
+        Ok::<_, Error>(entry)
+    };
     let first = *buf.get(*pos).ok_or_else(Error::eof)?;
     if first & 0x80 != 0 {
         // Indexed Field Line: `1` + T + 6-bit.
@@ -581,7 +597,7 @@ pub fn decode_field_line(
         if static_ref {
             let (name, value) = static_entry(index)?;
             Ok(FieldLine {
-                name,
+                name: name.to_string(),
                 value: value.as_bytes().to_vec(),
                 never_indexed: false,
             })
@@ -590,9 +606,7 @@ pub fn decode_field_line(
                 return Err(Error::protocol("QPACK dynamic relative index out of range"));
             }
             let abs = base - 1 - index;
-            let entry = dyn_table
-                .get(abs)
-                .ok_or_else(|| Error::protocol("QPACK dynamic table entry missing"))?;
+            let entry = dynamic(abs)?;
             Ok(FieldLine {
                 name: entry.name.clone(),
                 value: entry.value.as_bytes().to_vec(),
@@ -606,14 +620,7 @@ pub fn decode_field_line(
         let static_ref = first & 0x10 != 0;
         let index = decode_integer(buf, 4, pos)?;
         let name = if static_ref {
-            STATIC_TABLE
-                .get(
-                    usize::try_from(index)
-                        .map_err(|_| Error::overflow("QPACK static index does not fit usize"))?,
-                )
-                .ok_or_else(|| Error::protocol("QPACK static name index out of range"))?
-                .0
-                .to_string()
+            static_entry(index)?.0.to_string()
         } else {
             if index >= base {
                 return Err(Error::protocol(
@@ -621,11 +628,7 @@ pub fn decode_field_line(
                 ));
             }
             let abs = base - 1 - index;
-            dyn_table
-                .get(abs)
-                .ok_or_else(|| Error::protocol("QPACK dynamic table entry missing"))?
-                .name
-                .clone()
+            dynamic(abs)?.name.clone()
         };
         let value = decode_string(buf, 8, pos, huff)?;
         Ok(FieldLine {
@@ -651,9 +654,7 @@ pub fn decode_field_line(
         let abs = base
             .checked_add(pbi)
             .ok_or_else(|| Error::overflow("QPACK post-base index overflow"))?;
-        let entry = dyn_table
-            .get(abs)
-            .ok_or_else(|| Error::protocol("QPACK post-base index out of range"))?;
+        let entry = dynamic(abs)?;
         Ok(FieldLine {
             name: entry.name.clone(),
             value: entry.value.as_bytes().to_vec(),
@@ -662,16 +663,12 @@ pub fn decode_field_line(
     } else {
         // Literal Field Line with Post-Base Name Reference: `0000` + N +
         // 3-bit.
-        let never_indexed = first & 0x10 != 0;
+        let never_indexed = first & 0x08 != 0;
         let pbi = decode_integer(buf, 3, pos)?;
         let abs = base
             .checked_add(pbi)
             .ok_or_else(|| Error::overflow("QPACK post-base index overflow"))?;
-        let name = dyn_table
-            .get(abs)
-            .ok_or_else(|| Error::protocol("QPACK post-base name index out of range"))?
-            .name
-            .clone();
+        let name = dynamic(abs)?.name.clone();
         let value = decode_string(buf, 8, pos, huff)?;
         Ok(FieldLine {
             name,
@@ -682,14 +679,14 @@ pub fn decode_field_line(
 }
 
 /// Fetch a static table entry by 0-based index.
-fn static_entry(index: u64) -> Result<(String, String)> {
-    let (name, value) = STATIC_TABLE
+fn static_entry(index: u64) -> Result<(&'static str, &'static str)> {
+    STATIC_TABLE
         .get(
             usize::try_from(index)
                 .map_err(|_| Error::overflow("QPACK static index does not fit usize"))?,
         )
-        .ok_or_else(|| Error::protocol("QPACK static index out of range"))?;
-    Ok((name.to_string(), value.to_string()))
+        .copied()
+        .ok_or_else(|| Error::protocol("QPACK static index out of range"))
 }
 
 // ---------------------------------------------------------------------
@@ -719,14 +716,7 @@ pub fn decode_encoder_instruction(
         let value_str =
             String::from_utf8(value).map_err(|_| Error::protocol("QPACK value is not UTF-8"))?;
         let name = if static_ref {
-            STATIC_TABLE
-                .get(
-                    usize::try_from(index)
-                        .map_err(|_| Error::overflow("QPACK static index does not fit usize"))?,
-                )
-                .ok_or_else(|| Error::protocol("QPACK static index out of range"))?
-                .0
-                .to_string()
+            static_entry(index)?.0.to_string()
         } else {
             if index >= insert_count {
                 return Err(Error::protocol("QPACK dynamic reference out of range"));
@@ -738,7 +728,13 @@ pub fn decode_encoder_instruction(
                 .name
                 .clone()
         };
-        insert_checked(dyn_table, &name, &value_str)?;
+        insert_checked(
+            dyn_table,
+            DynEntry {
+                name,
+                value: value_str,
+            },
+        )?;
         return Ok(());
     }
     if first & 0xc0 == 0x40 {
@@ -750,7 +746,13 @@ pub fn decode_encoder_instruction(
         let value = decode_string(buf, 8, pos, huff)?;
         let value_str =
             String::from_utf8(value).map_err(|_| Error::protocol("QPACK value is not UTF-8"))?;
-        insert_checked(dyn_table, &name, &value_str)?;
+        insert_checked(
+            dyn_table,
+            DynEntry {
+                name,
+                value: value_str,
+            },
+        )?;
         return Ok(());
     }
     if first & 0xe0 == 0x20 {
@@ -778,19 +780,20 @@ pub fn decode_encoder_instruction(
         .get(abs)
         .ok_or_else(|| Error::protocol("QPACK dynamic table entry missing"))?
         .clone();
-    insert_checked(dyn_table, &entry.name, &entry.value)?;
+    insert_checked(dyn_table, entry)?;
     Ok(())
 }
 
 /// Insert one entry from the peer's encoder stream, enforcing RFC 9204
 /// §3.2.2: an entry larger than the table capacity is a
 /// QPACK_ENCODER_STREAM_ERROR, not something to silently drop.
-fn insert_checked(table: &mut DynamicTable, name: &str, value: &str) -> Result<()> {
-    if !table.insert(name, value) {
+fn insert_checked(table: &mut DynamicTable, entry: DynEntry) -> Result<()> {
+    if DynamicTable::entry_size(&entry.name, &entry.value) > table.capacity {
         return Err(Error::protocol(
             "QPACK insert exceeds the dynamic table capacity",
         ));
     }
+    table.insert_owned(entry);
     Ok(())
 }
 
@@ -893,8 +896,6 @@ pub fn decode_decoder_instruction(buf: &[u8], pos: &mut usize) -> Result<Decoder
 mod tests {
     use super::*;
 
-    /// Throwaway decoder for unit tests (production reuses one per
-    /// connection; tests must not share state).
     fn test_huff() -> HuffmanDecoder {
         HuffmanDecoder::new()
     }
@@ -915,7 +916,7 @@ mod tests {
     #[test]
     fn integer_round_trip_prefixes() {
         for prefix in [1u32, 3, 4, 5, 6, 7, 8] {
-            for value in [0u64, 1, 10, 100, 1000, 16384, 1 << 20, 1 << 40] {
+            for value in [0u64, 1, 10, 100, 1000, 16384, 1 << 20, 1 << 40, u64::MAX] {
                 let mut out = Vec::new();
                 encode_integer(value, prefix, 0, &mut out);
                 let mut pos = 0;
@@ -923,6 +924,14 @@ mod tests {
                 assert_eq!(pos, out.len());
             }
         }
+    }
+
+    #[test]
+    fn integer_rejects_bits_above_u64() {
+        let mut bytes = [0x80; 11];
+        bytes[0] = 0xff;
+        bytes[10] = 2;
+        assert!(decode_integer(&bytes, 8, &mut 0).is_err());
     }
 
     #[test]
@@ -1113,6 +1122,28 @@ mod tests {
         assert_eq!(table.len(), 1);
         // Absolute index 0 was evicted; the newest entry is index 1.
         assert_eq!(table.get(1).unwrap().name, "bbbb");
+    }
+
+    #[test]
+    fn field_section_prefix_rejects_out_of_range_and_overflow() {
+        let mut bytes = vec![2];
+        encode_integer(u64::MAX, 7, 0x80, &mut bytes);
+        assert!(decode_field_section_prefix(&bytes, &mut 0, 1, 128).is_err());
+        assert!(decode_field_section_prefix(&[2, 0], &mut 0, 0, 0).is_err());
+        assert!(decode_field_section_prefix(&[9, 0], &mut 0, 4, 128).is_err());
+    }
+
+    #[test]
+    fn post_base_literal_preserves_opaque_value_and_never_indexed_bit() {
+        let mut table = DynamicTable::new(128);
+        assert!(table.insert("x-raw", ""));
+        let mut wire = Vec::new();
+        encode_field_line("x-raw", &[0xff], &table, 0, &mut wire);
+        assert_eq!(wire[0], 0);
+        wire[0] |= 0x08;
+        let field = decode_field_line(&wire, &mut 0, &table, 0, &test_huff()).unwrap();
+        assert!(field.never_indexed);
+        assert_eq!(field.value, [0xff]);
     }
 
     #[test]

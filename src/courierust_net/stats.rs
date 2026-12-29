@@ -23,7 +23,7 @@ pub struct Stats {
     pub connections_accepted: Arc<AtomicUsize>,
     /// Live server connections, including queued, running and upgraded TCP sockets.
     pub connections_active: Arc<AtomicUsize>,
-    /// Event-loop `poll()`/`select()` calls (one syscall each).
+    /// Successful event-loop `poll` or `WSAPoll` waits.
     pub event_poll_syscalls: Arc<AtomicUsize>,
     /// Event-loop wake-ups via the self-pipe (control messages queued).
     pub event_wakeups: Arc<AtomicUsize>,
@@ -47,8 +47,8 @@ pub struct Stats {
     pub h2_connections_active: Arc<AtomicUsize>,
     /// HTTP/2 streams ever opened.
     pub h2_streams_total: Arc<AtomicUsize>,
-    /// HTTP/2 streams reset by the client because the per-request
-    /// response deadline (`ClientConfig::read_timeout`) elapsed.
+    /// HTTP/2 streams reset when their effective read interval expired.
+    /// Requests timing out before stream admission are excluded.
     pub h2_streams_timed_out: Arc<AtomicUsize>,
     /// HTTP/2 streams currently in flight (peak tracked separately).
     pub h2_streams_active: Arc<AtomicUsize>,
@@ -149,6 +149,13 @@ impl Stats {
         }
     }
 
+    /// The RMW result includes other connections even if they close before
+    /// this thread publishes the peak. A separate load can miss that peak.
+    pub(crate) fn add_active(active: &AtomicUsize, peak: &AtomicUsize, delta: usize) {
+        let previous = active.fetch_add(delta, Ordering::Relaxed);
+        Self::bump_peak(peak, previous.saturating_add(delta));
+    }
+
     /// Decrement a live-count metric without allowing an inconsistent cleanup
     /// path to wrap it to `usize::MAX`. These counters are diagnostics, but a
     /// wrapped live count is more dangerous than a conservative zero because
@@ -181,9 +188,12 @@ impl<'a> ActiveH2Streams<'a> {
         };
         match value.cmp(&self.current) {
             core::cmp::Ordering::Greater => {
-                stats
-                    .h2_streams_active
-                    .fetch_add(value - self.current, Ordering::Relaxed);
+                Stats::add_active(
+                    &stats.h2_streams_active,
+                    &stats.h2_streams_active_peak,
+                    value - self.current,
+                );
+                Stats::bump_peak(&stats.h2_streams_per_connection_peak, value);
             }
             core::cmp::Ordering::Less => {
                 Stats::decrement(&stats.h2_streams_active, self.current - value);
@@ -191,8 +201,6 @@ impl<'a> ActiveH2Streams<'a> {
             core::cmp::Ordering::Equal => {}
         }
         self.current = value;
-        Stats::bump_peak(&stats.h2_streams_active_peak, value);
-        Stats::bump_peak(&stats.h2_streams_per_connection_peak, value);
     }
 }
 
@@ -211,7 +219,7 @@ pub struct StatsSnapshot {
     pub connections_accepted: usize,
     /// Sockets currently tracked by the server.
     pub connections_active: usize,
-    /// Event-loop `poll()`/`select()` calls.
+    /// Successful event-loop `poll` or `WSAPoll` waits.
     pub event_poll_syscalls: usize,
     /// Event-loop wake-ups via the self-pipe.
     pub event_wakeups: usize,
@@ -311,8 +319,7 @@ impl StatsSnapshot {
 /// closest portable proxy for syscall counts at this layer.
 pub struct Counting<S> {
     inner: S,
-    reads: Arc<AtomicUsize>,
-    writes: Arc<AtomicUsize>,
+    counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
 }
 
 impl<S> Counting<S> {
@@ -320,22 +327,32 @@ impl<S> Counting<S> {
     pub fn new(inner: S, reads: Arc<AtomicUsize>, writes: Arc<AtomicUsize>) -> Self {
         Self {
             inner,
-            reads,
-            writes,
+            counters: Some((reads, writes)),
+        }
+    }
+
+    pub(crate) fn h2(inner: S, stats: Option<&Stats>) -> Self {
+        Self {
+            inner,
+            counters: stats.map(|s| (s.h2_read_syscalls.clone(), s.h2_write_syscalls.clone())),
         }
     }
 }
 
 impl<S: crate::courierust_io::Read> crate::courierust_io::Read for Counting<S> {
     fn read(&mut self, buf: &mut [u8]) -> crate::courierust_error::Result<usize> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        if let Some((reads, _)) = &self.counters {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.read(buf)
     }
 }
 
 impl<S: crate::courierust_io::Write> crate::courierust_io::Write for Counting<S> {
     fn write(&mut self, buf: &[u8]) -> crate::courierust_error::Result<usize> {
-        self.writes.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, writes)) = &self.counters {
+            writes.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.write(buf)
     }
 
@@ -368,6 +385,23 @@ mod tests {
         fn flush(&mut self) -> crate::courierust_error::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn h2_peaks_distinguish_aggregate_and_connection_counts() {
+        let stats = Stats::new();
+        let mut a = ActiveH2Streams::new(Some(&stats));
+        let mut b = ActiveH2Streams::new(Some(&stats));
+        a.set(3);
+        b.set(5);
+        assert_eq!(stats.snapshot().h2_streams_active, 8);
+        a.set(1);
+        assert_eq!(stats.snapshot().h2_streams_active, 6);
+        drop((a, b));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.h2_streams_active, 0);
+        assert_eq!(snapshot.h2_streams_active_peak, 8);
+        assert_eq!(snapshot.h2_streams_per_connection_peak, 5);
     }
 
     #[test]

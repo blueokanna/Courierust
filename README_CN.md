@@ -4,98 +4,92 @@
   <img src="https://raw.githubusercontent.com/blueokanna/Courierust/main/assets/Courierust.png" alt="高性能 Rust 网络传输栈" width="20%" />
 </p>
 
-> 一个零依赖、协议自研的 HTTP/1.1 + HTTP/2 + HTTP/3 + WebSocket + gRPC 协议栈。
+> Courierust 是无第三方依赖的 Rust 网络协议栈，支持 HTTP/1.1、HTTP/2、HTTP/3、WebSocket 和 gRPC。
 
-> 中英文手把手教程见 [Wiki](https://github.com/blueokanna/Courierust/wiki)。
+> [Wiki](https://github.com/blueokanna/Courierust/wiki) 提供中英文使用指南。
 
-`courierust` 的协议核心（`courierust_http` / `courierust_h1` / `courierust_hpack` / `courierust_h2` / `courierust_ws` / `courierust_deflate` / `courierust_quic` / `courierust_h3` / `courierust_fingerprint` / `courierust_crypto` / `courierust_bytes` / `courierust_io` / `courierust_error`）在 `no_std + alloc` 下即可编译，**不依赖任何第三方库**。`std` feature（默认开启）在此基础上补上多线程网络层：工作窃取线程池、TCP 适配、从零实现的 TLS 1.2/1.3 栈、channel 背靠背的流式响应体、客户端（h1 连接池、h2/h3 驱动与 WebSocket 客户端）、服务器（事件驱动调度器 + WebSocket 升级）与 gRPC。
+`courierust` 的协议核心支持 `no_std + alloc`，不依赖第三方库。默认启用的 `std` 特性提供工作窃取线程池、TCP 和 UDP 适配、TLS 1.2/1.3、流式消息体、客户端、服务器、WebSocket 升级与 gRPC。
 
-这不是对某个现成库的封装：帧编解码、HPACK/QPACK 头压缩、QUIC 包保护、WebSocket 组帧/掩码/DEFLATE、流状态机、流控、优先级调度、指纹构造全部从头实现，不依赖任何其他 HTTP 栈。
+## 架构
 
-## 为什么会有这个项目
-
-常见的 Rust HTTP 生态（hyper / h2 / h3 等）能力很强，但依赖树很深，且往往把 `no_std`、多核亲和、以及「客户端看起来像什么浏览器」这类问题留给使用者自己解决。这个仓库的目标是：
-
-- 协议层与平台完全解耦：核心代码不碰 `std`，`std` 只负责线程、TCP 和时钟；
-- 多核是真的多核（在模型范围内）：服务端连接通过工作窃取池调度，并配有**事件驱动调度器（全平台默认）**把空闲/半截明文 HTTP 连接挂在就绪轮询器上，慢连接羊群不再耗尽 worker；`idle_timeout` 回收空转连接，`max_connections` 封顶驻留连接数。客户端连接池按 authority 共享，HTTP/2 请求多路复用，连接不足时按**加权负载**（活跃流数 + 在途请求体字节 + 封顶的 EWMA 服务时间）选连接，并由 `max_connections_per_host` 控制独立连接上限。**worker 占用按连接计**：一条 HTTP/2 连接上的任意多个流（慢流、SSE、gRPC 服务端流）只占同一个 worker，流之间互不阻塞。
-- 协议细节按 RFC 实现并对照公开测试向量验证过，不是「能跑就行」的玩具。
+- 协议核心提供编解码、压缩表、流状态管理和流量控制。应用可提供分配器并自行接入传输层。
+- TCP 服务器默认将空闲或请求不完整的明文 HTTP/1 连接交由就绪轮询器管理。每条 HTTP/2 连接由一个工作线程驱动，同一连接上的流共享连接窗口与套接字带宽。
+- 客户端及其克隆实例共享连接池。每条 HTTP/2 或 HTTP/3 连接由一个驱动线程管理协议状态。HTTP/3 服务器按连接 ID 分发 UDP 数据报，并将接收完整的请求交给工作线程池。
 
 ## 特性
 
-### 协议核心（no_std + alloc，零依赖）
+### 协议核心（`no_std + alloc`）
 
-- **HTTP/1.1**（`courierust_http` 消息模型 + `courierust_h1` 线格式编解码）：请求/响应解析与序列化，keep-alive、分块传输、`100-continue` 等语义。
-- **HTTP/2（RFC 9113）**：
-  - 完整帧编解码（DATA / HEADERS / PRIORITY / RST_STREAM / SETTINGS / PUSH_PROMISE / PING / GOAWAY / WINDOW_UPDATE / CONTINUATION）；
-  - 每流与连接两级流控，窗口按帧推进；
-  - 流状态机严格按 §5.1 迁移，非法迁移直接 `PROTOCOL_ERROR`；
-  - 流优先级（RFC 9218）：解析 `Priority` 头 / `PRIORITY_UPDATE` 帧（类型 `0x10`），配合自研 **WUCS 调度器**（见下）。
-- **HPACK（RFC 7541）**：
-  - 静态表 61 项 + 动态表 + 哈希加速索引查找；
-  - 8-bit 两级查表 Huffman 解码（构建期查表），解码走快速路径；
-  - 对照 RFC C.2–C.6 全部官方向量逐字节验证。
-- **指纹**：
-  - `TlsProfile` 描述一次 TLS ClientHello 的关键参数；自带的 MD5 / SHA-256 实现（无依赖）；
-  - **JA3**：`ja3_hash()` 产出标准 32 位十六进制指纹，与公开的 Chrome 记录一致；
-  - **JA4**：`ja4()` 产出 `t13d1516h2_…` 四段式指纹，与规范示例一致；
-  - **Chrome HTTP/2 指纹**：SETTINGS 项、WINDOW_UPDATE 初值、帧序、头字段排序都按 Chrome 行为复刻，可直接喂给外置 TLS 层。
+- **HTTP/1.1** 使用 `courierust_http` 表示消息，使用 `courierust_h1` 解析和序列化，支持持久连接、分块传输和 `100-continue`。
+- **HTTP/2**（RFC 9113）提供帧编解码、流状态管理、连接与流窗口以及流控额度的批量归还。调度器支持 RFC 9218 的 `Priority` 字段及 `PRIORITY_UPDATE` 帧。
+- **HTTP/3 与 QPACK**（RFC 9114、RFC 9204）支持帧编解码、流角色、静态表和动态表。`courierust_h3::QpackConnection` 负责处理编解码指令和阻塞的字段区段。
+- **HPACK**（RFC 7541）使用包含 61 项的静态表，每个方向独立维护动态表。HPACK 与 QPACK 共享在编译期生成的只读 Huffman 表，解码一个符号需要一至四次查表。测试覆盖附录 C.2 至 C.6。
+- **指纹配置** 描述 TLS ClientHello 参数、JA3 和 JA4 值、HTTP/2 SETTINGS、初始 `WINDOW_UPDATE` 及字段顺序。
 
 ### std 网络层
 
 - **任务队列**（`courierust_pool`）。`WorkQueue<T, N>` 使用内联存储，`PermitPool` 可按任务、连接或字节共享配额。两者都支持 `no_std` 和没有指针宽度原子操作的目标。启用 `std` 后，`ThreadPool` 将外部任务送入全局 FIFO，子任务优先留在本地，空闲线程可取走其他线程最早的任务。`try_spawn` 持有名额直到任务结束，超额时原样返回闭包。`join()` 会等待包括子任务在内的全部工作完成。
-- **客户端**（`courierust_client`）：
-  - HTTP/1.1 keep-alive 连接池按 authority 分组并有上限；
-  - HTTP/2 连接由独立 driver 多路复用；连接数达到 `max_connections_per_host` 上限时按**加权负载**选连接（活跃流 + 在途请求体字节 + 封顶的 EWMA 服务时间）；
-  - 重定向跟随（301/302/303 自动转 GET）、超时、`User-Agent` 等配置项。
-- **服务器**（`courierust_server`）：默认是**事件驱动调度器**——accept 线程只负责 accept，事件循环把连接按前几个字节分类（TLS / h2 / h1），把空闲的明文 HTTP 连接挂在就绪轮询器（Winsock `select` / POSIX `poll`）上，就绪的连接按批交给 event worker。TLS 与 HTTP/2 连接走阻塞工作窃取池。`event_driven: false` 可恢复旧的「每连接一池任务」模型，供对比与调试。
-- **WebSocket**（`courierust_ws` + 服务端/客户端接入）：RFC 6455 组帧、掩码、UTF-8 校验、握手、分片重组、关闭握手，以及 RFC 7692 `permessage-deflate` —— 全部从头实现。服务端在 handler 钩子里把一条活着的 HTTP/1.1 连接升级（`Handler::websocket` → `WsService` + `WsConfig`：Origin 策略、子协议、帧/消息/分片上限、有界发送队列、Ping/Pong 保活），并且**两条驱动路径都支持升级**——事件 reactor 里一个空闲 WebSocket 只占一个 poller 槽位，不占线程。客户端是 `courierust_client::ws::WebSocket`，`ws://` 与 `wss://`（复用本 crate 自带的 TLS 栈）。引擎细节、部署配方与诚实的基准行：[`src/courierust_ws/README_CN.md`](https://github.com/blueokanna/Courierust/blob/main/src/courierust_ws/README_CN.md) 与 [`benches/WS_BENCHMARK.md`](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md)。
-- **gRPC**（`courierust_grpc`）：HTTP/2 + 长度前缀消息帧 + `grpc-status` / `grpc-message` 处理，两端都支持 unary、服务端流、客户端流与双向流。`gzip` 消息压缩从头实现（RFC 1951/1952：可解压任意标准生产者的 DEFLATE，定长 Huffman LZ77 压缩），并按 gRPC A6 协商。服务端执行 `grpc-timeout` deadline，支持 metadata 与拦截器，`dns:///` 目标可轮询，`grpc.health.v1.Health` 同时提供 `Check` 与 `Watch`。protobuf 刻意留给你（实现 `EncodeMessage` / `DecodeMessage`，或直接用原始字节 API）。
-- **流式响应**（`courierust_body`）：channel 背靠背的 `Body::Channel`，服务器可跨线程推送响应体块。
+- **客户端**（`courierust_client`）按目标主机、端口和传输方式缓存 HTTP/1.1 持久连接。
+  - HTTP/2 按对端的 `SETTINGS_MAX_CONCURRENT_STREAMS` 限制并发流数。启用 `http3` 后，HTTPS 请求使用池化的 QUIC 连接。
+  - 支持配置重定向、传输错误重试、超时和默认请求头。303 将方法改为 GET，301 和 302 仅将 POST 改为 GET。
+- **服务器**（`courierust_server`）按协议识别新建的 TCP 连接，批量派发就绪的 HTTP/1.1 连接。TLS 与 HTTP/2 连接由阻塞式工作线程池处理。HTTP/3 使用独立的 UDP 事件循环。
+- **WebSocket** 支持 HTTP/1.1 Upgrade、RFC 6455 帧、`permessage-deflate`、Origin 和子协议校验、Ping/Pong 及有界发送队列。详见 [WebSocket 指南](https://github.com/blueokanna/Courierust/blob/main/src/courierust_ws/README_CN.md) 和[基准测试](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md)。
+- **gRPC**（`courierust_grpc`）基于 HTTP/2，支持一元调用、客户端流、服务端流与双向流。模块提供 protobuf 编解码、代码生成、gzip 协商、截止时间、元数据、拦截器、DNS 目标轮询和 `grpc.health.v1.Health` 服务。
+- **流式消息体**（`courierust_body`）通过 `Body::Stream` 支持生产者通知，通过 `Body::Channel` 接入原始接收端。
 
-## 多核与调度：真正花心思的地方
-
-纯 `no_std` 协议核心很多人写过，真正难的是让它在多核上有真实收益。
+## 调度与资源限制
 
 ### WUCS —— Weighted-Urgency Calendar Scheduler（RFC 9218）
 
-RFC 9218 用 8 个 urgency 级别替代了旧版依赖树。我们把它实现为 8 个 bucket 的日历式调度器：
-
-- 每个 bucket 是一个 **DRR（Deficit Round Robin）** 类别，配额按字节累计，高 urgency 再忙也饿不死低 urgency（RFC 9218 §10 明确要求防饥饿）；
-- bucket 内 **incremental** 流轮流调度（带宽随数据到达共享），**非 incremental** 流按流 ID FIFO——与 RFC 建议的升序一致；
-- 每帧选择是 **O(1)**：固定 8 桶扫描，不做任何排序或堆操作，这在热连接上每帧都付得起。
+HTTP/2 调度器为 RFC 9218 的八个紧急级别分别分配字节配额。同一级别内，增量流轮转发送，非增量流按入队顺序发送。两类流均有数据可发时交替调度。选择下一条流所需的队列扫描次数为常数。
 
 `Priority { urgency, incremental }` 可以解析自 `Priority` 头 / `PRIORITY_UPDATE` 帧，也可以通过 `Client::execute_priority` 直接指定。
 
-### BCR —— Batched Credit Reflow 流控
+### HTTP/2 客户端连接选择与流控
 
-传统实现每收一帧就回一个 `WINDOW_UPDATE`，控制帧开销占比可观。BCR 把已收数据批量累积，攒够一批再回一次信用，控制帧数量降一个量级。
+`max_connections_per_host` 按目标主机、端口和传输方式分别生效。HTTP/1 限制缓存的空闲连接数，HTTP/2 和 HTTP/3 将池中可接收请求的连接与正在建立的连接一并计数。设为零时关闭 HTTP/1 空闲连接缓存，每个多路复用连接池仍允许一条连接。明文 HTTP/2 与 TLS 使用独立连接池。
 
-### 连接池所有权与调度
+HTTP/2 优先复用仍有流额度的连接，其中空闲连接优先。全部候选连接均无可用额度且池中仍有名额时，客户端才建立新连接。达到连接上限后，每个驱动最多保留 1,024 个等待流名额的请求。收到响应头后，流在关闭前仍占用名额。`Stats::h2_streams_active_peak` 记录共享同一统计实例的所有连接的并发流峰值，`h2_streams_per_connection_peak` 记录单条连接上的并发流峰值。
 
-每条客户端连接拥有自己的 codec 缓冲区；HTTP/2 连接还拥有一个串行化 wire 访问并复用 stream 的 driver。连接池按 authority 与 `max_connections_per_host` 记账，这并不等于「一条 HTTP/2 连接会随调用线程线性扩展」。给部署选连接数之前，请先看并发基准与完整延迟尾部。
+`RequestBuilder::timeout` 为单个请求覆盖 `read_timeout`。驱动中等待对端 SETTINGS 或流名额的时间计入首次超时。收到最终响应头或非空 DATA 帧后，按原始间隔重新计时。h2c 升级后的第 1 条流也遵循此规则。单个请求超时后，其余流可继续使用。
 
-### 事件调度器是 self-pipe，而不是 sleep-and-scan 循环
+客户端通告的**单流接收窗口为 256 KiB，连接接收窗口为 1 MiB**。读取或丢弃数据后，驱动批量归还额度。已结束但仍有未读数据的响应继续占用连接额度。提前丢弃未完成的响应体会请求取消该流。多个未读响应可能耗尽共享窗口，应及时读取或释放不再使用的响应体。
 
-默认服务端路径是 accept 线程 + 事件循环线程 + 若干 event worker。陷阱在于：事件循环会阻塞在 `select`/`poll` 上，而*控制消息*（新连接、worker 刚服务完需要重新注册的连接）走 mpsc 通道。如果事件循环只在下一次 poll tick 才看到它们，每个 keep-alive 往返就要多付一整个 poll 超时（这就是当初那个 ~5 ms 的 P99 尖峰）。修法是一条 **self-pipe**：一对回环 socket，读端注册进 poller，于是 accept 线程和任何 worker 都能在消息入队的*那一刻*用一个字节打断阻塞的 poll。socket 就绪（客户端发数据）本来就会立刻唤醒 poll；有了 self-pipe，*消息*唤醒也是即时的，poll 超时只在完全没有事情发生时限定等待长度——它不在请求延迟路径上。就绪连接按**批**派发给 worker（每 16 个 id 一条通道消息），Windows 上 `select` 分批后每个后续批次都用零超时，因此第 k 批里就绪的 socket 不会被第 0..k-1 批的超时拖累。
+窗口预算只计算队列中的 DATA 载荷。通道条目、头字段、TLS 缓冲区、解压结果和应用保留的数据另占内存。`max_body` 限制单个响应的大小。提取或显式借用原始 `mpsc::Receiver` 会关闭该流的消费跟踪。需要保留背压时，请使用 `ChannelStream` 的接收方法、迭代器或 `Body::collect_limited`。
 
-未收完整的请求挂在 poller 上，不占用工作线程。空闲超过 `idle_timeout` 的连接会被回收。每个 TCP 监听器在入队前执行 `max_connections` 限制，转交给 TLS、HTTP/2、WebSocket 或隧道后仍保留名额。
+### 内存分配与请求重放
 
-等待集合的诚实性是构造保证的：连接结束时 worker 把 socket 句柄交给事件循环，事件循环**先注销描述符再关闭它**，所以等待集合里永远不会出现已关闭的 socket（Winsock 的 `select` 会因一个坏描述符让整个等待集合失败，而 POSIX `poll` 只为该项报错）。万一等待仍然失败，事件循环会按连接注册表重建等待集合并退避，而不是空转——自愈次数计入 `Stats::event_wait_errors`，健康运行恒为 0（详见 [`src/courierust_server/README_CN.md`](https://github.com/blueokanna/Courierust/blob/main/src/courierust_server/README_CN.md)）。
+小写静态字段名直接借用，较短的动态字段名内联存储，较长的字段名在克隆时共享存储。HTTP/1 序列化直接借用有序字段并保留重复项。`max_redirects = 0` 时跳过重定向所需的请求头快照。满足重试条件的请求共享 `Bytes` 存储，最后一次尝试直接使用原请求。流式请求体只发送一次。
 
-每请求**分段计时**内置在事件路径里：`COURIERUST_H1_TRACE=1` 输出 `H1SEG|...` 行，把一个请求拆成 accept→注册、注册→首次拾取、keep-alive 的 reactor 往返、worker→首字节读取、解析、handler、构建、写出。环回上占主导的是 reactor 往返与 socket 写出——解析器与 handler 都是个位微秒，这就是「时间花在解析器还是花在交接上」的实测答案。详见 `courierust_server` README。
+复用已有 HTTPS 连接时，客户端跳过 TLS 连接器缓存查询。新建 TCP 连接时，同一主机和端口可复用连接器。`RootStore` 的克隆实例共享证书数据，添加信任锚时才复制。TCP 和 QUIC 握手使用的 `Identity` 副本共享已验证的证书链和私钥。
 
-## 安全加固
+### HTTP/3 缓冲与调度
 
-这个仓库把解析器当作攻击面来对待。除了到处都有的大小上限（头/行/正文），几个值得特别指出的防御：
+地址解析完成后，收集请求体、等待连接和流名额、QUIC 握手及接收响应共用一个截止时间。请求和客户端均未指定间隔时使用 60 秒。调用线程在申请连接前收集请求体，生产者暂停时共享驱动仍可处理其他请求。发送大消息时复用正文的 `Bytes` 存储。接收端直接在重组缓冲区中校验帧，流结束后在原缓冲区合并 DATA 载荷。
+
+数据报到达或工作线程完成处理后，相关连接进入就绪队列，同一连接只入队一次。每条等待中的连接最多保留一个计时器，覆盖握手、空闲回收、ACK、丢包恢复、路径验证和待发送数据。工作线程释放名额后，服务器按连接轮转分派积压请求。QUIC 流控更新在数据包成功发送后才生效。
+
+上传与响应按数据块轮转，每轮最多发送 256 个消息数据包。收到服务端 GOAWAY 后，客户端停止在该连接上发起请求，流 ID 小于截止值的请求仍可完成。缓冲限制和取消行为详见 [HTTP/3 指南](https://github.com/blueokanna/Courierust/blob/main/src/courierust_h3/README_CN.md)。
+
+### TCP 就绪事件与工作线程通知
+
+接收连接的线程和工作线程将控制消息入队后，通过一对回环套接字发送通知。事件循环使用 Winsock `WSAPoll` 或 POSIX `poll` 同时监听通知读端和客户端套接字。新连接和任务完成通知可以中断阻塞等待。事件循环每批最多分派 16 个就绪连接 ID。
+
+`ServerHandle::stop()` 通知 TCP 接收循环及两个事件循环停止。`join()` 等待服务器释放 TCP 监听套接字及 HTTP/3 的 UDP 套接字。已开始执行的 HTTP/3 处理器仍可能继续运行，其返回结果会被丢弃。
+
+事件循环将尚未接收完整的明文 HTTP/1 请求交回轮询器等待，回收空闲超过 `idle_timeout` 的连接。每个 TCP 监听器在入队前执行 `max_connections` 限制，转交给 TLS、HTTP/2、WebSocket 或隧道后仍保留名额。
+
+事件循环先注销描述符再关闭套接字。等待失败后，事件循环重建等待集合、执行退避，并递增 `Stats::event_wait_errors`。设置 `COURIERUST_H1_TRACE=1` 可通过 `H1SEG` 记录注册、派发、读取、解析、处理器执行、响应构建与写出各阶段的耗时。详见[服务器指南](https://github.com/blueokanna/Courierust/blob/main/src/courierust_server/README_CN.md)。
+
+## 协议校验与信任配置
 
 - **HTTP/1 响应边界。** 客户端执行 `max_header_list` 限制，最终响应前最多接受 32 个信息响应，并拒绝非预期的协议升级。存在未读 HTTP 或 TLS 数据的连接不会进入连接池。一旦收到任何响应字节，后续失败就不能触发失效连接重试。
-- **TLS 截断与失败状态。** TLS 1.2 和 1.3 只有收到经过认证的 `close_notify` 才会报告正常 EOF。缺少该告警的传输层关闭返回 `UnexpectedEof`，因此依靠连接关闭定界的 HTTPS 正文不会把截断数据作为成功结果返回。致命记录错误会禁止后续读写；读超时则保留部分记录，允许下次读取继续。
-- **请求走私（CWE-444）。** 值不一致的重复 `Content-Length` 直接拒绝；`Transfer-Encoding` 按码字列表解析，`chunked` 必须是最后一个且只出现一次（`Transfer-Encoding: notchunked`、`chunked, gzip`、空码字全部拒绝）；请求行必须恰好三个 token。关键在于**阻塞式解析器与事件驱动增量解析器共享同一套 chunk-size 解析与分帧规则**——两条路径对同一个请求的含义产生分歧，正是代理后面发生走私的根源，所以这里只有一个权威。
-- **TLS 记录层。** 密文长度边界、padding 校验、内层 content-type 检查、按方向独立序号（被篡改的记录以 `bad_record_mac` 失败）。TLS 1.2 沿用同一套 AEAD 纪律：只实现 AEAD 套件（RFC 5246 §6.2.3.3 的 AAD 构造；CBC/HMAC、RC4、静态 RSA 从不提供），Finished 的 `verify_data` 在两个版本上都用常量时间比较。解密后的握手缓冲区按协议上限封顶在 16 MiB，对端连发握手记录也无法无限增长内存。握手在两个方向都跑在专用的 `handshake_timeout`（默认 10 s）下，因此连接后卡在握手中的对端会释放 worker/调用方，而不是占满整个读超时。
-- **TLS 信任。** 证书链校验（有效期、名称链、签名、CA/key-usage、信任锚）、RFC 6125 主机名匹配（含 IP SAN 与单通配符）、EKU 强制（叶子证书带 EKU 扩展时必须允许 `serverAuth`）。`verify: false` 仅为测试与确无锚点的对端存在，且仍会校验 `CertificateVerify` + `Finished`——握手在密码学上依然成立。
-- **HTTP/2。** HPACK 炸弹（整数溢出、头列表上限、动态表大小、Huffman EOS/padding）全部拒绝；流控窗口按帧在流与连接两级检查（溢出即 `FLOW_CONTROL_ERROR`）；无正文消息上的 DATA、流结束时的 `content-length` 不一致、空闲流上的 RST 都是流/连接错误；`SETTINGS_TIMEOUT` 与 keepalive 死对端检测会关闭静默的对端。
-- **WebSocket。** 掩码方向双向强制（服务端拒绝未掩码的客户端帧，客户端拒绝被掩码的服务端帧，§5.1）；默认 `OriginPolicy::SameOrigin`，其他站点的页面无法带着会话 Cookie 打开已认证的 socket；`X-Forwarded-For` / `X-Forwarded-Proto` 只在来自 `trusted_proxies` 网段时才被采信，客户端无法伪造自己的地址或声称走了 TLS；握手只接受恰好一个规范长度的 `Sec-WebSocket-Key`、`Version: 13`、按 token 列表匹配的 `Connection: Upgrade`，RSV 位需协商后才允许，长度编码必须最短；所有上限（`max_frame` / `max_message` / `max_fragments` / `max_send_queue`）都以 RFC 规定的错误码（1009/1007/1002）失败而不是先缓冲，解压炸弹同样得到 1009 而不是 OOM。掩码密钥来自平台熵播种的 ChaCha20 流——每帧一个，不是计数器。
-- **重定向从不跨 origin 转发 `Authorization` / `Cookie`**（RFC 9110 §15.4）。
+- **HTTP/1 分帧。** 两种服务端解析器共用分块长度解析和消息定界规则，拒绝相互冲突的 `Content-Length` 以及格式错误的传输编码列表。采用分块传输的请求中，`chunked` 必须位于末尾且只出现一次。
+- **TLS 记录。** 记录层校验密文长度、认证标签、填充和内容类型。解密后的握手缓冲区上限为 16 MiB，TCP 上的 TLS 握手默认超时为 10 秒。读取至 EOF 时，若传输连接关闭前未收到 `close_notify`，则返回 `UnexpectedEof`。此规则也适用于以连接关闭定界的 HTTPS 正文。
+- **服务端身份。** 证书验证检查证书链、有效期、主机名或 IP 地址、用途约束和信任锚。应保持 `verify` 开启。关闭验证后，客户端无法确认服务端身份，存在冒充风险。
+- **HTTP/2。** HPACK 解码器校验整数范围、动态表更新、解码后的字段大小和 Huffman 填充。HTTP/2 检查流状态、流控窗口及正文长度，分别处理流级错误和连接级错误。
+- **重定向。** 跨源重定向会从转发的请求头中移除 `Authorization`、`Proxy-Authorization` 和 `Cookie`。已配置的 Cookie 存储仍可为新目标添加适用的 Cookie。
+- **WebSocket。** 握手校验密钥、版本、升级标记和来源策略，默认采用 `OriginPolicy::SameOrigin`。仅采信受信代理转发的地址和协议字段。帧、消息、分片和发送队列的上限均可配置。身份认证和授权由应用负责。
 
 ## 快速上手
 
@@ -122,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-指定 HTTP/2（h2c 前导知识）与优先级：
+以下客户端在明文 TCP 连接上直接发送 HTTP/2 连接前言，并为单个请求指定优先级。
 
 ```rust,no_run
 use courierust::courierust_body::Body;
@@ -173,7 +167,6 @@ use courierust::courierust_bytes::Bytes;
 use courierust::courierust_grpc::{GrpcClient, GrpcServer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Server side: implement `Service`, or just pass a closure.
     let server = GrpcServer::bind(
         "127.0.0.1:50051",
         |method: &str, req: Bytes| -> courierust::Result<Bytes> {
@@ -185,7 +178,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let _handle = server.serve_background()?;
 
-    // Client side
     let client = GrpcClient::new("http://127.0.0.1:50051")?;
     let reply = client.call("helloworld.Greeter/SayHello", Bytes::from("world"))?;
     println!("{}", String::from_utf8_lossy(&reply));
@@ -195,21 +187,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### WebSocket
 
+将 `WS_URL` 设为 `wss://` 回显服务的地址，服务端证书须受系统信任。WebSocket 客户端使用 HTTP/1.1 Upgrade。
+
 ```rust,no_run
-use courierust::courierust_client::ClientConfig;
+use courierust::courierust_client::{ClientConfig, TlsSettings};
 use courierust::courierust_client::ws::WebSocket;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // ws:// or wss:// — the TLS leg is the crate's own stack.
-    let mut ws = WebSocket::connect("wss://example.com/ws", &ClientConfig::default())?;
+    let config = ClientConfig {
+        tls: Some(TlsSettings::with_system_roots().map_err(|e| e.to_string())?),
+        ..Default::default()
+    };
+    let mut ws = WebSocket::connect(&std::env::var("WS_URL")?, &config)?;
     ws.send_text("hello")?;
-    println!("{:?}", ws.read_message()?); // Event::Text("hello")
+    println!("{:?}", ws.read_message()?);
     ws.close(1000, "done")?;
     Ok(())
 }
 ```
 
-服务端是在 handler 钩子里把一条活着的 HTTP/1.1 连接升级：`Handler::websocket` 对自己负责的路由返回 `WsUpgradeReply::Accept(service)`，其余返回 `WsUpgradeReply::Pass`，于是明文 HTTP 与 WebSocket 共用同一端口、同一个 handler。
+`Handler::websocket` 对 WebSocket 路由返回 `WsUpgradeReply::Accept(service)`。返回 `WsUpgradeReply::Pass` 时，请求交由 HTTP 处理器处理，HTTP 与 WebSocket 因此可以共用一个端口。
 
 ```rust
 use courierust::courierust_body::Body;
@@ -241,94 +238,77 @@ impl Handler for App {
 
     fn websocket(&self, req: &Request<Body>) -> WsUpgradeReply {
         if req.uri.path() == "/ws" { WsUpgradeReply::Accept(Arc::new(Echo)) }
-        else { WsUpgradeReply::Pass }   // the HTTP handler answers 404
+        else { WsUpgradeReply::Pass }
     }
 }
 
 fn main() {
-    // `App` is what you hand to `Server::serve`.
     let _app = App;
 }
 ```
 
-`cargo run --example ws_echo` 会在一个进程里同时跑服务端与客户端（升级、文本/二进制往返、同一连接上的服务端主动推送、子协议协商、干净关闭）；`cargo run --example ws_client` 则用生产级配置（子协议、Origin、压缩偏好、读超时）连任意 `ws://` / `wss://` 端点。
+`cargo run --example ws_echo` 启动本地客户端和服务端。`cargo run --example ws_client` 展示子协议、Origin、压缩及读取截止时间的配置。
 
 ## HTTPS（内置 TLS 1.2 + TLS 1.3）
 
-自 0.1 起，本 crate 自带一套零依赖、从零实现的 TLS 栈——**TLS 1.3（RFC 8446）与 TLS 1.2（RFC 5246 / RFC 8422）**——因此 `https://` 成为同一套客户端/服务端的一等公民能力：
+以下示例启动本地 HTTPS 服务器，客户端验证服务端身份后发起 HTTP/2 请求。`cert.pem` 需要包含适用于 IP 地址 `127.0.0.1` 的有效证书链，`key.pem` 保存匹配的私钥，`ca.pem` 保存受信任的 CA 证书。客户端创建 TLS 配置时读取系统时间。
 
 ```rust,no_run
+use courierust::courierust_body::Body;
 use courierust::courierust_client::{Client, ClientConfig, TlsSettings as ClientTls};
+use courierust::courierust_http::{Request, Response, Version};
 use courierust::courierust_server::{Server, ServerConfig, TlsSettings as ServerTls};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Server: serve HTTPS from your certificate chain + private key.
-    // `from_pem_file` parses the chain and the key (PKCS#8, PKCS#1 or SEC1)
-    // and proves they belong together — a mismatched pair fails here, at
-    // startup, not on every handshake. Use `Identity::from_pem(cert, key)`
-    // or `Identity::from_der(chain, key)` when the pair comes from memory.
     let server_cfg = ServerConfig {
-        http2: true, // h2 + HTTP/1.1 over TLS (ALPN)
+        http2: true,
         tls: Some(ServerTls::from_pem_file("cert.pem", "key.pem")
             .map_err(|e| e.to_string())?),
         ..Default::default()
     };
 
-    // Client: trust your roots and enable TLS.
     let mut roots = courierust::courierust_tls::RootStore::new();
-    roots.add_pem_file("ca.pem").map_err(|e| e.to_string())?; // or add_der / add_pem
+    roots.add_pem_file("ca.pem").map_err(|e| e.to_string())?;
     let client = Client::with_config(ClientConfig {
+        http2: true,
         tls: Some(ClientTls {
             roots,
             verify: true,
-            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            now: 1_700_000_000, // certificate validity checks use this
+            alpn: vec![b"h2".to_vec()],
             ..Default::default()
         }),
         ..Default::default()
     });
-    let resp = client.get("https://example.com/")?;
-    println!("status={}", resp.status);
-
-    // The same config is what a server binds with.
-    let _server = Server::bind_with_config("127.0.0.1:8443", server_cfg)?;
+    let server = Server::bind_with_config("127.0.0.1:0", server_cfg)?;
+    let url = format!("https://{}/", server.local_addr()?);
+    let handle = server.serve_background(|_: Request<Body>| {
+        Response::<Body>::with_status(200.into())
+    })?;
+    let response = client.get(&url)?;
+    assert_eq!(response.version, Version::HTTP_2);
+    assert_eq!(response.status.as_u16(), 200);
+    response.body.collect()?;
+    drop(client);
+    handle.stop();
+    handle.join()?;
     Ok(())
 }
 ```
 
-支持的 TLS 配置：
+| 版本 | 密钥交换 | 记录保护 |
+|---|---|---|
+| TLS 1.3（RFC 8446） | X25519 | AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305 |
+| TLS 1.2（RFC 5246、RFC 8422） | 使用 secp256r1 的 ECDHE，配合 RSA 或 ECDSA 认证 | AES-128-GCM、AES-256-GCM 或 ChaCha20-Poly1305 |
 
-- **TLS 1.3（RFC 8446）：** `TLS_CHACHA20_POLY1305_SHA256`、
-  `TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`；X25519 密钥交换。
-- **TLS 1.2（RFC 5246 / RFC 8422）：** 仅 AEAD 的 ECDHE 套件——
-  `ECDHE-ECDSA-AES128-GCM-SHA256`、`ECDHE-ECDSA-AES256-GCM-SHA384`、
-  `ECDHE-ECDSA-CHACHA20-POLY1305-SHA256` 以及对应的三个 `ECDHE-RSA-*`（
-  secp256r1 ECDHE）。CBC/HMAC、静态 RSA 与 RC4 套件永不提供——记录层只
-  实现 AEAD。RFC 5746 `renegotiation_info` 指示器会发送并回显；X25519
-  只在同时提供 TLS 1.3 时声明（纯 TLS 1.2 的 ClientHello 只声明
-  secp256r1，TLS 1.2 服务器永远不会选出客户端无法完成的群）。
+`TlsSettings::min_version` 和 `max_version` 默认为 `Tls12..=Tls13`，均设为 `Tls13` 时仅允许 TLS 1.3。实现按 RFC 8446 §4.1.3 检查降级标记。TCP 上的 TLS 1.3 支持使用会话票据和 `psk_dhe_ke` 的 1-RTT 会话恢复，未启用早期数据。
 
-两个版本共享同一套身份、证书链校验与信任模型：RSA-PSS /
-RSA-PKCS#1 v1.5 / ECDSA P-256 / P-384 / Ed25519 证书签名；完整的 X.509
-链校验（有效期、名称链、签名验证、basic-constraints / key-usage、RFC
-6125 主机名校验含 IP SAN 与 CVE-2025-61727 排除子树通配符规则、可插拔
-根证书库）。
+`Client::new()` 默认不配置 TLS。`Client::with_system_roots()` 和 `Client::with_tls_roots(roots)` 启用 HTTP/2，使用 TLS 时必须协商 ALPN `h2`。通过 TLS 使用 HTTP/1.1 时，将 `http2` 设为 `false`，ALPN 列表仅保留 `http/1.1`。HTTP/3 需要 QUIC 和 ALPN `h3`。
 
-**版本窗口完全可配置。** 客户端与服务端的 `TlsSettings::min_version` /
-`max_version`（默认 `Tls12..=Tls13`）控制提供与协商的范围。两端都钉到
-`Tls13` 即恢复纯 TLS 1.3 策略。支持 TLS 1.3 的服务端协商 TLS 1.2 时，
-必须在 ServerHello.random 中写入 RFC 8446 §4.1.3 降级标记；仅支持 TLS 1.2
-的服务端不写入该标记。提供 TLS 1.3 的客户端会拒绝两种降级标记，但在版本
-策略允许、证书验证通过时接受正常的 TLS 1.2 服务端。纯 TLS 1.3 客户端会
-拒绝 TLS 1.2 ServerHello。
-从不提供 0-RTT / early data；TLS 1.3 会话恢复走标准 1-RTT PSK
-路径（服务端签发 session ticket，`psk_dhe_ke`）。QUIC 必须协商 ALPN `h3`；HTTPS
-的 ALPN 必须是 `h2` 或 `http/1.1`。
-`cargo run --example https` 可跑一个自签名证书的端到端示例；`cargo run --example h3` 是 HTTP/3（QUIC v1 + TLS 1.3）端到端示例（冷连接 vs 池化复用、大响应流控、并发多路复用、证书拒绝）；`cargo run --example grpc_streaming` 演示 gRPC 服务端流/客户端流/双向流、deadline、gzip 压缩协商与元数据/拦截器；`cargo run --example ws_echo` / `cargo run --example ws_client` 则是 WebSocket 的服务端+客户端组合与生产级客户端配置。
+`https`、`h3` 和 `grpc_streaming` 示例覆盖证书配置、QUIC 连接复用、大响应、并发请求、流式 RPC 与截止时间。可通过 `cargo run --example h3` 运行 HTTP/3 示例。
 
-## 指纹：让连接「看起来像」 Chrome
+## TLS 与 HTTP/2 指纹配置
 
-TLS 握手参数完全由你掌控（包括内置 TLS 层）：
+内置 Chrome 配置提供一组固定的 ClientHello 参数及 HTTP/2 设置。下列指纹值对应这组配置，实际观测结果可能随浏览器版本及服务端协商情况变化。
 
 ```rust
 use courierust::courierust_fingerprint::{chrome_tls_profile, h2::ChromeH2Fingerprint, ja3_hash, ja4};
@@ -354,20 +334,20 @@ fn main() {
 
 ## no_std 用法
 
-协议核心不依赖 `std`。在你的 `Cargo.toml` 里：
+在 `Cargo.toml` 中关闭默认特性即可构建不依赖 `std` 的协议核心。
 
 ```toml
 [dependencies]
 courierust = { version = "1.1", default-features = false }
 ```
 
-`--no-default-features` 构建只编译协议核心，可用于嵌入式 / 内核态。网络层需要 `std` feature（默认开启）。
+`--no-default-features` 构建包含协议核心和 QPACK 连接状态。套接字驱动、时钟、TLS、客户端和服务器运行时需要默认启用的 `std` 特性。
 
-协议核心也支持缺少原子读改写操作的目标，包括 `thumbv6m-none-eabi`。原子操作不可用时，共享字节缓冲区和 WebSocket 关闭标志使用 `Rc`、`Cell`，这些值不能跨线程传递；支持原子操作的目标继续使用线程安全的共享实现。最终程序仍需提供分配器。
+协议核心也支持缺少原子读改写操作的目标，包括 `thumbv6m-none-eabi`。原子操作不可用时，共享字节缓冲区和 WebSocket 关闭标志使用 `Rc`、`Cell`，这些值不能跨线程传递。支持原子操作的目标继续使用线程安全的共享实现。最终程序仍需提供分配器。
 
 `no_std` WebSocket 客户端应通过 `FrameWriter::with_mask_generator` 接入平台的密码学随机源，回调可以持有自身状态。每帧请求一个新掩码，回调失败时停止发送，不降级为可预测掩码。`MaskSource::Fixed` 仅用于测试与模糊测试；`std` 随机掩码路径在初始系统熵不可用时也会返回错误。
 
-CI 检查这两个裸机目标，在关闭默认特性的情况下运行协议核心测试，并继续验证 Rust 1.78 兼容性：
+CI 检查两个裸机目标，在关闭默认特性的情况下运行协议核心测试，并验证 Rust 1.78 兼容性。
 
 ```bash
 cargo check --locked --no-default-features --target thumbv6m-none-eabi
@@ -378,17 +358,14 @@ cargo test --locked --no-default-features --lib
 
 ## 设计限制
 
-这个仓库刻意不做的，以及你接手前应该知道的：
-
-- **HTTP/3 / QUIC 已有零依赖的内置路径，但协议边界必须如实理解**。`courierust_h3` 通过 std UDP reactor 运行 HTTP/3 请求/响应，包含 QUIC v1 包保护、内置 TLS 1.3、ALPN `h3`、有界 CRYPTO/stream 重组、Retry 完整性校验与 token 绑定的地址验证、Version Negotiation、验证前 3x anti-amplification、ACK range、使用新包号的重传、RTT/RTO 采样、有界拥塞窗口、控制/QPACK 流、trailer 与 GOAWAY 校验。它还不是完整的互联网级 QUIC 实现的含义是：0-RTT 与独立互操作仍开放，但传输长尾已实现并有测试覆盖：完整 PTO/时间阈值丢包恢复、动态本地 `MAX_DATA`/`MAX_STREAM_DATA`/`MAX_STREAMS` credit 更新、连接迁移与路径验证（PATH_CHALLENGE/RESPONSE）、stateless reset（生成与校验）、带单次保护的双向自动 key update、QPACK blocked-stream acknowledgement（解码器流上的 Section Acknowledgment / Stream Cancellation / Insert Count Increment）。刻意不做：0-RTT / early data（不承担重放防护的复杂度），以及独立实现互操作（quinn+h3 握手互操作缺口在基准套件里如实上报而非造假）。这两项是宣称对外普遍互通前的剩余事项。
-- **TLS 无 0-RTT；双向 mTLS 仅限 TLS 1.3 over TCP**。TLS 1.3 会话恢复已在 TLS 层实现（服务端签发 session ticket、1-RTT PSK `psk_dhe_ke`、按主机名分键的客户端会话缓存），池化客户端按 authority 缓存 connector，一条连接上拿到的 ticket 会在下一条连接上提供（基准行仍报告 `session_resumption=n/a`，那是基准的问题，不是实现的问题）。0-RTT / early data 从不提供。TLS 1.2 session id 会携带但从不用于恢复。客户端认证**已实现**，限 TLS 1.3 over TCP：服务端 `ClientAuth::required`/`optional`，客户端 `TlsSettings::identity`，证书链按 client-auth 信任根 + 有效期 + `clientAuth` EKU 校验，由 `CertificateVerify` 证明持有私钥；要求认证而客户端拒绝时发送 `certificate_required`——拒绝是线上的告警，而不是默默关闭套接字。与 TLS 1.2 的组合（握手建立时）和与 HTTP/3 的组合（启动时）都会被拒绝而非半服务；握手后认证超出范围。两个方向都有单元测试，并有经公共 `TlsSettings`/`client_auth` 接口的集成测试。
-- **事件驱动服务器全平台默认开启，只处理 HTTP/1.1**。`ServerConfig::event_driven`（默认 `true`）把空闲明文 HTTP 连接挂在轮询器上（Winsock `select` / POSIX `poll`），少量 worker 即可服务大量 idle keep-alive / SSE / 长轮询连接；TLS 与 HTTP/2 连接仍走阻塞池模型（由 `handshake_timeout`、`h2_idle_timeout` 与 worker 数共同约束）。设为 `false` 恢复旧的**每连接一池任务**模型；该路径已不建议用于生产——空闲/慢连接群会耗尽池——仅作对比与调试，默认事件路径用 `max_connections`（连接上限）与 `idle_timeout` 约束资源。
-- **请求体流式上传目前只在 HTTP/2 下可靠**（h2 天然分帧）。HTTP/1.1 的请求体要么一次性给全（`Body::Bytes`），要么你自己拼 chunked。
-- **gRPC 包含 protobuf codec 和代码生成，但不提供 reflection 服务**。自定义消息可以实现公开 codec trait。服务端目前缓冲完整请求体，内部消息通道无界；有限的客户端流/双向流不等于具备有界背压的交互式端到端流。
-- **长时间阻塞的同步 handler 会占住一个 worker**（事件驱动与否都一样）——任何同步服务器的通病；流式场景用 channel 响应体。worker 占用**按连接而非按流**：一条连接上的任意空闲流只占同一个 worker，慢流不阻塞同连接其他流——两者均有集成测试覆盖。
-- **WebSocket 只实现 RFC 6455 与 RFC 7692。** 未实现 RFC 8441（WebSocket over HTTP/2）：`ws://`/`wss://` 客户端在 ALPN 中**只**提供 `http/1.1`（即使 `ClientConfig::http2 = true`），并在读到任何一帧之前拒绝落在 h2 上的连接；而在已建立的 h2 连接上尝试 WebSocket 会被服务端按畸形消息处理——**流级错误 `PROTOCOL_ERROR`**（RFC 9113 §8.1.1），RFC 8441 扩展 CONNECT（`:protocol = websocket`，即 RFC 8441 §3 定义的拒绝）与 HTTP/1.1 式的 `Upgrade`/`Connection` 字段（§8.2.2）两种形式都如此——因此连接与其它流保持可用。绝不会发生的是：对一个不可能成为 WebSocket 的请求回 `200`，或建立一条看似成功却不承载任何帧的连接。事件驱动驱动中服务回调运行在 reactor 工作线程上，因此在 `on_message` 里做批量推送会阻塞 reactor，最终触发有界发送队列；扇出的正确路径是其他线程使用 `WsConn::sender()`。本 crate 两端之间传输 256 KiB 消息比 tungstenite 的组合慢（原因定位与 Windows socket deadline 的发现见 [`benches/WS_BENCHMARK.md`](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md)）——小消息与中等消息为持平或领先。
-- **HTTPS 是一等公民**：客户端与服务端内置从零实现的 TLS 1.2 + TLS 1.3；`https://` 需要自备根证书库（无内置 CA）。**ALPN 强制一致**：配置 h2 的客户端连到协商出 `http/1.1` 的服务器，或对方**完全未协商 ALPN**（RFC 9113 §3.3 要求 TLS 上必须用 ALPN `h2`），都会得到明确错误而非静默协议错乱。
-- 客户端重定向、keep-alive 复用等策略以「正确」为先，未做激进调优。
+| 范围 | 运行约束 |
+|---|---|
+| HTTP/3 | 需要 HTTPS、UDP、TLS 1.3、X25519 和 ALPN `h3`。不支持代理传输、0-RTT 或自动回退到 TCP。 |
+| TLS | 客户端需配置根证书或加载系统信任库。HTTP/2 over TLS 必须协商 ALPN `h2`。TLS 1.3 支持基于会话票据的 1-RTT 恢复。不支持 TLS 1.2 会话恢复和握手后认证。客户端证书认证仅适用于 TCP 上的 TLS 1.3。 |
+| TCP 工作线程 | 默认的 `event_driven` 模式将空闲明文 HTTP/1.1 连接及升级后的 WebSocket 连接交给轮询器。TLS 和 HTTP/2 每条连接占用一个工作线程。阻塞的 HTTP/2 处理器可能延迟同一连接上的其他流。设置 `event_driven = false` 后，每条已接收的 TCP 连接占用一个工作线程。 |
+| 请求体 | HTTP/1.1 客户端和首次 h2c 升级请求需要完整请求体。已建立的 HTTP/2 连接支持流式上传。HTTP/3 在 `max_body` 限制下收集完整的请求体和响应体。 |
+| gRPC | 服务端缓冲完整请求，内部消息通道无界，应用需限制待处理消息量。反射模块支持列出服务以及按文件名或符号查询描述符。 |
+| WebSocket | 使用 HTTP/1.1 Upgrade，不支持 HTTP/2 扩展 CONNECT（RFC 8441）。事件回调应尽快返回，批量推送可在其他线程使用 `WsConn::sender()`。 |
 
 ## 目录结构
 
@@ -472,68 +449,69 @@ flowchart TB
 
 ## 基准测试
 
-`benches/` 是一个自包含基准套件（不依赖 criterion），每个用例都输出吞吐与完整延迟尾部分布——**P50 / P75 / P90 / P95 / P99**：
+`benches/` 工作区测量吞吐量、延迟和内存分配。各套件分别定义采样方法和报告的百分位数。
 
-- HTTP/1.1 keep-alive，顺序与多 worker 并行；
-- HTTP/2 多 worker 多路复用；
-- HTTPS（TLS 1.2/1.3 + h2）经本仓库自带 TLS 栈的端到端；
-- WebSocket（`--bench ws`）：编解码（编码/掩码/解码/UTF-8）、回显往返与单向推送，与 `tungstenite 0.30`、`tokio-tungstenite 0.30` 在同一进程内对比 —— 代码、方法论与诚实行都写在 [`benches/WS_BENCHMARK.md`](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md)；
-- 复杂度（`--bench complexity`）：**时间与空间复杂度**——每操作的耗时与分配量随规模拟合（`cost = a + b·n`，并以相邻规模对的指数中位数命名量级、同时给出最差的一对；每个测量点取三次重复的最小值），以及一条空闲连接在事件驱动、阻塞与 hyper/tokio 三种服务端形态下的内存代价；有公平对端的地方都与 `tungstenite` / `reqwest`+hyper 对比 —— 方法、一次实测与每条热路径的算法量级见 [`benches/COMPLEXITY.md`](https://github.com/blueokanna/Courierust/blob/main/benches/COMPLEXITY.md)；
-- RFC 9218 优先级调度；
-- 并发模型对比（空闲连接群 vs worker 池）与慢发送者群基准。
+- HTTP/1.1 持久连接上的串行请求和并发请求。
+- 多工作线程下的 HTTP/2 多路复用和 RFC 9218 优先级调度。
+- 使用 TLS 1.2 或 TLS 1.3 并协商 ALPN `h2` 的 HTTPS 请求。
+- [WebSocket](https://github.com/blueokanna/Courierust/blob/main/benches/WS_BENCHMARK.md)（`--bench ws`）测量编解码、回显和单向推送。编解码耗时取 15 个样本的中位数，回显耗时取 3 次运行的中位数。
+- [复杂度](https://github.com/blueokanna/Courierust/blob/main/benches/COMPLEXITY.md)（`--bench complexity`）按输入规模拟合单次操作开销，另行测量空闲连接的内存占用。预热后，`measure` 取 3 次运行中的最短耗时，分配次数和申请字节数取自第 1 次运行。
+- [客户端分配](https://github.com/blueokanna/Courierust/blob/main/benches/src/client_allocations.rs)（`--bench client_allocations`）统计 HTTP/1 调用线程从 `Client::execute` 到收集响应体的内存分配。计数前已构造请求。每组预热 3 次，随后采集 9 次，按分配次数、累计申请字节数和单次申请至少 1 MiB 的次数依次排序，输出居中的整条记录。`realloc` 按新申请大小计数。重试组首次尝试即成功。申请字节数是累计值，峰值存活内存需单独测量。
+- 该基准验证每组请求仅使用一条连接。标准错误流单独报告构造 HPACK 解码器（`hpack_decoder_new`）、克隆含一张证书的信任库（`clone_one_root`）、克隆已验证的 TLS 身份（`clone_identity`）以及在已有 HTTPS 连接上发送 GET（`pooled_https_h1_get`）的分配情况。
+- [客户端堆内存峰值](https://github.com/blueokanna/Courierust/blob/main/benches/src/client_peak.rs)（`--bench client_peak`）以构造好的 1 MiB HTTP/1.1 PUT 请求为基准，测量执行期间 Rust 堆上存活字节数的最大增量。服务端在独立进程中运行。启用和关闭重试各使用一条连接，分别预热 3 次、采样 9 次。CSV 报告各组峰值的最小值、中位数和最大值。该指标不含分配器开销，也不反映进程常驻内存（RSS）。
+- 并发测试测量空闲连接开销、工作线程利用率以及低速发送对服务器的影响。
 
-Workflow 还记录跨机 endpoint（含 TLS 与进程内限速场景）、reactor/连接/流证据（`STATS` 行）、TLS 验证证据（`TLSVERIFY` 行：`cert_verified` / `hostname_verified` / `negotiated_alpn` / `session_resumption`）和 `cargo-fuzz` parser 运行结果。生成的 `Github_Action_Benchmark.md` 会在 main 分支 push 后提交到仓库本身，不只存在于 Actions 摘要或 artifact 中。h2c 大 body 行（对同一 hyper h2 服务端的 1 MiB POST）受服务端 64 KiB 初始流控窗口（WINDOW_UPDATE 往返）限速，**不能用于比例论断**——即便换成 **async** reqwest 客户端，固定等待仍然存在，因此早前“blocking 客户端 harness 配置异常”的说法不成立。h2c 结果只适用于对应连接策略和负载，不能据此宣称全面领先。
-
-**连接池语义两个客户端不同，不可混为一谈：** Courierust 的 `max_connections_per_host` 限制的是每个 authority 的*存活*连接数；reqwest 的 `pool_max_idle_per_host` 限制的是*空闲池化*连接数。两者设为相同的 N 只在顺序负载下等价——并发时 reqwest 可能建立超过 N 条存活连接。
-
-**worker 数建议（由 `STATS` 行实测支持）：** HTTP/2 多路复用把所有流都放在一条连接、由一个 driver 线程串行处理。`max_connections_per_host = 1` 时吞吐在 4–8 worker 后随 worker 数**回退**：32 个 worker 争抢共享池锁与单一 driver 命令通道的速度超过 driver 的消化速度。`STATS` 行显示 `h2_connections=1` 且 `workers` 个并发流——这就是串行化点。每条 h2 连接建议 4–8 个客户端 worker，再往上应加连接而不是加 worker。当 per-authority 连接 cap 逼你选择时，池按**加权负载**选连接——活跃流数加在途请求体字节（64 KiB 单位）加封顶的 EWMA 服务时间项——一条拖着 1 MiB 上传的连接不再被当成只拖着一个 header-only RPC 来选（见 `courierust_client` README）。
-
-**HTTP/3 延迟长尾（实测，`benches/src/h3.rs`）：** reactor 是 poller 驱动的事件循环，poll timeout 是*绝对协议 deadline* 而非固定节拍，ACK 路径是交互式的——每个 burst 的第一个包立即回 ACK，其余包合并进同一个 ACK。这很关键，因为固定 poll tick 曾经门控每个 cwnd-limited round：每个 ACK 都被压在 `ack_delay()` *再加*下一次 poll 唤醒后面，环回上 64 KiB 流每轮约 5 ms。改成即时 ACK + deadline 折叠后，`h3_sequential` 是 p50 ~115 µs / max ~0.2 ms，`h3_parallel`×4 是 p50 ~180 µs / p99 ~0.35 ms，64 KiB 上传 p50 ~1.15 ms，64 KiB 下载 p99 ~0.74 ms（cwnd 长起来后单 burst 完成）。`Stats` 里的 `h3_ack_deferred` / `h3_credit_stalls` 可以证明到底是批次窗口还是拥塞窗口在给一条流限速。这些是单台 runner 的 loopback 数字——对比请在相同 runner 上进行，就像 `network` bench 跨主机做的那样。
+基准工作流还记录跨机测试、连接与流统计（`STATS`）、TLS 验证结果（`TLSVERIFY`）及 `cargo-fuzz` 解析器测试结果。汇总报告见 [Github_Action_Benchmark.md](https://github.com/blueokanna/Courierust/blob/main/Github_Action_Benchmark.md)。
 
 ```bash
 cargo bench --manifest-path benches/Cargo.toml --bench throughput
 cargo bench --manifest-path benches/Cargo.toml --bench concurrency
 cargo bench --manifest-path benches/Cargo.toml --bench ws
 cargo bench --manifest-path benches/Cargo.toml --bench complexity
+cargo bench --manifest-path benches/Cargo.toml --locked --bench client_allocations
+cargo bench --manifest-path benches/Cargo.toml --locked --bench client_peak
+cargo bench --manifest-path benches/Cargo.toml --locked --bench compare
 cargo bench --manifest-path benches/Cargo.toml --bench interop
 cargo bench --manifest-path benches/Cargo.toml --bench network
 cargo fuzz run --fuzz-dir fuzz h2_frame -- -max_total_time=20
 ```
 
-每条 `RESULT|...` 都带 `p50_us` … `p99_us`，报告脚本（`scripts/generate_benchmark_report.sh`）可生成分位表。这些是 loopback 测量；WAN / TLS / 真实 handler 的数字取决于你的部署——这正是套件要报完整尾部而非单一均值的原因。
+比较延迟百分位数时应保持传输方式、载荷、并发度和连接策略一致。`scripts/generate_benchmark_report.sh` 汇总报告中的百分位数。1 MiB h2c 上传测试验证请求体超过可用发送窗口时的 `WINDOW_UPDATE` 处理。应同时记录吞吐量、实际连接数和并发流数。
 
-## 互操作证据
+对 HTTP/2，Courierust 限制可接收请求的连接数，正在建立的连接也占名额。reqwest 的 `pool_max_idle_per_host` 限制空闲连接数。两者设置相同时，并发负载下的实际连接数仍可能不同。对 HTTP/3，`h3_ack_deferred` 统计推迟发送 ACK 的次数，`h3_credit_stalls` 统计拥塞窗口阻止发送的次数。应结合延迟和数据包跟踪结果解读这两个指标。
 
-`benches` 工作区还附带一套专门的**互操作验证**（`cargo bench --manifest-path benches/Cargo.toml --bench interop`）：在真实 socket 上让 Courierust 与主流 Rust HTTP 栈互通并断言语义正确（而非只测性能）：
+## 互操作验证
 
-- Courierust h1/h2c **客户端** → hyper h1/h2 **服务端**：路径回显、POST 回显、keep-alive 复用、h2 多路复用（并发不同路径不得串线）；
-- hyper-util h1/h2c **客户端** → Courierust **服务端**，以及 reqwest（blocking，h1 与 h2c prior knowledge）→ Courierust **服务端**；
-- 对真实 hyper 服务端的 1 MiB 请求/响应往返（双向流控窗口补充）与慢读 sanity 检查；
-- **HTTP/3 自互操作**（H3 客户端与服务器均为本 crate 实现；独立 Quinn/h3 对照另行运行）：GET/POST 往返、池化连接复用、双向 256 KiB 请求/响应流控、单条 QUIC 连接上的并发流多路复用——作为 H3 路径的环回回归门（同样接入 `benchmark.yml`）。
+| 套件 | 测试对端与验证内容 |
+|---|---|
+| `interop` HTTP/1.1 和 h2c | Courierust 客户端连接 hyper 服务端，hyper-util 和 reqwest 客户端连接 Courierust 服务端。覆盖路径隔离、POST、连接复用、单连接多路复用、1 MiB h2c 双向传输及收到 GOAWAY 后向同一源重新建连。 |
+| `interop` TLS 1.3 | Courierust 与 rustls 交替充当 HTTP/1.1 客户端和服务端。rustls 对端核对 ALPN，并确认首条 TCP 连接完成完整握手、第二条连接恢复会话。 |
+| `interop` HTTP/3 | Courierust 客户端在同一条连接上向 Quinn/h3 服务端发送 GET 和 64 KiB POST。另有 Courierust 双端回环用例，覆盖连接池复用、双向 256 KiB 传输及并发流。 |
+| `compare` HTTP/3 | Quinn/h3 和 Courierust 客户端各自复用一条连接，请求同一 Courierust 服务端。每次校验响应状态码和 1 KiB、64 KiB 正文的全部字节。交换失败时记录 `not_available` 及原因。 |
+| `tls-interop.yml` | `scripts/tls_interop.sh` 使用 OpenSSL、curl、nginx 及 rustls 与 hyper 的组合验证 TLS 互操作。rustls 对端报告实际协商的 TLS 版本与 ALPN。 |
+| `cross-machine.yml` | 两台自托管运行器使用同一 `network` 二进制程序进行跨机与回环测量。硬件、调度和网络条件均可能影响结果。 |
 
-该套件在每个 PR 的 CI（`benchmark.yml`）中运行，真实互操作回归会让流水线失败。主流 crate 仅是 bench 工作区的 dev 依赖；`courierust` 库本身保持零依赖。
+若客户端在 `supported_groups` 中列出 X25519，首次 ClientHello 却未提供相应的密钥份额，QUIC 服务端会通过 TLS 1.3 HelloRetryRequest 请求补发一次。以下命令为 `compare` 增加仅启用 X25519 的 Quinn 诊断，结果写入 `DIAGNOSTIC|case=quinn_h3_x25519`，与默认配置的计时和错误分开记录。
 
-`compare` bench 还跑一个 **HTTP/3 对比**，对端是业界标准的 **quinn + h3 crate**：两个客户端都复用同一条池化 QUIC 连接、面向同一个 Courierust H3 服务端，测量热路径每请求延迟（1 KiB / 64 KiB）。quinn 行只在独立的 quinn/rustls QUIC/TLS 握手真正与 Courierust 服务端完成时才报告——完成时两行都带实测 p50/p99；不能完成时（真实的跨实现互操作缺口）quinn 行如实报告 `not_available` 并附失败原因，绝不造假。应比较同一次运行的实测值，不将某台机器的时延当成固定基准。
+```bash
+BENCH_H3_X25519=1 cargo +1.98.0 bench --locked --manifest-path benches/Cargo.toml --bench compare
+```
 
-自互操作只能证明 Courierust 的 TLS 与*自己*一致。为了对照独立实现验证 TLS 层，另一个工作流（`tls-interop.yml`，脚本 `scripts/tls_interop.sh`）用一次性 CA 签发的证书驱动 **OpenSSL `s_server`**（Courierust 客户端 → OpenSSL）、**`curl` / `openssl s_client`**（独立栈 → Courierust 服务端，h1 + h2 ALPN）、**带 HTTP/2 的 nginx**（Courierust h2 客户端 → nginx）以及 **rustls + hyper 对端**（`benches/src/tls_peer.rs`，h1 双向）。rustls 行里的 TLS 版本与 ALPN 取自对端自己打印的协商结果——绝不会出现「握手没选的版本被写进行里」。
-
-环回数字永远说明不了线缆代价。`cross-machine.yml` 在两台**不同物理机上的自托管 runner**（标签 `courierust-server` / `courierust-client`）上运行同一个 `network` bench 二进制，并把得到的 `NETWORK|...` 行与同一二进制的环回基线对比——两次运行之间的 rps/p99 差距就是网络路径，而不是协议栈。
-
-完整的 [协议对照说明](https://github.com/blueokanna/Courierust/blob/main/benches/README.md) 记录 H1/H2/H3、rustls TLS、tonic gRPC 和 tungstenite WebSocket 的矩阵、配置、复现命令及覆盖边界。
+[协议对照说明](https://github.com/blueokanna/Courierust/blob/main/benches/README.md) 记录对端版本、负载、校验规则和覆盖范围。对照依赖仅用于基准工作区。
 
 ## 测试
 
-下面的数量按测试二进制区分，可与一次实际运行一一对应：
-
-- **单元测试**（`cargo test --lib`）：覆盖 HPACK 全部 RFC 向量（C.2/C.3/C.4/C.5/C.6）、Huffman 编解码（含解码输出上限）、帧编解码、状态机、流控、WUCS 调度、JA3/JA4 公开记录比对、指纹解析、TLS 1.3 握手与 RFC 8448 密钥调度、TLS 1.2 握手（ECDHE-RSA/ECDSA AEAD 套件、PRF、RFC 5746 重协商回显、Ed25519 ServerKeyExchange 签名/验证）、X25519/Ed25519/ECDSA/RSA 原语、DEFLATE/gzip 编解码（往返、CRC-32 向量、损坏拒绝、输出上限、与 Python zlib 输出交叉验证，以及覆盖距离码 22-29 的远距离向量）、**WebSocket 引擎**（掩码相位表、最短长度编码、控制帧规则、增量 UTF-8 校验、握手解析、共享关闭标志、RFC 7692 协商）、轮询器 self-pipe（唤醒描述符）语义与「已关闭描述符」契约、h2 池的加权负载记账、`application/x-www-form-urlencoded` 编解码（WHATWG 透传集、`+`/`%XX` 往返、拒绝畸形转义与非 UTF-8）、h1/h2/h3 共用的字段值字符类，以及按 RFC 8446 §4.6.1 逐字段走线的 `NewSessionTicket` 线格式（空的扩展向量仍然是向量）与「武装的读截止时间在每个平台都表现为 `Timeout`」这条契约，PEM 读取器（护甲规则、三种私钥容器）、`Identity` 加载（PEM/DER 校验、私钥与证书不匹配、`Debug` 只打印私钥长度而非字节）、同时带两种分帧时的拒绝判定（RFC 9112 §6.1 / CWE-444），以及按 RFC 3986 §5.4 参考向量核对的重定向解析。
-- **集成测试**（`tests/integration.rs`）覆盖 TLS、排队中的 HTTP/2 和独立 `CONNECT` 隧道的连接上限、真实 TCP 环回上的 h1/h2/HTTPS 请求往返、keep-alive 复用、chunked、重定向、h2 并发多路复用、流式响应、大体积流控往返、gRPC unary/服务端流/客户端流/双向流与错误状态/trailers/deadline 执行、gzip 往返、`grpc.health.v1.Health` `Check` + `Watch`、RFC 7540 §3.2 `h2c` Upgrade、并发证明（慢流不阻塞同连接其他流；大量空闲流按连接而非按流占 worker；空闲连接羊群不阻塞新请求；事件调度器回收 slow-loris 并执行 `max_connections`；服务端流式响应按短节奏冲刷；单条 h2 连接并发突发不饥饿）、**请求构建**（`Client::request` 与快捷方法发全部动词、`query`/`form` 编码、basic/bearer 认证、客户端默认头与请求自身字段的优先级、跨源重定向不被带回默认凭据、h1 与 h2 上的每请求截止时间且连接仍可复用、含 CR/LF 的头值在 h1/h2 均被拒绝）、**h1 分帧回归**（`Content-Length: 0` 必须被应答而不是挂起；HEAD 响应到头部块就结束），以及 **TLS 策略/加固**（信任拒绝、过期证书、不可信签发链、自签名但显式信任、主机名不匹配、ALPN 一致、TLS 1.2 与 TLS 1.3 分别用 RSA / P-384 / Ed25519 身份的完整往返、纯 TLS 1.3 客户端拒绝 TLS 1.2 服务器——绝不静默降级——与 RFC 8446 降级哨兵、握手中断失败、畸形 TLS 输入存活、`verify:false`），以及 **PEM 身份加载**（用 `tests/certs/*.pem` 的 OpenSSL 夹具启动的服务端能真的服务请求；带中间证书的链加载为两张证书；取自另一张证书的私钥在加载时被拒绝），以及 **请求走私防护**（同时带两种分帧的请求被**两个驱动**同样以 `400` 回答，其后面流水线发送的字节绝不会被当作第二个请求解析）和相对 `Location` 按请求路径解析（RFC 3986 §5.2）。
-- **HTTP/3 测试 14 个**（`tests/h3.rs` + `tests/h3_key_update.rs`）：QUIC v1 + TLS 1.3 真实 UDP 套接字、走公共 `Client`/`Server`：GET/POST 往返、池化连接复用、双向 256 KiB 请求/响应流控、并发多路复用、每请求 deadline 执行、HEAD 响应不等 handler 的流式 body、双向 key update，以及 H3 TLS 安全（不信任 / 过期 / 错误证书链 / 主机名不匹配证书均在握手阶段拒绝）。
-- **HTTP/2 加固测试 39 个**（`tests/h2_hardening.rs`）：恶意帧输入（超长帧、畸形 SETTINGS/PING/WINDOW_UPDATE、填充越界的 PADDED HEADERS、流级零增量 `WINDOW_UPDATE` 必须停留在流级错误、空闲流上的 `WINDOW_UPDATE`、流控窗口溢出、HPACK 头表与 Huffman 炸弹、截断/EOS Huffman、伪头顺序、`content-length` 不一致、非法 `transfer-encoding`/`connection` 系头、含 NUL/CR/LF 的字段值报流错误而非连接错误、两端 `SETTINGS_MAX_CONCURRENT_STREAMS` 强制、`h2c` 存活检测：SETTINGS_TIMEOUT 与 keepalive 死对端检测）。
-- **WebSocket 端到端测试 37 个**（`tests/ws.rs`）：真实服务端 + 真实客户端 + 真实 socket，覆盖升级握手（含 RFC 6455 accept-key 官方向量）、双向掩码、带交错控制帧的分片重组、`permessage-deflate` 协商与 RFC 7692 互操作、UTF-8 失败码、关闭握手的干净性、本 crate TLS 上的 `wss://`、其他线程推送、握手上携带客户端默认头、Origin / 子协议策略、帧/消息/队列上限，以及 reactor 回归（一条连接关闭后仍打开的连接必须继续被服务；健康 reactor 的等待自愈次数为 0）。
-- **代理测试 6 个**（`tests/proxy.rs`）：客户端对上一个只用标准库写成的 HTTP 代理——被测实现只有客户端自身。`https://` 走 `CONNECT` 隧道且凭据对代理可见、对源站不可见；`http://` 使用绝对请求形式（含 `OPTIONS *` 以空路径绝对形式出行，RFC 9110 §9.3.7）；请求自带的 `Proxy-Authorization` 优先于配置凭据，且该跳上只会出现一个；被拒绝的 `CONNECT` 会带回代理的 `403`；`http3`/`h2c` + 代理在开套接字之前就被拒绝。
-- **7 个 fuzz 目标**（`cargo-fuzz`，`fuzz/fuzz_targets`）：`h2_frame`、`hpack_block`、`h1_request`（两个服务端解析器共用的 request/header/chunked 路径）、`h2_connection`（用恶意帧流在两种角色下驱动完整 h2 状态机）、`ws_frame`、`ws_handshake` 与 `ws_session`。七个目标全部进 CI：`benchmark.yml` 的 PR 期冒烟给每个 20 秒墙钟，nightly 的 `fuzz-long.yml` 每个目标一个独立作业、30–120 分钟预算；卫星作业另外对全部目标做类型检查，三个 WebSocket 目标的断言在 `tests/ws.rs` 的确定性属性测试里有对应实现。
-- **文档一致性测试 5 个**（`tests/readme_parity.rs`）：`README.md` 与 `README_CN.md` 必须包含完全相同的可复制代码块（逐字节）、同一张结构图，且只能使用绝对链接（crates.io/docs.rs 不提供相对目标的文件）；每个 `src/<模块>/README.md` / `README_CN.md` 对、以及每个 `wiki/en/*.md` / `wiki/zh/*.md` 对都必须包含相同的代码（注释可翻译）。
-- **README / wiki doctest**：`README.md`、每个 `src/<模块>/README.md` 以及每个 `wiki/en/*.md` 页面里的所有 `rust` 代码块都由 `cargo test --doc` 编译，因此示例一旦失效会在 CI 失败，而不是让用户照抄到坏代码。
+| 测试入口 | 覆盖范围 |
+|---|---|
+| `cargo test --lib` | 协议编解码和状态机、HPACK 与 QPACK、TLS、压缩、调度、连接名额分配、重传和流控。 |
+| `tests/integration.rs` | TCP 回环、HTTP/1.1 分帧、h2c Upgrade、TLS 策略、请求构建、重定向、gRPC 流式调用、截止时间和工作线程上限。 |
+| `tests/h2_client_flow.rs` | 流名额分配、排队超时、响应取消、并发下载及已完成响应占用的接收额度。 |
+| `tests/h2_hardening.rs` | 非法帧和字段区段、窗口溢出、流级和连接级错误、SETTINGS 限制及连接保活。 |
+| `tests/h3.rs`、`tests/h3_key_update.rs` | UDP 连接复用、双向传输、并发流、独立截止时间、证书校验、密钥更新及关停后重新绑定 TCP 和 UDP 端口。 |
+| `tests/retry.rs`、`tests/proxy.rs` | 重放条件、重复上传、代理请求目标、CONNECT 及凭据作用域。 |
+| `tests/ws.rs` | 升级握手、掩码、分片、压缩、UTF-8 校验、连接关闭及队列上限。 |
+| `tests/readme_parity.rs`、`cargo test --doc` | 双语代码和结构图一致性、根 README 链接以及英文 README 和 wiki 中 Rust 示例的编译。 |
+| `fuzz/fuzz_targets` | HTTP/1 请求解析、HPACK、HTTP/2 帧及连接、WebSocket 帧、握手和会话。 |
 
 `benches/` 和 `fuzz/` 各有独立的锁文件，使用 Rust 1.98.0。根目录的 Cargo 命令不会覆盖这两个工作区。VS Code 任务 `ci: preflight` 会执行下列格式检查、Clippy 检查和全部 fuzz 目标的编译检查。`--workspace` 让协议基准和线程池基准一起接受检查。测试需单独运行。
 
@@ -553,7 +531,7 @@ cargo +1.98.0 test --manifest-path benches/Cargo.toml --locked --lib
 pwsh -File scripts/test_protocol_summary.ps1
 ```
 
-发版时，三个锁文件必须与包版本号在同一次提交中更新。根锁文件保留 Cargo v3 格式，保证 Rust 1.78 可以读取；bench 和 fuzz 的独立锁文件可以使用 v4。CI 同时检查最低支持版本与 stable Clippy，构建统一使用 `--locked`，避免构建过程悄悄修复过期的锁文件。
+发布新版本时，在更新包版本号的同一次提交中更新三个锁文件。根锁文件使用 Cargo v3 格式以兼容 Rust 1.78。基准与模糊测试工作区的独立锁文件可使用 v4。CI 使用最低支持版本和稳定版工具链运行 Clippy，构建时通过 `--locked` 检测过期的锁文件。
 
 ```bash
 cargo +1.78.0 generate-lockfile
@@ -566,15 +544,15 @@ cargo +1.98.0 metadata --manifest-path fuzz/Cargo.toml --locked --format-version
 
 ## 许可
 
-**PolyForm Perimeter License 1.0.1**——见 [`LICENSE`](https://github.com/blueokanna/Courierust/blob/main/LICENSE)：正文是官方 [PolyForm Perimeter
-1.0.1](https://polyformproject.org/licenses/perimeter/1.0.1)，末尾多出一段由许可人自己增加的附加条款。
+**Courierust Public Attribution License** 纳入完整的 Apache 2.0 正文，并要求在对外分发或提供对外网络服务时公开署名。
 
-实际含义：
+- **对外分发。** 向外部提供 Courierust、其修改版本、其中的部分代码，或集成、依赖这些代码的项目或产品时，须在该项目或产品的公开 README、文档、下载页或第三方声明中展示署名。
+- **对外网络服务。** 使用 Courierust 或其修改版本向外部用户提供网络服务时，须在公开服务文档中展示署名，或展示在服务站点或文档链接的公开关于页、法律声明或致谢页。通过后端使用 Courierust 的服务和需要账号登录的服务均适用。
+- **内部使用。** 仅供个人或组织内部使用且无外部用户、无对外分发时，免于公开署名。
 
-- **可免费用于除「竞争产品」之外的任何目的。** 阅读、构建、修改、自托管、内嵌进公司内部或客户系统、教学使用、随非竞争软件分发：都允许。不允许的是向他人提供替代本软件功能或价值的产品——包括以服务接口形式提供，也包括移植到其它语言（见
-  [Noncompete](https://polyformproject.org/licenses/perimeter/1.0.1/#noncompete) 与
-  [Competition](https://polyformproject.org/licenses/perimeter/1.0.1/#competition)）。
-- **不是 OSI 认可的开源许可**，而是 *source-available（源码可获取）* 许可：源码可以按上面的条款阅读和修改，而且你转发出去的副本，接收方也同时得到这份条款（见 *Notices*：分发时保留本文件）。
-- **无担保、无责任**（在法律允许范围内），并且末尾那段附加条款把同样的限制延伸到「他人用本软件（或其改动/衍生作品）从事违法行为」的情形（见 `LICENSE` 末尾
-  *Additional Term Adopted by the Licensor*）。
+> Uses Courierust by blueokanna and HyphenTeam.
+
+署名须在无需登录或付费的情况下可读。可调整措辞，但须保留项目名及两项作者署名。
+
+遵守许可条款即可商用或闭源分发。分发 Courierust 或其衍生作品时，须向接收方提供完整许可，并按第 4 条保留适用声明。此前授予的权利适用当时的许可条款。[许可全文](https://github.com/blueokanna/Courierust/blob/main/LICENSE) · [版权与署名声明](https://github.com/blueokanna/Courierust/blob/main/NOTICE)
 

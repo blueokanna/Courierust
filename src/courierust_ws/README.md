@@ -196,3 +196,7 @@ See [`examples/ws_echo.rs`](../../examples/ws_echo.rs) and [`examples/ws_client.
 - Runnable demos: `cargo run --example ws_echo` (server + client in one process), `cargo run --example ws_client` (production client options against any endpoint).
 - Measurements and honest weaknesses: [`benches/WS_BENCHMARK.md`](../../benches/WS_BENCHMARK.md).
 - Server/client integration details: [`../courierust_server/README.md`](../courierust_server/README.md) (the `Handler::websocket` hook and the reactor) and [`../courierust_client/README.md`](../courierust_client/README.md).
+
+## License
+
+The WebSocket module is covered by the Courierust Public Attribution License. [License](../../LICENSE) · [Notice](../../NOTICE)

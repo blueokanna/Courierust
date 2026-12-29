@@ -1,11 +1,8 @@
 //! HPACK (RFC 7541): header block encoder and decoder.
 //!
-//! The decoder is the correctness-critical half — it is validated
-//! against the RFC 7541 Appendix C byte examples. The encoder is
-//! free-form (RFC grants encoders latitude) but follows the canonical
-//! strategy: full-match indexed, then literal-with-indexed-name plus
-//! incremental indexing for reusable values, never-indexed for
-//! sensitive fields, Huffman when it shortens the wire form.
+//! The encoder uses indexed representations for exact matches, incremental
+//! indexing for reusable literals and never-indexed literals for sensitive
+//! fields. The decoder tests cover the examples in RFC 7541 Appendix C.
 
 pub mod huffman;
 pub mod huffman_table;
@@ -13,9 +10,10 @@ pub mod table;
 
 use crate::courierust_bytes::{Bytes, BytesMut};
 use crate::courierust_error::{Error, Result};
-use crate::courierust_hpack::huffman::{encode as huffman_encode, HuffmanDecoder};
+use crate::courierust_hpack::huffman::HuffmanDecoder;
 use crate::courierust_hpack::table::Table;
-use crate::courierust_http::header::{HeaderName, HeaderValue};
+use crate::courierust_http::header::{HeaderName, HeaderValue, SENSITIVE_NAMES};
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 /// One decoded/encoded header field with its sensitivity marker.
@@ -59,14 +57,6 @@ pub type HeaderList = Vec<HeaderField>;
 /// spent on an enormous number of tiny fields.
 const FIELD_OVERHEAD: usize = 32;
 
-/// Names that are conventionally never compressed (RFC 7541 §7.1.3).
-const SENSITIVE_NAMES: [&str; 4] = [
-    "authorization",
-    "cookie",
-    "proxy-authorization",
-    "set-cookie",
-];
-
 /// Read an RFC 7541 §5.1 integer with an `n`-bit prefix whose value bits
 /// are in `prefix`. `pos` is advanced past continuation octets.
 fn read_int(input: &[u8], pos: &mut usize, n: u8, prefix: u8) -> Result<usize> {
@@ -82,16 +72,13 @@ fn read_int(input: &[u8], pos: &mut usize, n: u8, prefix: u8) -> Result<usize> {
         }
         let b = input[*pos];
         *pos += 1;
-        // Checked arithmetic: a hostile integer can exceed usize::MAX
-        // (panic in debug / wrap in release); every caller re-validates
-        // the result, but reject it here so the parser stays exact.
-        // `checked_shl` also keeps a shift past the machine word width
-        // from panicking on 32-bit targets instead of erroring.
-        let part = ((b & 0x7f) as usize)
-            .checked_shl(shift as u32)
-            .ok_or_else(|| Error::overflow("HPACK: integer too large"))?;
+        // The last base-128 digit may have fewer than seven usable bits.
+        let digit = (b & 0x7f) as usize;
+        if digit > usize::MAX >> shift {
+            return Err(Error::overflow("HPACK: integer too large"));
+        }
         val = val
-            .checked_add(part)
+            .checked_add(digit << shift)
             .ok_or_else(|| Error::overflow("HPACK: integer overflow"))?;
         if b & 0x80 == 0 {
             return Ok(val);
@@ -104,12 +91,12 @@ fn read_int(input: &[u8], pos: &mut usize, n: u8, prefix: u8) -> Result<usize> {
 }
 
 /// Read an RFC 7541 §5.2 string literal (Huffman bit + 7-bit length).
-fn read_string(
-    input: &[u8],
+fn read_string<'a>(
+    input: &'a [u8],
     pos: &mut usize,
     max_len: usize,
     huff: &HuffmanDecoder,
-) -> Result<Bytes> {
+) -> Result<Cow<'a, [u8]>> {
     if *pos >= input.len() {
         return Err(Error::protocol("HPACK: truncated string"));
     }
@@ -117,24 +104,29 @@ fn read_string(
     *pos += 1;
     let huffman = b & 0x80 != 0;
     let len = read_int(input, pos, 7, b & 0x7f)?;
-    if len > max_len {
+    // Even the longest code occupies at most four octets per symbol.
+    let max_encoded = if huffman {
+        max_len.saturating_mul(4)
+    } else {
+        max_len
+    };
+    if len > max_encoded {
         return Err(Error::overflow("HPACK: string exceeds limit"));
     }
-    if *pos + len > input.len() {
+    if len > input.len() - *pos {
         return Err(Error::protocol("HPACK: truncated string data"));
     }
     let raw = &input[*pos..*pos + len];
     *pos += len;
     if huffman {
-        let mut out = Vec::with_capacity(len);
-        // RFC 7541 Huffman expands by at most ~1.6×, so 2× the encoded
-        // length is a hard cap on the decoded string; exceeding it is a
-        // decompression-bomb guard, not a protocol error.
-        huff.decode(raw, &mut out, len.saturating_mul(2))
-            .map_err(|e| Error::protocol(format!("HPACK: Huffman decode error: {e:?}")))?;
-        Ok(Bytes::from(out))
+        let mut out = Vec::with_capacity(len.min(max_len));
+        huff.decode(raw, &mut out, max_len).map_err(|e| match e {
+            huffman::DecodeError::OutputLimit => Error::overflow("HPACK: header list too large"),
+            _ => Error::protocol(format!("HPACK: Huffman decode error: {e:?}")),
+        })?;
+        Ok(Cow::Owned(out))
     } else {
-        Ok(Bytes::from(raw))
+        Ok(Cow::Borrowed(raw))
     }
 }
 
@@ -149,35 +141,19 @@ pub struct Decoder {
     max_table_size: usize,
     /// Cap on the summed size of one decoded header list.
     max_header_list_size: usize,
-    /// Cap on a single string literal.
-    max_string_size: usize,
-}
-
-/// Wrap raw field-value bytes without a character-class check.
-///
-/// RFC 9113 §8.2.1 makes a value containing NUL, CR or LF *malformed*, which
-/// §8.1.1 turns into a stream error — while §4.3 makes a *decoding* failure a
-/// connection error. Rejecting the value here would report the malformed
-/// message as the harsher of the two and kill every other stream on the
-/// connection, so the check belongs to the message layer
-/// (`courierust_h2::connection::validate_header_block`), which sees the whole
-/// field section and can reset just that stream.
-#[inline]
-fn raw_value(bytes: &[u8]) -> HeaderValue {
-    // `From<Vec<u8>>` deliberately skips validation; see above.
-    HeaderValue::from(bytes.to_vec())
 }
 
 impl Decoder {
     /// New decoder. `max_table_size` is what we advertised to the peer;
     /// `max_header_list_size` is our SETTINGS_MAX_HEADER_LIST_SIZE.
     pub fn new(max_table_size: usize, max_header_list_size: usize) -> Self {
+        let mut table = Table::default();
+        table.dynamic().set_max_size(max_table_size.min(4096));
         Self {
-            table: Table::default(),
+            table,
             huff: HuffmanDecoder::new(),
             max_table_size,
             max_header_list_size,
-            max_string_size: core::cmp::max(max_header_list_size.saturating_mul(4), 1 << 20),
         }
     }
 
@@ -190,61 +166,16 @@ impl Decoder {
     /// Decode a complete header block.
     pub fn decode(&mut self, input: &[u8]) -> Result<HeaderList> {
         let mut out = HeaderList::new();
-        let mut total = 0usize;
+        let mut remaining = self.max_header_list_size;
         let mut pos = 0usize;
-        let mut saw_rep = false;
         while pos < input.len() {
             // The dispatch byte is consumed here; `read_int` only consumes
             // continuation octets beyond the prefix.
             let b = input[pos];
             pos += 1;
-            if b & 0x80 != 0 {
-                // Indexed header field (§6.1)
-                let idx = read_int(input, &mut pos, 7, b & 0x7f)?;
-                if idx == 0 {
-                    return Err(Error::protocol("HPACK: indexed with index 0"));
-                }
-                let (n, v) = self
-                    .table
-                    .get(idx)
-                    .ok_or_else(|| Error::protocol("HPACK: index out of range"))?;
-                let name = HeaderName::from_hpack_bytes(n)?;
-                let value = raw_value(v);
-                total = checked_add(total, FIELD_OVERHEAD + n.len() + v.len())?;
-                if total > self.max_header_list_size {
-                    return Err(Error::overflow("HPACK: header list too large"));
-                }
-                out.push(HeaderField::new(name, value));
-                saw_rep = true;
-            } else if b & 0x40 != 0 {
-                // Literal with incremental indexing (§6.2.1)
-                let name_idx = read_int(input, &mut pos, 6, b & 0x3f)?;
-                let (name_bytes, name_len) = if name_idx == 0 {
-                    let s = read_string(input, &mut pos, self.max_string_size, &self.huff)?;
-                    let l = s.len();
-                    (s, l)
-                } else {
-                    let (n, _) = self
-                        .table
-                        .get(name_idx)
-                        .ok_or_else(|| Error::protocol("HPACK: name index out of range"))?;
-                    (Bytes::from(n), n.len())
-                };
-                let name = HeaderName::from_hpack_bytes(name_bytes.as_slice())?;
-                let value = read_string(input, &mut pos, self.max_string_size, &self.huff)?;
-                let vbytes = value.as_slice();
-                let value = raw_value(vbytes);
-                total = checked_add(total, FIELD_OVERHEAD + name_len + vbytes.len())?;
-                if total > self.max_header_list_size {
-                    return Err(Error::overflow("HPACK: header list too large"));
-                }
-                // Insert into the dynamic table (only if it fits).
-                self.table.dynamic().insert(name.as_bytes(), vbytes);
-                out.push(HeaderField::new(name, value));
-                saw_rep = true;
-            } else if b & 0x20 != 0 {
+            if b & 0xe0 == 0x20 {
                 // Dynamic table size update (§6.3)
-                if saw_rep {
+                if !out.is_empty() {
                     return Err(Error::protocol(
                         "HPACK: size update after field representations",
                     ));
@@ -256,45 +187,65 @@ impl Decoder {
                     ));
                 }
                 self.table.dynamic().set_max_size(new);
+                continue;
+            }
+
+            remaining = charge(remaining, FIELD_OVERHEAD)?;
+            let (name, value, never_indexed) = if b & 0x80 != 0 {
+                // Indexed header field (§6.1)
+                let idx = read_int(input, &mut pos, 7, b & 0x7f)?;
+                if idx == 0 {
+                    return Err(Error::protocol("HPACK: indexed with index 0"));
+                }
+                let (n, v) = self
+                    .table
+                    .indexed(idx)
+                    .ok_or_else(|| Error::protocol("HPACK: index out of range"))?;
+                remaining = charge(remaining, n.len())?;
+                remaining = charge(remaining, v.len())?;
+                (HeaderName::from_hpack_bytes(n)?, v, false)
             } else {
-                // Literal without indexing (§6.2.2) or never indexed (§6.2.3)
-                let never_indexed = b & 0x10 != 0;
-                let name_idx = read_int(input, &mut pos, 4, b & 0x0f)?;
-                let (name_bytes, name_len) = if name_idx == 0 {
-                    let s = read_string(input, &mut pos, self.max_string_size, &self.huff)?;
-                    let l = s.len();
-                    (s, l)
+                // All three literal representations share the same name
+                // and value grammar. Only the prefix and indexing differ.
+                let insert = b & 0x40 != 0;
+                let prefix = if insert { 6 } else { 4 };
+                let name_idx = read_int(input, &mut pos, prefix, b & ((1 << prefix) - 1))?;
+                let name_bytes = if name_idx == 0 {
+                    read_string(input, &mut pos, remaining, &self.huff)?
                 } else {
                     let (n, _) = self
                         .table
                         .get(name_idx)
                         .ok_or_else(|| Error::protocol("HPACK: name index out of range"))?;
-                    (Bytes::from(n), n.len())
+                    Cow::Borrowed(n)
                 };
-                let name = HeaderName::from_hpack_bytes(name_bytes.as_slice())?;
-                let value = read_string(input, &mut pos, self.max_string_size, &self.huff)?;
-                let vbytes = value.as_slice();
-                let value = raw_value(vbytes);
-                total = checked_add(total, FIELD_OVERHEAD + name_len + vbytes.len())?;
-                if total > self.max_header_list_size {
-                    return Err(Error::overflow("HPACK: header list too large"));
+                remaining = charge(remaining, name_bytes.len())?;
+                let name = HeaderName::from_hpack_bytes(&name_bytes)?;
+                let raw = read_string(input, &mut pos, remaining, &self.huff)?;
+                remaining = charge(remaining, raw.len())?;
+                let value = Bytes::from(raw.into_owned());
+                if insert {
+                    self.table.dynamic().insert_decoded(name.as_bytes(), &value);
                 }
-                out.push(HeaderField {
-                    name,
-                    value,
-                    never_indexed,
-                });
-                saw_rep = true;
-            }
+                (name, value, !insert && b & 0x10 != 0)
+            };
+            // The HTTP/2 message layer checks NUL, CR and LF so malformed
+            // values reset just the affected stream (RFC 9113 §8.2.1).
+            out.push(HeaderField {
+                name,
+                value: HeaderValue::from(value),
+                never_indexed,
+            });
         }
         Ok(out)
     }
 }
 
 #[inline]
-fn checked_add(a: usize, b: usize) -> Result<usize> {
-    a.checked_add(b)
-        .ok_or_else(|| Error::overflow("HPACK: size arithmetic overflow"))
+fn charge(remaining: usize, size: usize) -> Result<usize> {
+    remaining
+        .checked_sub(size)
+        .ok_or_else(|| Error::overflow("HPACK: header list too large"))
 }
 
 /// HPACK encoder (RFC 7541 §2 / §6). One instance per direction per
@@ -364,7 +315,7 @@ impl Encoder {
         for f in fields {
             let name = f.name.as_bytes();
             let value = f.value.as_bytes();
-            let sensitive = f.never_indexed || is_sensitive_name(name);
+            let sensitive = f.never_indexed || SENSITIVE_NAMES.contains(&f.name.as_str());
 
             if !sensitive {
                 if let Some(idx) = self.table.find_full(name, value) {
@@ -390,11 +341,6 @@ impl Encoder {
             }
         }
     }
-}
-
-#[inline]
-fn is_sensitive_name(name: &[u8]) -> bool {
-    SENSITIVE_NAMES.iter().any(|s| s.as_bytes() == name)
 }
 
 /// Whether a value is worth adding to the dynamic table.
@@ -426,12 +372,10 @@ fn write_int(prefix: u8, n: u8, value: usize, out: &mut BytesMut) {
 
 /// Write a string literal, choosing Huffman when it shortens the output.
 fn write_string(s: &[u8], out: &mut BytesMut) {
-    // Measure Huffman length without emitting.
-    let mut huff = Vec::with_capacity(s.len());
-    huffman_encode(s, &mut huff);
-    if huff.len() < s.len() {
-        write_int(0x80, 7, huff.len(), out);
-        out.extend_from_slice(&huff);
+    if let Some(len) = huffman::shorter_len(s) {
+        write_int(0x80, 7, len, out);
+        out.reserve(len);
+        huffman::encode_into(s, |byte| out.put_u8(byte));
     } else {
         write_int(0x00, 7, s.len(), out);
         out.extend_from_slice(s);
@@ -486,6 +430,43 @@ mod tests {
                 ..
             })
         ));
+        let last = (usize::BITS - 1) / 7;
+        let mut input = vec![0x80; last as usize];
+        input.push(1 << (usize::BITS - last * 7));
+        assert_eq!(
+            read_int(&input, &mut 0, 7, 127).unwrap_err().kind,
+            ErrorKind::Overflow
+        );
+    }
+
+    #[test]
+    fn indexed_values_share_storage_and_survive_eviction() {
+        let mut decoder = Decoder::new(4096, 1024);
+        let inserted = decoder.decode(b"\x40\x01x\x03abc").unwrap();
+        let indexed = decoder.decode(&[0xbe]).unwrap();
+        assert_eq!(
+            inserted[0].value.as_bytes().as_ptr(),
+            indexed[0].value.as_bytes().as_ptr()
+        );
+        decoder.decode(&[0x20]).unwrap();
+        assert_eq!(decoder.table_size(), 0);
+        assert_eq!(indexed[0].value.as_bytes(), b"abc");
+        assert!(decoder.decode(&[0xbe]).is_err());
+    }
+
+    #[test]
+    fn literals_respect_remaining_list_and_table_capacity() {
+        let mut wire = BytesMut::new();
+        let mut encoder = Encoder::new();
+        let fields = headers(&[(":method", "GET"), ("x", "www.example.com")]);
+        encoder.encode(&fields, &mut wire);
+        let size = 32 + 7 + 3 + 32 + 1 + 15;
+        let mut decoder = Decoder::new(0, size);
+        assert_eq!(decoder.decode(&wire).unwrap(), fields);
+        assert_eq!(decoder.table_size(), 0);
+        let mut short = Decoder::new(4096, size - 1);
+        assert_eq!(short.decode(&wire).unwrap_err().kind, ErrorKind::Overflow);
+        assert_eq!(short.table_size(), 0);
     }
 
     /// RFC 7541 §4.2: when the maximum table size changes more than once

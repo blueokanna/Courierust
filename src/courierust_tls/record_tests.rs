@@ -8,6 +8,23 @@ fn keys() -> key_schedule::TrafficKeys {
     }
 }
 
+#[test]
+fn client_hello_framing_checks_the_ccs_window_type_and_length() {
+    let read = |wire: &[u8], retry: bool| {
+        TlsIo::new(SliceReader::new(wire), VecWriter(Vec::new())).read_client_hello(retry)
+    };
+    let mut wire = vec![
+        20, 3, 3, 0, 1, 1, 22, 3, 3, 0, 2, 1, 0, 22, 3, 3, 0, 3, 0, 1, 42,
+    ];
+    assert_eq!(read(&wire, true).unwrap(), [1, 0, 0, 1, 42]);
+    assert!(read(&wire, false).is_err());
+    wire[5] = 2;
+    assert!(read(&wire, true).is_err());
+    assert!(read(&[22, 3, 3, 0, 4, 2, 0, 0, 0], false).is_err());
+    assert!(read(&[22, 3, 3, 0, 5, 1, 0, 0, 0, 0], false).is_err());
+    assert!(read(&[22, 3, 3, 0, 4, 1, 255, 255, 255], true).is_err());
+}
+
 fn stream<R: Read>(reader: R, version: TlsVersion) -> TlsStream<R, VecWriter> {
     let suite = key_schedule::CipherSuite::TlsAes128GcmSha256;
     TlsStream {
@@ -28,7 +45,6 @@ fn stream<R: Read>(reader: R, version: TlsVersion) -> TlsStream<R, VecWriter> {
         resumed: false,
         session_store: None,
         hostname: String::new(),
-        now: 0,
         write_app_secret: None,
         read_app_secret: None,
         pending_key_update: false,

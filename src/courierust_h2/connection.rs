@@ -271,6 +271,9 @@ pub struct Connection<R, W> {
     conn_send_window: FlowWindow,
     conn_recv_window: FlowWindow,
     conn_pending_release: i64,
+    // Optional application queue accounting. A closed stream can still
+    // have unread DATA in its response channel.
+    receive_budget: Option<ReceiveBudget>,
 
     // Events
     events: VecDeque<Event>,
@@ -334,6 +337,7 @@ impl<R: Read, W: Write> Connection<R, W> {
             conn_send_window: FlowWindow::new(conn_window, MAX_FLOW_WINDOW),
             conn_recv_window: FlowWindow::new(conn_window, MAX_FLOW_WINDOW),
             conn_pending_release: 0,
+            receive_budget: None,
             events: VecDeque::new(),
             recently_closed: VecDeque::new(),
             goaway_sent: false,
@@ -424,6 +428,24 @@ impl<R: Read, W: Write> Connection<R, W> {
     #[inline]
     pub fn open_stream_count(&self) -> usize {
         self.streams.open_count()
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn stream_open(&self, id: u32) -> bool {
+        self.streams.contains(&id)
+    }
+
+    /// Local validation failed before HEADERS. The peer has never seen
+    /// this stream, so an RST_STREAM would itself be a protocol error.
+    #[cfg(feature = "std")]
+    pub(crate) fn discard_idle_stream(&mut self, id: u32) {
+        if self
+            .streams
+            .get(&id)
+            .is_some_and(|s| s.state == StreamState::Idle)
+        {
+            self.streams.remove(&id);
+        }
     }
 
     /// Pop the next event, if any.
@@ -518,9 +540,7 @@ impl<R: Read, W: Write> Connection<R, W> {
             }
         }
         while let Some(f) = self.pending_frames.pop_front() {
-            let mut buf = BytesMut::with_capacity(64);
-            f.encode(&mut buf);
-            self.out.extend_from_slice(&buf);
+            f.encode(&mut self.out);
         }
         let _ = self.drain_out();
     }
@@ -658,10 +678,11 @@ impl<R: Read, W: Write> Connection<R, W> {
                 priority: None,
             });
         } else {
+            let mut block = Bytes::from(block.into_vec());
             let head = block.split_to(max);
             self.pending_frames.push_back(Frame::Headers {
                 stream_id,
-                block: Bytes::from(head.into_vec()),
+                block: head,
                 end_stream,
                 end_headers: false,
                 priority: None,
@@ -672,7 +693,7 @@ impl<R: Read, W: Write> Connection<R, W> {
                 self.pending_frames.push_back(Frame::Continuation {
                     stream_id,
                     end_headers: end,
-                    block: Bytes::from(part.into_vec()),
+                    block: part,
                 });
             }
         }
@@ -864,6 +885,50 @@ impl<R: Read, W: Write> Connection<R, W> {
         Ok(())
     }
 
+    /// Limit unread DATA across all streams, including completed responses.
+    /// Call before the first poll. The connection window starts at 65,535
+    /// octets under RFC 9113 and cannot be reduced. Report consumed or
+    /// discarded payload with [`Self::release_buffered`] even after END_STREAM.
+    /// With manual stream credit, also call [`Self::release_data`] per stream.
+    pub fn set_receive_budget(&mut self, bytes: u32) -> Result<()> {
+        if self.settings_sent || !(65_535..=0x7fff_ffff).contains(&bytes) {
+            return Err(Error::protocol("invalid or late HTTP/2 receive budget"));
+        }
+        self.receive_budget = Some(ReceiveBudget {
+            limit: bytes,
+            buffered: 0,
+        });
+        Ok(())
+    }
+
+    /// Return queue capacity for DATA consumed by the application. Padding
+    /// is accounted for internally. This never increases stream credit.
+    pub fn release_buffered(&mut self, bytes: usize) {
+        if let Some(budget) = &mut self.receive_budget {
+            budget.buffered = budget
+                .buffered
+                .saturating_sub(bytes.min(u32::MAX as usize) as u32);
+            self.release_connection_credit(0);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn receive_blocked(&self) -> bool {
+        self.conn_recv_window.available() == 0
+    }
+
+    /// The driver has drained all DATA events. Only bytes still queued for
+    /// the consumer are outstanding on this stream.
+    #[cfg(feature = "std")]
+    pub(crate) fn retain_data(&mut self, stream_id: u32, queued: usize) {
+        if let Some(stream) = self.streams.get(&stream_id) {
+            let consumed = (stream.recv_unreleased as usize).saturating_sub(queued);
+            if consumed != 0 {
+                self.release_data(stream_id, consumed);
+            }
+        }
+    }
+
     /// Release up to `n` received bytes after consumption, batching
     /// WINDOW_UPDATE frames. Excess releases and closed streams are ignored.
     pub fn release_data(&mut self, stream_id: u32, n: usize) {
@@ -877,7 +942,10 @@ impl<R: Read, W: Write> Connection<R, W> {
         // consumed bytes waiting for a batched WINDOW_UPDATE.
         let increment =
             i64::from(self.local.initial_window_size) - s.recv_window - s.recv_unreleased;
-        if increment >= stream_release_threshold {
+        if !s.recv_ended
+            && increment > 0
+            && (increment >= stream_release_threshold || s.recv_window == 0)
+        {
             s.recv_window += increment;
             self.pending_frames.push_back(Frame::WindowUpdate {
                 stream_id,
@@ -890,9 +958,18 @@ impl<R: Read, W: Write> Connection<R, W> {
     fn release_connection_credit(&mut self, n: i64) {
         self.conn_pending_release += n;
         let conn_threshold = 32 * 1024i64;
-        if self.conn_pending_release >= conn_threshold {
-            let inc = self.conn_pending_release.min(i64::from(u32::MAX)) as u32;
-            self.conn_pending_release = 0;
+        let available = match &self.receive_budget {
+            Some(budget) => {
+                let free =
+                    i64::from(budget.limit - budget.buffered) - self.conn_recv_window.available();
+                self.conn_pending_release.min(free)
+            }
+            None => self.conn_pending_release,
+        };
+        if available >= conn_threshold || (available > 0 && self.conn_recv_window.available() == 0)
+        {
+            let inc = available.min(MAX_FLOW_WINDOW) as u32;
+            self.conn_pending_release -= i64::from(inc);
             self.conn_recv_window.release(inc as i64);
             self.pending_frames.push_back(Frame::WindowUpdate {
                 stream_id: 0,
@@ -937,9 +1014,7 @@ impl<R: Read, W: Write> Connection<R, W> {
         // Emit body data for scheduled streams.
         self.emit_data_frames()?;
         while let Some(f) = self.pending_frames.pop_front() {
-            let mut buf = BytesMut::with_capacity(64);
-            f.encode(&mut buf);
-            self.out.extend_from_slice(&buf);
+            f.encode(&mut self.out);
         }
         Ok(self.drain_out()? || progress)
     }
@@ -996,6 +1071,16 @@ impl<R: Read, W: Write> Connection<R, W> {
             ack: false,
             entries,
         });
+        if let Some(budget) = &self.receive_budget {
+            let increment = budget.limit - 65_535;
+            if increment != 0 {
+                self.conn_recv_window.release(i64::from(increment));
+                self.pending_frames.push_back(Frame::WindowUpdate {
+                    stream_id: 0,
+                    increment,
+                });
+            }
+        }
     }
 
     /// Emit DATA frames for scheduled streams, bounded per flush for fairness
@@ -1964,8 +2049,16 @@ impl<R: Read, W: Write> Connection<R, W> {
         end_stream: bool,
         padding: usize,
     ) -> Result<()> {
+        let len = (data.len() + padding) as i64;
+        if self.conn_recv_window.available() < len {
+            return self.conn_error(ErrorCode::FlowControlError, "connection window exceeded");
+        }
         if !self.streams.contains(&stream_id) {
             if self.recently_closed.iter().any(|&c| c == stream_id) {
+                // DATA already in flight when we sent CANCEL still consumed
+                // the peer's connection window (RFC 9113 §5.1).
+                self.conn_recv_window.consume(len);
+                self.release_connection_credit(len);
                 self.pending_frames.push_back(Frame::RstStream {
                     stream_id,
                     error_code: ErrorCode::StreamClosed,
@@ -1976,13 +2069,14 @@ impl<R: Read, W: Write> Connection<R, W> {
         }
         // RFC 9113 §6.1: padding is flow controlled too, so the window
         // is spent on `data.len() + padding` while only `data` is body.
-        let len = (data.len() + padding) as i64;
+        self.conn_recv_window.consume(len);
         let bodyless = self
             .streams
             .get(&stream_id)
             .map(|s| !s.body_expected)
             .unwrap_or(false);
         if bodyless {
+            self.release_connection_credit(len);
             self.stream_error(
                 stream_id,
                 ErrorCode::ProtocolError,
@@ -1991,6 +2085,7 @@ impl<R: Read, W: Write> Connection<R, W> {
             return Ok(());
         }
         let mut len_overflow = false;
+        let stream_blocked;
         {
             let s = self.stream_mut(stream_id)?;
             if !s.can_recv() {
@@ -1998,6 +2093,7 @@ impl<R: Read, W: Write> Connection<R, W> {
                 // reset it): a stream error, and the stream really has to
                 // close — leaving the record alive would let the
                 // application queue a response on a stream we just reset.
+                self.release_connection_credit(len);
                 self.stream_error(
                     stream_id,
                     ErrorCode::StreamClosed,
@@ -2009,6 +2105,7 @@ impl<R: Read, W: Write> Connection<R, W> {
                 return self.conn_error(ErrorCode::FlowControlError, "stream window exceeded");
             }
             s.recv_window -= len;
+            stream_blocked = s.recv_window == 0;
             s.recv_unreleased += len;
             match s.recv_body_len.checked_add(data.len() as u64) {
                 Some(n) => s.recv_body_len = n,
@@ -2031,15 +2128,14 @@ impl<R: Read, W: Write> Connection<R, W> {
             );
             return Ok(());
         }
-        if self.conn_recv_window.available() < len {
-            return self.conn_error(ErrorCode::FlowControlError, "connection window exceeded");
-        }
-        self.conn_recv_window.consume(len);
         if end_stream {
             self.verify_content_length(stream_id);
             if !self.streams.contains(&stream_id) {
                 return Ok(());
             }
+        }
+        if let Some(budget) = &mut self.receive_budget {
+            budget.buffered += data.len() as u32;
         }
         self.events.push_back(Event::Data {
             stream_id,
@@ -2048,8 +2144,10 @@ impl<R: Read, W: Write> Connection<R, W> {
         });
         if self.config.auto_release_credit {
             self.release_data(stream_id, len as usize);
-        } else if padding != 0 {
-            // Padding never reaches the application and cannot be held by it.
+        } else if padding != 0 || stream_blocked || self.conn_recv_window.available() == 0 {
+            // Padding never reaches the application. If the last available
+            // byte was just received, flush any earlier partial credit batch
+            // even when the application has no further reads scheduled.
             self.release_data(stream_id, padding);
         }
         if end_stream {
@@ -2354,6 +2452,11 @@ impl<R: Read, W: Write> Connection<R, W> {
     }
 }
 
+struct ReceiveBudget {
+    limit: u32,
+    buffered: u32,
+}
+
 impl Priority {
     /// Extract a priority from a header list's `priority` field, falling
     /// back to the default.
@@ -2456,6 +2559,62 @@ mod tests {
         conn.flush().unwrap();
         conn.flush_final();
         assert_eq!(conn.writer.get_ref().0, wire);
+    }
+
+    #[test]
+    fn closed_streams_still_occupy_the_receive_budget_until_read() {
+        let mut conn = Connection::new(Silent, Refusing::unblocked(), Config::default());
+        assert!(conn.set_receive_budget(65_534).is_err());
+        conn.set_receive_budget(131_072).unwrap();
+        conn.flush().unwrap();
+        assert!(conn.set_receive_budget(131_072).is_err());
+        for _ in 0..3 {
+            let sid = conn.open_request(Priority::default()).unwrap();
+            conn.streams.get_mut(&sid).unwrap().state = StreamState::HalfClosedLocal;
+            conn.on_data(sid, Bytes::from(vec![1; 40_000]), true, 7)
+                .unwrap();
+        }
+        assert_eq!(conn.open_stream_count(), 0);
+        assert_eq!(conn.conn_recv_window.available(), 131_072 - 120_021);
+        conn.release_buffered(40_000);
+        assert_eq!(conn.conn_recv_window.available(), 131_072 - 80_000);
+        conn.release_buffered(80_000);
+        conn.release_buffered(80_000);
+        assert_eq!(conn.conn_recv_window.available(), 131_072);
+    }
+
+    #[test]
+    fn exhausted_windows_return_even_a_single_consumed_byte() {
+        let mut conn = Connection::new(
+            Silent,
+            Refusing::unblocked(),
+            Config {
+                auto_release_credit: false,
+                ..Config::default()
+            },
+        );
+        conn.set_receive_budget(65_535).unwrap();
+        conn.flush().unwrap();
+        let sid = conn.open_request(Priority::default()).unwrap();
+        conn.streams.get_mut(&sid).unwrap().state = StreamState::Open;
+        conn.on_data(sid, Bytes::from(vec![1; 65_534]), false, 0)
+            .unwrap();
+        conn.release_buffered(1);
+        conn.release_data(sid, 1);
+        assert_eq!(conn.conn_pending_release, 1);
+        // Spending the final byte flushes the pending partial batch.
+        conn.on_data(sid, Bytes::from_static(b"x"), false, 0)
+            .unwrap();
+        assert_eq!(conn.conn_recv_window.available(), 1);
+        assert_eq!(conn.streams.get(&sid).unwrap().recv_window, 1);
+        conn.on_data(sid, Bytes::from_static(b"y"), false, 0)
+            .unwrap();
+        assert_eq!(conn.conn_recv_window.available(), 0);
+        conn.release_data(sid, 1);
+        assert_eq!(conn.streams.get(&sid).unwrap().recv_window, 1);
+        assert_eq!(conn.conn_recv_window.available(), 0);
+        conn.release_buffered(1);
+        assert_eq!(conn.conn_recv_window.available(), 1);
     }
 
     #[test]

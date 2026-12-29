@@ -17,12 +17,6 @@
 use std::sync::Arc;
 
 fn main() {
-    // rustls 0.23 needs a process-level provider when more than one is
-    // compiled in (this bench workspace also links quinn/reqwest). Install
-    // the same one `compare` uses instead of letting the choice be implicit.
-    let _ = rustls::crypto::CryptoProvider::install_default(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    );
     match std::env::var("TLS_PEER_ROLE").as_deref() {
         Ok("rustls_client") => rustls_client().expect("rustls client failed"),
         Ok("hyper_https_server") => hyper_https_server().expect("hyper https server failed"),
@@ -65,7 +59,9 @@ fn rustls_client() -> Result<(), Box<dyn std::error::Error>> {
     roots
         .add(rustls::pki_types::CertificateDer::from(root))
         .expect("root certificate parses");
-    let mut config = rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     // The Courierust server on this path advertises `http/1.1`, so offer
@@ -148,7 +144,9 @@ fn hyper_https_server() -> Result<(), Box<dyn std::error::Error>> {
     let key_der = rustls::pki_types::PrivateKeyDer::from(
         rustls::pki_types::PrivatePkcs8KeyDer::from(std::fs::read(&key_path)?),
     );
-    let mut config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .expect("server certificate config");

@@ -1,33 +1,32 @@
 # courierust_body
 
-The std-layer message body: `Empty`, `Bytes`, and **`Channel`** — a streaming body backed by an mpsc channel.
+The `std` message body supports `Empty`, `Bytes`, `Channel` and `Stream`. `Body::into_stream` wraps either streaming variant in a `ChannelStream`.
 
-## What `Channel` buys you
+## Sending chunks
 
-A handler doesn't have to build the whole response before returning. With `Body::Channel`, you hand back a receiver and push chunks from another thread — SSE-style pushes, streaming file reads, long-poll feeds. The server drains the channel and frames the chunks (chunked for h1, DATA frames for h2, bytes for h3).
+`channel()` returns a `BodySender` and a `Body::Stream`. A producer can send chunks from another thread and wake the transport on each send or close. `Body::Channel` accepts an existing `mpsc::Receiver` and requires polling. The HTTP/1.1 server uses chunked encoding for streaming responses. Its client requires a buffered request. HTTP/2 sends DATA frames. HTTP/3 buffers requests on the calling thread and responses on a server worker under `max_body`.
 
-On the client side, the same type carries response bodies that arrive over time.
+An HTTP/2 server pauses transport reads from the producer when the send buffer fills. An application using an unbounded producer channel must also limit its own queued work.
 
-## The backpressure story
+## Receiving HTTP/2 responses
 
-The h2 server path is flow-control-aware: channel bodies are **only drained when the connection accepts more data**. A slow reader doesn't cause an unbounded buffer — the server stops draining the channel until the peer's flow-control window opens up again. That's the difference between "streaming" and "buffering forever".
+Reading data with `recv`, `try_recv`, `recv_timeout`, `iter`, `try_iter`, `try_next_chunk` or `collect_limited` releases queue capacity. A single-chunk collection reuses the original `Bytes`. Dropping an unfinished body requests stream cancellation and releases its unread bytes. Extracting a raw receiver with `into_receiver` or dereferencing to `&Receiver` disables consumption tracking for that stream.
+
+The client limits queued DATA payloads to 256 KiB per stream and 1 MiB per connection, including completed but unread responses. Applications retaining chunks after reading them need a separate memory budget.
 
 ## Usage
 
 ```rust
-use courierust::courierust_body::Body;
-use courierust::courierust_bytes::Bytes;
+use courierust::courierust_body::channel;
 use courierust::Result;
-use std::sync::mpsc::channel;
 
 # fn main() -> Result<()> {
-let (tx, rx) = channel::<Result<Bytes>>();
-// hand `rx` to the response, push from anywhere:
-let body = Body::Channel(rx);
-tx.send(Ok(Bytes::from_static(b"chunk 1"))).expect("the receiver is alive");
-# let _ = body;
+let (tx, body) = channel();
+tx.send_bytes(b"chunk 1").unwrap();
+drop(tx);
+assert_eq!(&body.collect_limited(1024)?[..], b"chunk 1");
 # Ok(())
 # }
 ```
 
-The `Result<Bytes>` payload is deliberate: a producer can signal an error mid-stream, and the consumer sees it as an error, not a truncated body.
+Each channel item carries a `Result<Bytes>`. A producer can report an error after sending data, and the collector propagates that error to the caller.

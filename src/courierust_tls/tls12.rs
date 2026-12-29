@@ -1525,7 +1525,9 @@ pub(crate) fn server_handshake<R: crate::courierust_io::Read, W: crate::courieru
     server_supports_tls13: bool,
 ) -> TlsResult<Tls12HandshakeResult> {
     let ch = parse_client_hello12(ch_body)?;
-    let key_type = super::sign::identity_key_type(identity)?;
+    let key_type = identity
+        .key_type()
+        .ok_or_else(|| TlsError::Certificate("empty TLS identity".into()))?;
     let suite = CLIENT_SUITES_12
         .iter()
         .copied()
@@ -1592,7 +1594,7 @@ pub(crate) fn server_handshake<R: crate::courierust_io::Read, W: crate::courieru
     transcript.update(&encode_hs(1, ch_body));
     transcript.update(&sh);
 
-    let cert_msg = build_certificate12(&identity.cert_chain);
+    let cert_msg = build_certificate12(identity.cert_chain());
     transcript.update(&cert_msg);
 
     let mut ske_params = Vec::with_capacity(3 + 1 + s_point.len());
@@ -1797,7 +1799,7 @@ mod tests {
     fn debug_rsa_identity_sign_verify() {
         use crate::courierust_tls::testdata;
         let id = testdata::rsa_server_identity();
-        let leaf = crate::courierust_tls::x509::parse_certificate(&id.cert_chain[0]).unwrap();
+        let leaf = id.leaf_certificate().unwrap();
         let spki = leaf.spki;
         let msg = b"client_random_plus_server_random_plus_params";
         let (hash_alg, sig_alg, signature) =

@@ -46,4 +46,4 @@ Every code sample below is real, runnable API usage.
 ## Repository
 
 - Source: `https://github.com/blueokanna/Courierust`
-- License: [PolyForm Perimeter 1.0.1](../LICENSE) — source-available, free for any purpose except a competing product; no warranty, no liability
+- The Courierust Public Attribution License incorporates Apache License, Version 2.0, and requires public credit to blueokanna and HyphenTeam for external distribution and network services. [License](https://github.com/blueokanna/Courierust/blob/main/LICENSE) · [Notice](https://github.com/blueokanna/Courierust/blob/main/NOTICE)

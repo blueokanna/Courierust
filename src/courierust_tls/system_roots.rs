@@ -76,18 +76,9 @@ fn platform_load(store: &mut RootStore) -> TlsResult<usize> {
         ) -> i32;
         fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
     }
-
-    /// `"ROOT"` as UTF-16, NUL-terminated.
     const STORE_NAME: [u16; 5] = [b'R' as u16, b'O' as u16, b'O' as u16, b'T' as u16, 0];
 
-    // SAFETY: the store handle is created here and closed before the
-    // function returns, so it never escapes. `CertEnumCertificatesInStore`
-    // frees the previously returned context on each call, so each pointer
-    // is dereferenced and its certificate copied into an owned `Vec`
-    // *before* the next call. None of the raw pointers outlive the block.
     unsafe {
-        // The first parameter is documented as unused (pass NULL); passing
-        // a legacy CSP handle here is what would break under a 64-bit host.
         let handle = CertOpenSystemStoreW(0, STORE_NAME.as_ptr());
         if handle.is_null() {
             return Err(TlsError::Protocol(
@@ -103,11 +94,6 @@ fn platform_load(store: &mut RootStore) -> TlsResult<usize> {
                 break;
             }
             let context = &*previous;
-
-            // A certificate the administrator removed from the trusted set
-            // is still enumerable; `CERT_DISALLOWED` is how the store marks
-            // it. Skipping these is the difference between "present" and
-            // "trusted".
             let mut probe = 0u8;
             let mut probe_len = 1u32;
             let disallowed = CertGetCertificateContextProperty(
@@ -137,9 +123,6 @@ fn platform_load(store: &mut RootStore) -> TlsResult<usize> {
 
 #[cfg(unix)]
 fn platform_load(store: &mut RootStore) -> TlsResult<usize> {
-    /// The bundle locations a system administrator would expect to win, in
-    /// order: Debian/Ubuntu/Arch, RHEL/Fedora, openSUSE, then the path
-    /// Alpine and the BSDs use.
     const BUNDLES: [&str; 4] = [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
@@ -159,9 +142,6 @@ fn platform_load(store: &mut RootStore) -> TlsResult<usize> {
         }
     }
 
-    // Debian's `ca-certificates` also publishes one symlink per root under
-    // this directory. A slim container that ships only that directory —
-    // or a host where the bundle is a dangling symlink — still works.
     if let Ok(entries) = std::fs::read_dir("/etc/ssl/certs") {
         let mut added = 0usize;
         for entry in entries.flatten() {
@@ -226,9 +206,6 @@ mod tests {
                 }
             }
             Err(e) => {
-                // A build host without a trust store is a legitimate
-                // deployment shape (a scratch image that adds its own
-                // bundle), so this is reported, not failed.
                 eprintln!("no system trust store on this host: {e}");
             }
         }

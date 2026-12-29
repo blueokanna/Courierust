@@ -5,13 +5,15 @@
 //! time) and the server (handlers can stream responses from another
 //! thread).
 
+pub(crate) mod credit;
+
 use crate::courierust_bytes::Bytes;
 use crate::courierust_error::{Error, ErrorKind};
 use crate::courierust_http::header::HeaderMap;
 use crate::Result;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 /// A message body in the threaded layer.
@@ -78,10 +80,14 @@ impl Body {
 
     /// Pull one chunk from a channel body without blocking.
     pub fn try_next_chunk(&mut self) -> Result<Option<Bytes>> {
-        match self {
-            Self::Channel(rx) => try_next(rx),
-            Self::Stream(stream) => try_next(&stream.rx),
-            _ => Ok(None),
+        let result = match self {
+            Self::Channel(rx) => rx.try_recv(),
+            Self::Stream(stream) => stream.try_recv(),
+            _ => return Ok(None),
+        };
+        match result {
+            Ok(chunk) => chunk.map(Some),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => Ok(None),
         }
     }
 
@@ -100,9 +106,32 @@ impl Body {
             Self::Empty => Ok(Bytes::new()),
             Self::Bytes(b) if b.len() <= max => Ok(b),
             Self::Bytes(_) => Err(Error::overflow("body exceeds configured limit")),
-            Self::Channel(rx) => drain(rx, max),
-            Self::Stream(stream) => drain(stream.into_receiver(), max),
+            Self::Channel(rx) => drain(rx.into_iter(), max),
+            Self::Stream(stream) => drain(stream.iter(), max),
         }
+    }
+
+    /// Materialize an upload on the caller's thread. Enforce the same
+    /// deadline even when a producer continuously sends empty chunks.
+    pub(crate) fn collect_until(self, max: usize, deadline: std::time::Instant) -> Result<Bytes> {
+        if !self.is_stream() {
+            return self.collect_limited(max);
+        }
+        let stream = self.into_stream().expect("streaming body");
+        let chunks = core::iter::from_fn(|| {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Some(Err(Error::timeout("request body timed out")));
+            }
+            match stream.recv_timeout(remaining) {
+                Ok(chunk) => Some(chunk),
+                Err(RecvTimeoutError::Disconnected) => None,
+                Err(RecvTimeoutError::Timeout) => {
+                    Some(Err(Error::timeout("request body timed out")))
+                }
+            }
+        });
+        drain(chunks, max)
     }
 
     /// Total length if known.
@@ -141,19 +170,26 @@ impl crate::courierust_http::response::Response<Body> {
     }
 }
 
-/// Pull one chunk without blocking (`None` also means "no chunk yet").
-fn try_next(rx: &Receiver<Result<Bytes>>) -> Result<Option<Bytes>> {
-    match rx.try_recv() {
-        Ok(chunk) => chunk.map(Some),
-        Err(TryRecvError::Empty) => Ok(None),
-        Err(TryRecvError::Disconnected) => Ok(None),
-    }
-}
-
 /// Collect a channel until the producer closes it, enforcing `max`.
-fn drain(rx: Receiver<Result<Bytes>>, max: usize) -> Result<Bytes> {
-    let mut out = Vec::new();
-    while let Ok(chunk) = rx.recv() {
+fn drain(mut chunks: impl Iterator<Item = Result<Bytes>>, max: usize) -> Result<Bytes> {
+    let Some(first) = chunks.next() else {
+        return Ok(Bytes::new());
+    };
+    let first = first?;
+    if first.len() > max {
+        return Err(Error::overflow("body exceeds configured limit"));
+    }
+    let Some(second) = chunks.next() else {
+        return Ok(first);
+    };
+    let second = second?;
+    if second.len() > max - first.len() {
+        return Err(Error::overflow("body exceeds configured limit"));
+    }
+    let mut out = first.into_vec();
+    out.extend_from_slice(&second);
+    drop(second);
+    for chunk in chunks {
         let b = chunk?;
         if b.len() > max.saturating_sub(out.len()) {
             return Err(Error::overflow("body exceeds configured limit"));
@@ -163,16 +199,17 @@ fn drain(rx: Receiver<Result<Bytes>>, max: usize) -> Result<Bytes> {
     Ok(Bytes::from(out))
 }
 
-/// The consumer side of a streaming body: the chunk channel plus the
-/// producer wake handle.
+/// The consumer side of a streaming body. Reads return queue capacity to
+/// flow-controlled transports. Dropping an unfinished HTTP/2 response
+/// requests cancellation even if the peer sends no further data.
 ///
-/// Dereferences to the underlying [`Receiver`], so a consumer that only
-/// wants `recv`/`recv_timeout`/`try_recv` uses it exactly like a raw
-/// channel. What the extra handle buys is the wake: a transport that
-/// parks the connection installs a callback into it and the producer
-/// fires that callback on every chunk (see [`BodyWake`]).
+/// Explicit coercion to a raw [`Receiver`] or [`Self::into_receiver`]
+/// disables consumption tracking for that stream. Prefer the inherent
+/// receive methods or iterators. For [`channel`] bodies a driver can
+/// install a producer notification callback through [`BodyWake`].
 pub struct ChannelStream {
     rx: Receiver<Result<Bytes>>,
+    consumer: Option<credit::Consumer>,
     /// `Some` only for a body built by [`channel`]: a raw channel has no
     /// producer that could ever fire a wake, so claiming one would make a
     /// transport poll it at the slow cadence and delay every chunk.
@@ -186,9 +223,54 @@ impl ChannelStream {
     pub fn raw(rx: Receiver<Result<Bytes>>) -> Self {
         Self {
             rx,
+            consumer: None,
             wake: None,
             trailers: None,
         }
+    }
+
+    pub(crate) fn controlled(rx: Receiver<Result<Bytes>>, credit: Arc<credit::Credit>) -> Self {
+        Self {
+            consumer: Some(credit::Consumer(credit)),
+            ..Self::raw(rx)
+        }
+    }
+
+    fn received(&self, item: Result<Bytes>) -> Result<Bytes> {
+        if let (Some(consumer), Ok(bytes)) = (&self.consumer, &item) {
+            consumer.consumed(bytes.len());
+        }
+        item
+    }
+
+    /// Receive one chunk and release its transport queue capacity.
+    pub fn recv(&self) -> std::result::Result<Result<Bytes>, RecvError> {
+        self.rx.recv().map(|item| self.received(item))
+    }
+
+    /// Receive one chunk without blocking.
+    pub fn try_recv(&self) -> std::result::Result<Result<Bytes>, TryRecvError> {
+        self.rx.try_recv().map(|item| self.received(item))
+    }
+
+    /// Wait up to `timeout` for one chunk.
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<Result<Bytes>, RecvTimeoutError> {
+        self.rx
+            .recv_timeout(timeout)
+            .map(|item| self.received(item))
+    }
+
+    /// Drain the stream, waiting for each chunk until the sender closes.
+    pub fn iter(&self) -> impl Iterator<Item = Result<Bytes>> + '_ {
+        core::iter::from_fn(|| self.recv().ok())
+    }
+
+    /// Drain currently available chunks without blocking.
+    pub fn try_iter(&self) -> impl Iterator<Item = Result<Bytes>> + '_ {
+        core::iter::from_fn(|| self.try_recv().ok())
     }
 
     /// Final metadata is read only after all producers have disconnected.
@@ -222,8 +304,12 @@ impl ChannelStream {
         self.wake.as_ref().is_some_and(|slot| slot.is_installed())
     }
 
-    /// The raw receiver, for consumers that own it (a relay, a pool).
+    /// Extract a raw receiver. Raw mpsc reads cannot report consumption,
+    /// so this opts out of transport backpressure. Prefer [`Self::recv`].
     pub fn into_receiver(self) -> Receiver<Result<Bytes>> {
+        if let Some(consumer) = &self.consumer {
+            consumer.detach();
+        }
         self.rx
     }
 }
@@ -232,6 +318,9 @@ impl Deref for ChannelStream {
     type Target = Receiver<Result<Bytes>>;
 
     fn deref(&self) -> &Self::Target {
+        if let Some(consumer) = &self.consumer {
+            consumer.detach();
+        }
         &self.rx
     }
 }
@@ -490,6 +579,7 @@ pub fn channel() -> (BodySender, Body) {
         },
         Body::Stream(ChannelStream {
             rx,
+            consumer: None,
             wake: Some(wake),
             trailers: Some(trailers),
         }),
@@ -500,6 +590,22 @@ pub fn channel() -> (BodySender, Body) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn collect_single_chunk_preserves_storage_and_checks_the_limit() {
+        let original = Bytes::from(vec![9; 2048]);
+        for max in [2047, 2048] {
+            let (sender, body) = channel();
+            sender.send(original.clone()).unwrap();
+            drop(sender);
+            let result = body.collect_limited(max);
+            if max == 2048 {
+                assert_eq!(result.unwrap().as_ptr(), original.as_ptr());
+            } else {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::Overflow);
+            }
+        }
+    }
 
     #[test]
     fn producer_drop_notifies_after_channel_disconnection() {

@@ -168,7 +168,16 @@ impl DynamicTable {
     /// An entry larger than `max_size` empties the table and is not
     /// inserted (RFC 7541 §4.4).
     pub fn insert(&mut self, name: &[u8], value: &[u8]) {
-        let entry_size = name.len() + value.len() + 32;
+        self.insert_with(name, value.len(), || Bytes::from(value));
+    }
+
+    /// A decoded literal already owns a buffer bounded by the field size.
+    pub(super) fn insert_decoded(&mut self, name: &[u8], value: &Bytes) {
+        self.insert_with(name, value.len(), || value.clone());
+    }
+
+    fn insert_with(&mut self, name: &[u8], len: usize, value: impl FnOnce() -> Bytes) {
+        let entry_size = name.len() + len + 32;
         if entry_size > self.max_size {
             self.clear();
             return;
@@ -176,7 +185,7 @@ impl DynamicTable {
         self.evict_to(self.max_size.saturating_sub(entry_size));
         self.entries.push_front(DynEntry {
             name: Bytes::from(name),
-            value: Bytes::from(value),
+            value: value(),
             hash: fnv1a(name),
             size: entry_size,
         });
@@ -246,6 +255,16 @@ impl Table {
             let d = index - STATIC_LEN - 1;
             self.dyn_table.get(d)
         }
+    }
+
+    /// Keep indexed field values valid after dynamic table eviction.
+    pub(super) fn indexed(&self, index: usize) -> Option<(&[u8], Bytes)> {
+        let i = index.checked_sub(1)?;
+        if let Some(&(name, value)) = STATIC_TABLE.get(i) {
+            return Some((name, Bytes::from_static(value)));
+        }
+        let entry = self.dyn_table.entries.get(i - STATIC_LEN)?;
+        Some((entry.name.as_slice(), entry.value.clone()))
     }
 
     /// Look up a name-only match. Returns the 1-based global index.

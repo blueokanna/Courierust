@@ -1,66 +1,58 @@
 # courierust_tls
 
-TLS 1.2 + TLS 1.3，**从零实现、零依赖**，跑在本 crate 的 `Read`/`Write` 传输 trait 上。这是所有人都劝我别手写的那部分。我还是写了，因为我想让 `https://` 成为一等公民，而且我和 RFC 之间没有任何别人的代码。
+`courierust_tls` 基于本库的 `Read` 和 `Write` 接口实现 TLS 1.2 和 TLS 1.3。HTTP/3 运行时在 QUIC 上使用独立的 TLS 1.3 握手流程。两种传输方式均依赖 `std`，共用 `crypto/` 中的密码算法实现。
 
-## 密码学配置
+## 协议与协商
 
-**TLS 1.3（RFC 8446）：**
+| 传输方式 | 密钥交换 | 记录或数据包保护 | 应用协议 |
+|---|---|---|---|
+| TCP 与 TLS 1.2 | secp256r1 上的 ECDHE，使用 RSA 或 ECDSA 认证 | AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305 | HTTP/1.1、HTTP/2 |
+| TCP 与 TLS 1.3 | X25519 | AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305 | HTTP/1.1、HTTP/2 |
+| QUIC v1 与 TLS 1.3 | X25519 | RFC 9001 规定的 QUIC 数据包保护 | HTTP/3 |
 
-- 套件：`TLS_CHACHA20_POLY1305_SHA256`、`TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`；
-- 密钥交换：X25519；
-- 证书签名验证：RSA-PSS / RSA PKCS#1 v1.5、ECDSA P-256、Ed25519。
+HTTP/2 通过 TLS 传输时必须协商 ALPN `h2`。HTTP/1.1 客户端应设置 `http2 = false` 并提供 `http/1.1`。HTTP/3 需要 ALPN `h3` 和 UDP。如果 QUIC 客户端声明支持 X25519 但未提供对应的密钥份额，服务端可发送一次 HelloRetryRequest。第二次 ClientHello 必须携带所需的密钥份额并保持协商参数一致。
 
-**TLS 1.2（RFC 5246 / RFC 8422）：** 仅 AEAD 的 ECDHE 套件——三个 `ECDHE-ECDSA-*` 和三个 `ECDHE-RSA-*`（AES-128/256-GCM、CHACHA20-POLY1305、secp256r1）。没有 CBC/HMAC、没有 RC4、没有静态 RSA，永远没有。RFC 5746 `renegotiation_info` 会发送并回显。
+TCP 默认允许 TLS 1.2 和 TLS 1.3。如需强制使用 TLS 1.3，将 `min_version` 和 `max_version` 均设为 `TlsVersion::Tls13`。TCP 协议栈检查 RFC 8446 §4.1.3 规定的降级标记。TCP 握手的 I/O 超时默认为 10 秒，解密后的握手缓冲区上限为 16 MiB。
 
-所有原语都在 `crypto/`——ChaCha20、Poly1305、ChaCha20-Poly1305、AES、GCM、SHA-256/384、HMAC、HKDF、X25519、Ed25519、ECDSA、RSA，以及一个 OS 种子的 ChaCha20 DRBG——按公开规范实现。除了两处作用域明确的例外（AES-NI 内建包装、Windows 系统熵调用，各自带自己的 `#[allow(unsafe_code)]`），其余均为安全 Rust。
+## 信任锚与证书验证
 
-## 你平时看不见的验证
+`RootStore::new()` 创建空信任库。使用 `load_system()`、`add_der`、`add_pem` 或 `add_pem_file` 添加信任锚。空信任库无需堆分配。克隆实例共享证书数据，向共享的信任库添加证书时先复制原有内容，其他副本的信任策略保持不变。
 
-- X.509 链校验：有效期、名称链、签名验证、basic-constraints / key-usage、可插拔根证书库。
-- RFC 6125 主机名校验，含 IP SAN、单通配符，以及 CVE-2025-61727 排除子树通配符规则。
-- EKU 强制——带 EKU 扩展的叶子证书必须允许 `serverAuth`。
-- RFC 8446 §4.1.3 **降级哨兵**写入并检查：纯 TLS 1.3 客户端遇到 TLS 1.2 ServerHello 直接拒绝，绝不静默降级。
-- 两个版本都做常量时间的 `Finished` `verify_data` 比较和逐方向序列号（被篡改的记录报 `bad_record_mac`）。
-- 解密握手缓冲区 16 MiB 上限，对端无限流握手记录也涨不爆内存。
-- 两端都有 `handshake_timeout`（默认 10s）——握手中途停摆的对端会释放它的 worker/调用者。
+`Identity` 在构造时检查证书链格式并验证私钥与叶证书是否匹配。TCP 和 QUIC 握手使用的身份副本共享只读的 DER 缓冲区和密钥类型。最后一个副本释放时，缓冲区随之释放。`Debug` 输出不包含证书和私钥内容。
 
-## 远程会话恢复与密钥更新
+启用 `verify` 后，客户端根据信任锚验证证书链，并检查有效期、签名、用途约束及请求的 DNS 名称或 IP 地址。服务端证书若包含扩展密钥用途，必须允许 `serverAuth`。关闭验证会导致服务端身份可能被冒用。HTTP 客户端的 `TlsSettings::default()` 在创建时读取系统时间。直接使用底层 `courierust_tls::ClientConfig` 验证证书时，需通过 `now` 显式提供以秒为单位的 Unix 时间戳。
 
-无 0-RTT / early data。TLS 1.3 会话恢复已实现——服务端签发 session ticket、1-RTT PSK `psk_dhe_ke`、按主机名分键的客户端会话缓存（上限 8 条）——并且池化客户端按 authority 缓存 connector，一条连接上拿到的 ticket 会在下一条连接上提供（`tls_session_resumption_across_client_connections` 端到端证明）。`KeyUpdate`（RFC 8446 §4.6.3）已双向实现：收到更新则切换读方向密钥、对端要求响应时先回一个自己的更新；写方向在耗尽单密钥记录预算（§5.5）前主动 rekey；`request_key_update()` 可强制发起。QUIC 的密钥更新仍走传输层 key-phase 位（RFC 9001 §6）。`verify: false` 为测试/不可信对端而存在，但仍然验证 `CertificateVerify` + `Finished`，握手在密码学上保持健全。
+## 会话恢复与密钥更新
+
+基于 TCP 的 TLS 1.3 使用会话票据和 `psk_dhe_ke` 支持 1-RTT 会话恢复。每个 `TlsConnector` 最多为八个主机名各保留一张最新可用票据。发起恢复握手前，连接器从缓存取出票据，避免并发建连时重复使用。客户端通过单调时钟计算票据年龄，有效期取服务端声明值与七天中的较短者。有效期为零的票据直接丢弃。
+
+HTTP 客户端按主机和端口缓存连接器，建立新 TCP 连接时查询缓存，复用已有连接时跳过该查询。自定义 ClientHello 配置会关闭会话恢复。早期数据处于禁用状态。要求客户端提供证书的服务端会对每条新连接执行完整握手。
+
+`TlsStream::request_key_update()` 可主动发起 TLS 1.3 密钥更新。连接会处理对端请求，并在达到单个密钥的记录数上限前更新写入密钥。QUIC 使用 RFC 9001 §6 定义的密钥阶段位。
 
 ## 双向认证（mTLS，TLS 1.3）
 
-客户端认证在 TLS 1.3 over TCP 上已实现。服务端设置 `ServerConfig::client_auth`（`ClientAuth`：信任根 + `required`/`optional`），随后在 `EncryptedExtensions` 与 `Certificate` 之间发送 `CertificateRequest`；客户端在配置了 `ClientConfig::identity` 时以 `Certificate` + `CertificateVerify` 应答，未配置时以**空**证书列表应答——这是 RFC 8446 §4.4.2 规定的拒绝方式，而不是沉默。服务端校验客户端叶证书：是否锚定到 client-auth 信任根、是否在有效期内、是否带 `clientAuth` EKU，并要求 `CertificateVerify` 证明私钥持有；叶证书会记录给上层使用。
+基于 TCP 的 TLS 1.3 可通过 `courierust_server::TlsSettings::client_auth` 配置 `ClientAuth::required(roots)` 或 `ClientAuth::optional(roots)`。客户端通过 `courierust_client::TlsSettings::identity` 提供证书，未配置身份时发送空证书列表。服务端根据客户端信任锚验证证书链，检查有效期和 `clientAuth` 用途，并验证客户端持有对应的私钥。
 
-策略由服务端决定，且线上消息如实反映：要求认证而客户端拒绝 → `certificate_required` (116)；证书链不可用/不可验证 → `bad_certificate` (42)；未请求却发来证书 → `unexpected_message` (10)。告警会**真正发出**（在对端正在读取的应用密钥纪元中加密），拒绝是可观测的，而不是只靠关闭套接字暗示。
+缺少必需的证书时返回 `certificate_required`（116），证书链无效时返回 `bad_certificate`（42），客户端未经请求发送证书时返回 `unexpected_message`（10）。
 
-边界（明说而非暗示）：TLS 1.2 搭配 `client_auth` 会在握手时被拒绝（否则 TLS 1.2 服务端只能退化到自己的、更弱的一套认证）；QUIC/HTTP3 路径在启动时拒绝该组合——这里的 mTLS 指 TLS 1.3 over TCP。握手后认证（`Finished` 之后的 `CertificateRequest`）未实现：非空 request context 会被拒绝。
+启用客户端认证时，服务端会拒绝 TLS 1.2 握手，HTTP/3 服务也会拒绝启动。当前不支持握手后认证。
 
 ## 用法
 
 ```rust,no_run
 use courierust::courierust_tls::{Identity, RootStore};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# fn main() -> courierust::courierust_tls::TlsResult<()> {
 let mut roots = RootStore::new();
-let root_der: Vec<u8> = std::fs::read("root.der")?; // 无内置 CA——自带根
-roots.add_der(root_der);
-let ca_bundle_pem = std::fs::read_to_string("ca.pem")?; // ……或者 PEM 捆绑包
-roots.add_pem(&ca_bundle_pem).map_err(|e| e.to_string())?;
+roots.add_pem_file("ca.pem")?;
 
-// `from_pem_file` 解析证书链与私钥，并证明二者属于同一对；已有内存中的
-// 文本/DER 时用 `Identity::from_pem(cert, key)` 或
-// `Identity::from_der(chain, key)`，校验完全相同。可接受的私钥容器：
-// PKCS#8（`PRIVATE KEY`）、PKCS#1（`RSA PRIVATE KEY`）、SEC1
-// （`EC PRIVATE KEY`）——由 DER 自身决定，不看标签。`ENCRYPTED PRIVATE
-// KEY` 会被指名拒绝；与叶子证书不匹配的私钥在加载时报错，而不是每个
-// 握手都失败一次。
-let identity = Identity::from_pem_file("cert.pem", "key.pem").map_err(|e| e.to_string())?;
-# let _ = identity;
+let identity = Identity::from_pem_file("cert.pem", "key.pem")?;
+# let _ = (roots, identity);
 # Ok(())
 # }
 ```
 
-`Identity` 也是私钥停止流动的地方：它的 `Debug` 只打印证书链条数与私钥**长度**，绝不打印私钥字节，因此进入日志的 `ServerConfig` 不会泄漏私钥。
+`Identity::from_pem_file`、`from_pem` 和 `from_der` 要求叶证书排在证书链首位，并验证私钥与叶证书是否匹配。支持未加密的 PKCS#8、PKCS#1 和 SEC1 私钥容器。`Identity` 的 `Debug` 输出会隐藏私钥内容。
 
-客户端（`ClientConfig` 的 `TlsSettings`）和服务端（`ServerConfig` 的 `TlsSettings`）接入这套；ALPN 决定 `h2` / `http/1.1` / `h3`。`examples/https.rs` 和 `examples/h3.rs` 是可跑的端到端示例。
+客户端和服务端配置参见 `examples/https.rs` 和 `examples/h3.rs`。

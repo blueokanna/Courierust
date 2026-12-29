@@ -2,6 +2,7 @@
 //! streams over one TCP connection. Requests are submitted over a
 //! channel; responses stream back through per-stream channels.
 
+use crate::courierust_body::credit::{Credit, Feedback};
 use crate::courierust_body::{Body, ChannelStream};
 use crate::courierust_bytes::Bytes;
 use crate::courierust_client::ClientConfig;
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// An h2 driver connection wrapped in transport call counters (read /
 /// write syscall evidence), used whenever `ClientConfig::stats` is set.
@@ -89,19 +90,43 @@ pub struct H2Conn {
     /// Whether the connection still accepts new streams (flipped by the
     /// driver on GOAWAY / close).
     pub accepting: Arc<std::sync::atomic::AtomicBool>,
-    /// Number of requests currently reserved for dispatch on this driver.
-    reservations: Arc<AtomicUsize>,
-    /// Request-body bytes in flight, in [`H2_BODY_UNIT`] units. A
-    /// connection carrying one 1 MiB upload is far more expensive on the
-    /// wire than one carrying four header-only RPCs, so pool selection
-    /// must see body weight, not just stream count.
-    body_load: Arc<AtomicUsize>,
-    /// EWMA of per-request service time (µs), updated by the pool after
-    /// each completed request; 0 until the first sample. Entered into
-    /// [`H2Conn::load`] with a small divisor so a genuinely slow
-    /// connection is gently de-weighted without ever dominating stream /
-    /// body load (which would make selection oscillate).
-    ewma_service_us: Arc<AtomicU64>,
+    load: Arc<DriverLoad>,
+}
+
+#[derive(Default)]
+struct DriverLoad {
+    /// Dispatch reservations that have not yet reached the driver.
+    reservations: AtomicUsize,
+    /// Streams still on the wire plus requests deferred by SETTINGS.
+    assigned: AtomicUsize,
+    /// Zero also covers the interval before the first SETTINGS.
+    peer_limit: AtomicUsize,
+    body_load: AtomicUsize,
+    ewma_service_us: AtomicU64,
+}
+
+impl DriverLoad {
+    fn streams(&self) -> usize {
+        self.reservations
+            .load(Ordering::Acquire)
+            .saturating_add(self.assigned.load(Ordering::Acquire))
+    }
+
+    fn publish(&self, conn: &DriverConn<'_>, waiting: usize, admitted: usize) {
+        self.assigned
+            .store(conn.open_stream_count() + waiting, Ordering::Release);
+        if conn.peer_settings_received() {
+            self.peer_limit.store(
+                conn.peer_settings().max_concurrent_streams as usize,
+                Ordering::Release,
+            );
+        }
+        // Publish the stream before retiring its dispatch reservation. A
+        // concurrent selection can overestimate load but cannot lose a slot.
+        if admitted != 0 {
+            crate::atomic::saturating_sub(&self.reservations, admitted, Ordering::AcqRel);
+        }
+    }
 }
 
 /// One body-load unit per 64 KiB of in-flight request body: the unit at
@@ -125,35 +150,43 @@ fn body_weight(bytes: usize) -> usize {
 
 impl H2Conn {
     pub(crate) fn reserve(&self, body_bytes: usize) {
-        self.reservations.fetch_add(1, Ordering::AcqRel);
-        self.body_load
-            .fetch_add(body_weight(body_bytes), Ordering::AcqRel);
+        self.load.reservations.fetch_add(1, Ordering::AcqRel);
+        if body_bytes != 0 {
+            self.load
+                .body_load
+                .fetch_add(body_weight(body_bytes), Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn release(&self, body_bytes: usize) {
-        crate::atomic::saturating_sub(&self.reservations, 1, Ordering::AcqRel);
-        crate::atomic::saturating_sub(&self.body_load, body_weight(body_bytes), Ordering::AcqRel);
+        crate::atomic::saturating_sub(&self.load.reservations, 1, Ordering::AcqRel);
+        self.release_body(body_bytes);
     }
 
-    pub(crate) fn is_idle(&self) -> bool {
-        self.reservations.load(Ordering::Acquire) == 0
+    pub(crate) fn release_body(&self, body_bytes: usize) {
+        if body_bytes != 0 {
+            crate::atomic::saturating_sub(
+                &self.load.body_load,
+                body_weight(body_bytes),
+                Ordering::AcqRel,
+            );
+        }
     }
 
-    /// The pool's selection load: active streams plus body weight plus a
-    /// bounded EWMA service-time term. Lower is less loaded. Picking the
-    /// minimum at the per-authority connection cap spreads work onto the
-    /// connection that is cheapest on the wire, not merely the one with
-    /// the fewest concurrent streams.
-    pub(crate) fn load(&self) -> usize {
-        let streams = self.reservations.load(Ordering::Acquire);
-        let body = self.body_load.load(Ordering::Acquire);
+    /// Use the same stream count for the capacity, idle and weight tests.
+    pub(super) fn selection_rank(&self) -> (bool, bool, usize) {
+        let streams = self.load.streams();
+        let full = streams >= self.load.peer_limit.load(Ordering::Acquire);
+        let body = self.load.body_load.load(Ordering::Acquire);
         let ewma = self
+            .load
             .ewma_service_us
             .load(Ordering::Acquire)
             .min(H2_EWMA_CAP_US);
-        streams
+        let weight = streams
             .saturating_add(body)
-            .saturating_add((ewma / H2_EWMA_DIVISOR) as usize)
+            .saturating_add((ewma / H2_EWMA_DIVISOR) as usize);
+        (full, streams != 0, weight)
     }
 
     /// Fold one completed request's service time into the EWMA. The
@@ -161,14 +194,14 @@ impl H2Conn {
     /// (channel wait + wire + peer), so a genuinely slow peer raises the
     /// term and the connection is de-weighted at the selection cap.
     pub(crate) fn note_service_us(&self, sample_us: u64) {
-        let mut current = self.ewma_service_us.load(Ordering::Relaxed);
+        let mut current = self.load.ewma_service_us.load(Ordering::Relaxed);
         loop {
             let next = if current == 0 {
                 sample_us.min(H2_EWMA_CAP_US)
             } else {
-                ((current * 7 + sample_us) / 8).min(H2_EWMA_CAP_US)
+                ((current * 7).saturating_add(sample_us) / 8).min(H2_EWMA_CAP_US)
             };
-            match self.ewma_service_us.compare_exchange_weak(
+            match self.load.ewma_service_us.compare_exchange_weak(
                 current,
                 next,
                 Ordering::Relaxed,
@@ -186,23 +219,45 @@ struct Pending {
     /// Where the final response goes (sent when headers arrive).
     reply: Option<Sender<Result<H2Response>>>,
     /// Where body chunks go.
-    body_tx: Option<Sender<Result<Bytes>>>,
-    /// Where the body receiver lives (attached to the response).
-    body_rx: Option<Receiver<Result<Bytes>>>,
+    body_tx: Option<(Sender<Result<Bytes>>, Arc<Credit>)>,
     /// Trailers accumulator shared with the caller.
     trailers: Arc<std::sync::Mutex<Option<HeaderMap>>>,
     /// Bytes of response body received so far (enforces `max_body`).
     body_len: usize,
-    /// Per-request deadline (from `ClientConfig::read_timeout`): when the
-    /// response head has not arrived by then, the stream is reset with
-    /// `CANCEL` and the caller receives a timeout error. Guards against a
-    /// peer that acknowledges streams but never completes responses.
-    deadline: Option<std::time::Instant>,
+    /// Queue time counts towards the first deadline only. Each subsequent
+    /// nonempty read gets the original per-request interval.
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+}
+
+impl Pending {
+    fn new(
+        reply: Sender<Result<H2Response>>,
+        timeout: Option<Duration>,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            reply: Some(reply),
+            body_tx: None,
+            trailers: Arc::new(std::sync::Mutex::new(None)),
+            body_len: 0,
+            timeout,
+            deadline,
+        }
+    }
+
+    fn fail(&mut self, error: Error) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err(error));
+        } else if let Some((tx, _)) = self.body_tx.take() {
+            let _ = tx.send(Err(error));
+        }
+    }
 }
 
 /// Map a configured read timeout to an absolute per-request deadline.
 fn deadline_from(timeout: Option<Duration>) -> Option<std::time::Instant> {
-    timeout.map(|t| std::time::Instant::now() + t)
+    timeout.and_then(|t| Instant::now().checked_add(t))
 }
 
 /// An in-flight streaming request body being fed to the connection.
@@ -219,25 +274,67 @@ struct DeferredCommand {
     deadline: Option<std::time::Instant>,
 }
 
-fn expire_deferred(deferred: &mut VecDeque<DeferredCommand>) {
-    let now = std::time::Instant::now();
-    for _ in 0..deferred.len() {
-        let command = deferred.pop_front().expect("bounded by queue length");
-        if command.deadline.is_some_and(|deadline| now >= deadline) {
-            let error = Error::timeout("h2 peer did not make a stream slot available in time");
-            match command.command {
-                H2Cmd::Request { reply, .. } => {
-                    let _ = reply.send(Err(error));
-                }
-                H2Cmd::RequestStream { body, reply, .. } => {
-                    body.clear_wake();
-                    let _ = reply.send(Err(error));
-                }
-                H2Cmd::Shutdown => {}
+impl DeferredCommand {
+    fn reject(&self, error: Error) {
+        let reply = match &self.command {
+            H2Cmd::Request { reply, .. } => reply,
+            H2Cmd::RequestStream { body, reply, .. } => {
+                body.clear_wake();
+                reply
             }
-        } else {
-            deferred.push_back(command);
+            H2Cmd::Shutdown => return,
+        };
+        let _ = reply.send(Err(error));
+    }
+}
+
+#[derive(Default)]
+struct DeferredQueue {
+    entries: VecDeque<DeferredCommand>,
+    earliest: Option<Instant>,
+}
+
+impl DeferredQueue {
+    fn push(&mut self, entry: DeferredCommand) {
+        if self.entries.len() >= MAX_DEFERRED {
+            entry.reject(Error::h2(
+                ErrorCode::RefusedStream.as_u32(),
+                "peer SETTINGS_MAX_CONCURRENT_STREAMS exhausted",
+            ));
+            return;
         }
+        if let Some(deadline) = entry.deadline {
+            self.earliest = Some(self.earliest.map_or(deadline, |d| d.min(deadline)));
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        // A popped head may leave an early wakeup. Rescan only when that
+        // time arrives, never on every packet while the peer is full.
+        if !self.earliest.is_some_and(|d| now >= d) {
+            return;
+        }
+        self.earliest = None;
+        self.entries.retain(|entry| {
+            if let Some(deadline) = entry.deadline {
+                if now >= deadline {
+                    entry.reject(Error::timeout(
+                        "h2 peer did not make a stream slot available in time",
+                    ));
+                    return false;
+                }
+                self.earliest = Some(self.earliest.map_or(deadline, |d| d.min(deadline)));
+            }
+            true
+        });
+    }
+
+    fn fail_all(&mut self, error: Error) {
+        for entry in self.entries.drain(..) {
+            entry.reject(error.clone());
+        }
+        self.earliest = None;
     }
 }
 
@@ -269,12 +366,10 @@ impl H2Conn {
 const MAX_DEFERRED: usize = 1024;
 
 /// Whether the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` budget is
-/// exhausted. A limit of 0 prevents new streams (RFC 9113 §6.5.2). `pending`
-/// tracks every client-initiated stream whose response has not yet fully
-/// arrived, which is exactly the client's concurrent-stream count.
-fn stream_limit_reached(conn: &DriverConn<'_>, pending: &HashMap<u32, Pending>) -> bool {
+/// exhausted. Half-closed streams still count, including ongoing uploads.
+fn stream_limit_reached(conn: &DriverConn<'_>) -> bool {
     let limit = conn.peer_settings().max_concurrent_streams as usize;
-    !conn.peer_settings_received() || pending.len() >= limit
+    !conn.peer_settings_received() || conn.open_stream_count() >= limit
 }
 
 /// Start an h2 connection driver over `stream` (plain TCP or TLS).
@@ -291,32 +386,56 @@ pub(crate) fn start_upgraded(
     cfg: &ClientConfig,
     seed: Vec<u8>,
     reply: Sender<Result<H2Response>>,
+    timeout: Option<Duration>,
 ) -> Result<H2Conn> {
-    start_inner(stream, cfg, seed, Some(reply))
+    start_inner(
+        stream,
+        cfg,
+        seed,
+        Some((reply, timeout.or(cfg.read_timeout))),
+    )
+}
+
+type UpgradeReply = (Sender<Result<H2Response>>, Option<Duration>);
+
+/// Keep only connection-lifetime settings on the driver. The original
+/// client may own a large trust store, default headers and proxy settings.
+struct DriverConfig {
+    stats: Option<Arc<Stats>>,
+    read_timeout: Option<Duration>,
+    h2_idle_timeout: Option<Duration>,
+    h2_settings_timeout: Option<Duration>,
+    h2_ping_interval: Option<Duration>,
+    h2_ping_timeout: Option<Duration>,
 }
 
 fn start_inner(
     stream: ConnStream,
     cfg: &ClientConfig,
     seed: Vec<u8>,
-    upgrade_reply: Option<Sender<Result<H2Response>>>,
+    upgrade_reply: Option<UpgradeReply>,
 ) -> Result<H2Conn> {
     stream.configure_h2(DRIVER_READ_TIMEOUT)?;
     let peer = stream.peer_addr();
     let (tx, rx) = channel::<H2Cmd>();
     let readiness = Readiness::new(&stream)?;
     let wake = readiness.notifier();
-    let cfg = cfg.clone();
+    let protocol = h2_config(cfg);
+    let cfg = DriverConfig {
+        stats: cfg.stats.clone(),
+        read_timeout: cfg.read_timeout,
+        h2_idle_timeout: cfg.h2_idle_timeout,
+        h2_settings_timeout: cfg.h2_settings_timeout,
+        h2_ping_interval: cfg.h2_ping_interval,
+        h2_ping_timeout: cfg.h2_ping_timeout,
+    };
     let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let accepting2 = accepting.clone();
-    let reservations = Arc::new(AtomicUsize::new(0));
-    let body_load = Arc::new(AtomicUsize::new(0));
-    let ewma_service_us = Arc::new(AtomicU64::new(0));
-    let (reads, writes) = match cfg.stats.as_deref() {
-        Some(s) => (s.h2_read_syscalls.clone(), s.h2_write_syscalls.clone()),
-        None => (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))),
-    };
-    let stats = cfg.stats.clone();
+    let load = Arc::new(DriverLoad {
+        assigned: AtomicUsize::new(usize::from(upgrade_reply.is_some())),
+        ..Default::default()
+    });
+    let driver_load = load.clone();
     thread::Builder::new()
         .name("courierust-h2-driver".into())
         .spawn(move || {
@@ -324,12 +443,11 @@ fn start_inner(
                 stream,
                 rx,
                 cfg,
+                protocol,
                 accepting2,
                 seed,
                 upgrade_reply,
-                reads,
-                writes,
-                stats,
+                driver_load,
                 readiness,
             );
         })?;
@@ -338,9 +456,7 @@ fn start_inner(
         wake,
         peer,
         accepting,
-        reservations,
-        body_load,
-        ewma_service_us,
+        load,
     })
 }
 
@@ -364,56 +480,45 @@ impl Drop for ActiveGuard {
 fn driver(
     stream: ConnStream,
     rx: Receiver<H2Cmd>,
-    cfg: ClientConfig,
+    cfg: DriverConfig,
+    protocol: H2Config,
     accepting: Arc<AtomicBool>,
     seed: Vec<u8>,
-    upgrade_reply: Option<Sender<Result<H2Response>>>,
-    reads: Arc<AtomicUsize>,
-    writes: Arc<AtomicUsize>,
-    stats: Option<Arc<Stats>>,
+    upgrade_reply: Option<UpgradeReply>,
+    load: Arc<DriverLoad>,
     mut readiness: Readiness,
 ) {
-    let stats = stats.as_deref();
+    let stats = cfg.stats.as_deref();
     if let Some(s) = stats {
         s.h2_connections.fetch_add(1, Ordering::Relaxed);
         s.h2_connections_active.fetch_add(1, Ordering::Relaxed);
     }
     let _active_guard = stats.map(|s| ActiveGuard(s.h2_connections_active.clone()));
-    let mut conn = if seed.is_empty() {
-        Connection::new(
-            Counting::new(&stream, reads.clone(), writes.clone()),
-            Counting::new(&stream, reads, writes),
-            h2_config(&cfg),
-        )
-    } else {
-        Connection::new_with_seed(
-            Counting::new(&stream, reads.clone(), writes.clone()),
-            Counting::new(&stream, reads, writes),
-            h2_config(&cfg),
-            &seed,
-        )
-    };
+    let max_body = protocol.max_send_buffer;
+    let feedback = Feedback::new(
+        &readiness.notifier(),
+        protocol.local_settings.initial_window_size as usize,
+    );
+    let mut conn = Connection::new_with_seed(
+        Counting::h2(&stream, stats),
+        Counting::h2(&stream, stats),
+        protocol,
+        &seed,
+    );
+    drop(seed);
+    // Reserve room for several independent streams. A single unread body
+    // cannot exhaust the connection window and block unrelated requests.
+    conn.set_receive_budget(1024 * 1024)
+        .expect("valid initial receive budget");
     let mut pending: HashMap<u32, Pending> = HashMap::new();
     let mut stream_bodies: HashMap<u32, StreamBody> = HashMap::new();
     let mut goaway = false;
-    let mut deferred: VecDeque<DeferredCommand> = VecDeque::new();
+    let mut deferred = DeferredQueue::default();
     let mut stream_stats = ActiveH2Streams::new(stats);
 
-    if let Some(reply) = upgrade_reply {
+    if let Some((reply, timeout)) = upgrade_reply {
         if conn.register_upgrade_stream().is_ok() {
-            let (body_tx, body_rx) = channel::<Result<Bytes>>();
-            let trailers = Arc::new(std::sync::Mutex::new(None));
-            pending.insert(
-                1,
-                Pending {
-                    reply: Some(reply),
-                    body_tx: Some(body_tx),
-                    body_rx: Some(body_rx),
-                    trailers,
-                    body_len: 0,
-                    deadline: deadline_from(cfg.read_timeout),
-                },
-            );
+            pending.insert(1, Pending::new(reply, timeout, deadline_from(timeout)));
             if let Some(s) = stats {
                 s.h2_streams_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -424,194 +529,155 @@ fn driver(
     let mut last_rx = started;
     let mut last_ping: Option<std::time::Instant> = None;
 
-    let _ = conn.poll();
-
-    loop {
-        if !retry_deferred(
-            &mut conn,
-            &mut pending,
-            &mut stream_bodies,
-            &mut goaway,
-            &mut deferred,
-            cfg.read_timeout,
-            stats,
-        ) {
-            cleanup(&mut conn, &mut pending, &mut stream_bodies);
-            return;
-        }
-        let mut got_cmd = false;
-        while let Ok(cmd) = rx.try_recv() {
-            got_cmd = true;
-            if !handle_cmd(
-                &mut conn,
-                &mut pending,
-                &mut stream_bodies,
-                &mut goaway,
-                &mut deferred,
-                cmd,
-                cfg.read_timeout,
-                stats,
-            ) {
-                cleanup(&mut conn, &mut pending, &mut stream_bodies);
-                return;
-            }
-        }
-
-        stream_stats.set(conn.open_stream_count());
-
-        let has_work =
-            got_cmd || !deferred.is_empty() || !pending.is_empty() || !stream_bodies.is_empty();
-        if has_work {
-            drain_stream_bodies(&mut conn, &mut stream_bodies, &mut pending);
-            let mut wait = if stream_bodies.values().any(|body| !body.rx.has_wake()) {
-                DRIVER_READ_TIMEOUT
-            } else {
-                Duration::from_millis(200)
-            };
-            let now = std::time::Instant::now();
-            for deadline in pending.values().filter_map(|request| request.deadline) {
-                wait = wait.min(deadline.saturating_duration_since(now));
-            }
-            for deadline in deferred.iter().filter_map(|command| command.deadline) {
-                wait = wait.min(deadline.saturating_duration_since(now));
-            }
-            for (base, interval) in [
-                (
-                    started,
-                    cfg.h2_settings_timeout
-                        .filter(|_| conn.settings_ack_pending() || !conn.peer_settings_received()),
-                ),
-                (
-                    last_rx,
-                    cfg.h2_ping_interval.filter(|_| last_ping.is_none()),
-                ),
-                (
-                    last_ping.unwrap_or(now),
-                    cfg.h2_ping_timeout.filter(|_| last_ping.is_some()),
-                ),
-            ] {
-                if let Some(deadline) = interval.and_then(|interval| base.checked_add(interval)) {
-                    wait = wait.min(deadline.saturating_duration_since(now));
+    const COMMAND_BATCH: usize = 64;
+    'driver: loop {
+        if let Some(released) = feedback.take(conn.receive_blocked()) {
+            conn.release_buffered(released);
+            pending.retain(|&sid, p| {
+                if let Some((_, credit)) = &p.body_tx {
+                    match credit.queued() {
+                        Some(queued) => conn.retain_data(sid, queued),
+                        None => {
+                            conn.send_rst(sid, ErrorCode::Cancel);
+                            stream_bodies.remove(&sid);
+                            return false;
+                        }
+                    }
                 }
-            }
-            match readiness.poll(&mut conn, &stream, wait) {
-                Ok(true) => last_rx = std::time::Instant::now(),
-                Ok(false) => {}
-                Err(e) => {
-                    accepting.store(false, std::sync::atomic::Ordering::Release);
-                    fail_all(&mut pending, e);
+                true
+            });
+        }
+        if goaway {
+            deferred.fail_all(Error::canceled("connection received GOAWAY"));
+        }
+        deferred.expire(Instant::now());
+        while !deferred.entries.is_empty() && !stream_limit_reached(&conn) {
+            let entry = deferred.entries.pop_front().expect("nonempty queue");
+            open_command(&mut conn, &mut pending, &mut stream_bodies, entry, stats);
+        }
+        let mut admitted = 0;
+        let mut disconnected = false;
+        for _ in 0..COMMAND_BATCH {
+            let mut command = match rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
                     break;
                 }
             };
-            drain_events(
-                &mut conn,
-                &mut pending,
-                &mut goaway,
-                &accepting,
-                cfg.max_body,
-                cfg.read_timeout,
-            );
-            drain_stream_bodies(&mut conn, &mut stream_bodies, &mut pending);
-            check_timeouts(&mut conn, &mut pending, stats);
-            if !retry_deferred(
-                &mut conn,
-                &mut pending,
-                &mut stream_bodies,
-                &mut goaway,
-                &mut deferred,
-                cfg.read_timeout,
-                stats,
-            ) {
-                cleanup(&mut conn, &mut pending, &mut stream_bodies);
-                return;
-            }
-            if conn.is_closed() {
-                accepting.store(false, std::sync::atomic::Ordering::Release);
-                fail_all(&mut pending, Error::eof());
-                break;
-            }
-            if !apply_liveness(
-                &mut conn,
-                &mut pending,
-                &accepting,
-                &cfg,
-                started,
-                &mut last_rx,
-                &mut last_ping,
-                true,
-            ) {
-                break;
-            }
-        } else {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(cmd) => {
-                    if !handle_cmd(
-                        &mut conn,
-                        &mut pending,
-                        &mut stream_bodies,
-                        &mut goaway,
-                        &mut deferred,
-                        cmd,
-                        cfg.read_timeout,
-                        stats,
-                    ) {
-                        break;
-                    }
+            let timeout = match &mut command {
+                H2Cmd::Request { timeout, .. } | H2Cmd::RequestStream { timeout, .. } => {
+                    *timeout = timeout.or(cfg.read_timeout);
+                    *timeout
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    match conn.poll_available(64) {
-                        Ok(true) => last_rx = std::time::Instant::now(),
-                        Ok(false) => {}
-                        Err(e) => {
-                            accepting.store(false, std::sync::atomic::Ordering::Release);
-                            fail_all(&mut pending, e);
-                            break;
-                        }
-                    };
-                    drain_events(
-                        &mut conn,
-                        &mut pending,
-                        &mut goaway,
-                        &accepting,
-                        cfg.max_body,
-                        cfg.read_timeout,
-                    );
-                    drain_stream_bodies(&mut conn, &mut stream_bodies, &mut pending);
-                    check_timeouts(&mut conn, &mut pending, stats);
-                    if !retry_deferred(
-                        &mut conn,
-                        &mut pending,
-                        &mut stream_bodies,
-                        &mut goaway,
-                        &mut deferred,
-                        cfg.read_timeout,
-                        stats,
-                    ) {
-                        break;
-                    }
-                    if conn.is_closed() {
-                        accepting.store(false, std::sync::atomic::Ordering::Release);
-                        fail_all(&mut pending, Error::eof());
-                        break;
-                    }
-                    if !apply_liveness(
-                        &mut conn,
-                        &mut pending,
-                        &accepting,
-                        &cfg,
-                        started,
-                        &mut last_rx,
-                        &mut last_ping,
-                        false,
-                    ) {
-                        break;
-                    }
+                H2Cmd::Shutdown => {
+                    conn.send_goaway(ErrorCode::NoError, b"client shutdown");
+                    let _ = conn.flush();
+                    break 'driver;
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            admitted += 1;
+            let entry = DeferredCommand {
+                command,
+                deadline: deadline_from(timeout),
+            };
+            if goaway {
+                entry.reject(Error::canceled("connection received GOAWAY"));
+            } else if stream_limit_reached(&conn) {
+                deferred.push(entry);
+            } else {
+                open_command(&mut conn, &mut pending, &mut stream_bodies, entry, stats);
             }
         }
+        if deferred.entries.is_empty() {
+            deferred.earliest = None;
+        }
+        let has_work =
+            !deferred.entries.is_empty() || !pending.is_empty() || conn.open_stream_count() != 0;
+        if (disconnected || goaway) && !has_work {
+            break;
+        }
+        stream_stats.set(conn.open_stream_count());
+        load.publish(&conn, deferred.entries.len(), admitted);
+        let more_uploads = drain_stream_bodies(&mut conn, &mut stream_bodies, &mut pending);
+        let mut wait = if admitted == COMMAND_BATCH || more_uploads || conn.has_events() {
+            Duration::ZERO
+        } else if stream_bodies.values().any(|body| !body.rx.has_wake()) {
+            DRIVER_READ_TIMEOUT
+        } else {
+            Duration::from_millis(200)
+        };
+        let now = std::time::Instant::now();
+        for deadline in pending.values().filter_map(|request| request.deadline) {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
+        if let Some(deadline) = deferred.earliest {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
+        for (base, interval) in [
+            (last_rx, cfg.h2_idle_timeout.filter(|_| !has_work)),
+            (
+                started,
+                cfg.h2_settings_timeout
+                    .filter(|_| conn.settings_ack_pending() || !conn.peer_settings_received()),
+            ),
+            (
+                last_rx,
+                cfg.h2_ping_interval.filter(|_| last_ping.is_none()),
+            ),
+            (
+                last_ping.unwrap_or(now),
+                cfg.h2_ping_timeout.filter(|_| last_ping.is_some()),
+            ),
+        ] {
+            if let Some(deadline) = interval.and_then(|interval| base.checked_add(interval)) {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
+        }
+        match readiness.poll(&mut conn, &stream, wait) {
+            Ok(true) => last_rx = std::time::Instant::now(),
+            Ok(false) => {}
+            Err(e) => {
+                accepting.store(false, std::sync::atomic::Ordering::Release);
+                deferred.fail_all(e.clone());
+                fail_all(&mut pending, e);
+                break;
+            }
+        };
+        load.publish(&conn, deferred.entries.len(), 0);
+        stream_stats.set(conn.open_stream_count());
+        drain_events(
+            &mut conn,
+            &mut pending,
+            &mut goaway,
+            &accepting,
+            max_body,
+            &feedback,
+        );
+        check_timeouts(&mut conn, &mut pending, stats);
+        stream_bodies.retain(|sid, _| conn.stream_open(*sid));
+        if conn.is_closed() {
+            accepting.store(false, std::sync::atomic::Ordering::Release);
+            fail_all(&mut pending, Error::eof());
+            break;
+        }
+        if !apply_liveness(
+            &mut conn,
+            &mut pending,
+            &accepting,
+            &cfg,
+            started,
+            &mut last_rx,
+            &mut last_ping,
+            has_work,
+        ) {
+            break;
+        }
     }
-    cleanup(&mut conn, &mut pending, &mut stream_bodies);
+    accepting.store(false, Ordering::Release);
+    deferred.fail_all(Error::canceled("connection closed"));
+    fail_all(&mut pending, Error::canceled("connection closed"));
 }
 
 /// Apply connection liveness policies between polls:
@@ -633,7 +699,7 @@ fn apply_liveness(
     conn: &mut DriverConn<'_>,
     pending: &mut HashMap<u32, Pending>,
     accepting: &Arc<AtomicBool>,
-    cfg: &ClientConfig,
+    cfg: &DriverConfig,
     started: std::time::Instant,
     last_rx: &mut std::time::Instant,
     last_ping: &mut Option<std::time::Instant>,
@@ -698,161 +764,75 @@ fn apply_liveness(
     true
 }
 
-/// Handle one command from the caller's channel. Returns `false` when
-/// the driver must shut down.
-#[allow(clippy::too_many_arguments)]
-fn handle_cmd(
+/// Start an admitted request with its original head deadline.
+fn open_command(
     conn: &mut DriverConn<'_>,
     pending: &mut HashMap<u32, Pending>,
     stream_bodies: &mut HashMap<u32, StreamBody>,
-    goaway: &mut bool,
-    deferred: &mut VecDeque<DeferredCommand>,
-    cmd: H2Cmd,
-    timeout: Option<Duration>,
+    entry: DeferredCommand,
     stats: Option<&Stats>,
-) -> bool {
-    match cmd {
-        H2Cmd::Shutdown => {
-            conn.send_goaway(ErrorCode::NoError, b"client shutdown");
-            false
-        }
+) {
+    let (fields, priority, timeout, end_headers) = match &entry.command {
         H2Cmd::Request {
             fields,
+            priority,
+            timeout,
             body,
             end_stream,
-            priority,
-            timeout: request_timeout,
-            reply,
-        } => {
-            if *goaway {
-                let _ = reply.send(Err(Error::canceled("connection received GOAWAY")));
-                return true;
-            }
-            if stream_limit_reached(conn, pending) {
-                if deferred.len() < MAX_DEFERRED {
-                    deferred.push_back(DeferredCommand {
-                        deadline: deadline_from(request_timeout.or(timeout)),
-                        command: H2Cmd::Request {
-                            fields,
-                            body,
-                            end_stream,
-                            priority,
-                            timeout: request_timeout,
-                            reply,
-                        },
-                    });
-                } else {
-                    let _ = reply.send(Err(Error::h2(
-                        ErrorCode::RefusedStream.as_u32(),
-                        "peer SETTINGS_MAX_CONCURRENT_STREAMS exhausted",
-                    )));
-                }
-                return true;
-            }
-            match conn.open_request(priority) {
-                Ok(sid) => {
-                    if let Some(s) = stats {
-                        s.h2_streams_total.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let (body_tx, body_rx) = channel::<Result<Bytes>>();
-                    let trailers = Arc::new(std::sync::Mutex::new(None));
-                    let body_empty = body.is_none() && end_stream;
-                    if let Err(e) = conn.send_headers(sid, &fields, body_empty) {
-                        let _ = reply.send(Err(e));
-                        return true;
-                    }
-                    if let Some(b) = body {
-                        if let Err(e) = conn.send_data(sid, b, end_stream) {
-                            let _ = reply.send(Err(e));
-                            return true;
-                        }
-                    }
-                    pending.insert(
-                        sid,
-                        Pending {
-                            reply: Some(reply),
-                            body_tx: Some(body_tx),
-                            body_rx: Some(body_rx),
-                            trailers,
-                            body_len: 0,
-                            deadline: deadline_from(request_timeout.or(timeout)),
-                        },
-                    );
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            }
-            true
-        }
+            ..
+        } => (fields, *priority, *timeout, body.is_none() && *end_stream),
         H2Cmd::RequestStream {
             fields,
-            body,
             priority,
-            timeout: request_timeout,
-            reply,
-        } => {
-            if *goaway {
-                let _ = reply.send(Err(Error::canceled("connection received GOAWAY")));
-                return true;
-            }
-            if stream_limit_reached(conn, pending) {
-                if deferred.len() < MAX_DEFERRED {
-                    deferred.push_back(DeferredCommand {
-                        deadline: deadline_from(request_timeout.or(timeout)),
-                        command: H2Cmd::RequestStream {
-                            fields,
-                            body,
-                            priority,
-                            timeout: request_timeout,
-                            reply,
-                        },
-                    });
-                } else {
-                    let _ = reply.send(Err(Error::h2(
-                        ErrorCode::RefusedStream.as_u32(),
-                        "peer SETTINGS_MAX_CONCURRENT_STREAMS exhausted",
-                    )));
-                }
-                return true;
-            }
-            match conn.open_request(priority) {
-                Ok(sid) => {
-                    if let Some(s) = stats {
-                        s.h2_streams_total.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let (body_tx, body_rx) = channel::<Result<Bytes>>();
-                    let trailers = Arc::new(std::sync::Mutex::new(None));
-                    if let Err(e) = conn.send_headers(sid, &fields, false) {
-                        let _ = reply.send(Err(e));
-                        return true;
-                    }
-                    stream_bodies.insert(
-                        sid,
-                        StreamBody {
-                            rx: body,
-                            pending_chunk: None,
-                        },
-                    );
-                    pending.insert(
-                        sid,
-                        Pending {
-                            reply: Some(reply),
-                            body_tx: Some(body_tx),
-                            body_rx: Some(body_rx),
-                            trailers,
-                            body_len: 0,
-                            deadline: deadline_from(request_timeout.or(timeout)),
-                        },
-                    );
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            }
-            true
+            timeout,
+            ..
+        } => (fields, *priority, *timeout, false),
+        H2Cmd::Shutdown => return,
+    };
+    let sid = match conn.open_request(priority) {
+        Ok(sid) => sid,
+        Err(error) => {
+            entry.reject(error);
+            return;
         }
+    };
+    if let Err(error) = conn.send_headers(sid, fields, end_headers) {
+        conn.discard_idle_stream(sid);
+        entry.reject(error);
+        return;
     }
+    if let Some(s) = stats {
+        s.h2_streams_total.fetch_add(1, Ordering::Relaxed);
+    }
+    let reply = match entry.command {
+        H2Cmd::Request {
+            body,
+            end_stream,
+            reply,
+            ..
+        } => {
+            if let Some(bytes) = body {
+                if let Err(error) = conn.send_data(sid, bytes, end_stream) {
+                    conn.send_rst(sid, ErrorCode::Cancel);
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            }
+            reply
+        }
+        H2Cmd::RequestStream { body, reply, .. } => {
+            stream_bodies.insert(
+                sid,
+                StreamBody {
+                    rx: body,
+                    pending_chunk: None,
+                },
+            );
+            reply
+        }
+        H2Cmd::Shutdown => unreachable!("shutdown handled before stream admission"),
+    };
+    pending.insert(sid, Pending::new(reply, timeout, entry.deadline));
 }
 
 /// Fail every pending stream whose per-request deadline has passed:
@@ -865,68 +845,18 @@ fn check_timeouts(
 ) {
     use std::sync::atomic::Ordering;
     let now = std::time::Instant::now();
-    let timed_out: Vec<u32> = pending
-        .iter()
-        .filter(|(_, p)| p.deadline.is_some_and(|d| now >= d))
-        .map(|(sid, _)| *sid)
-        .collect();
-    if timed_out.is_empty() {
-        return;
-    }
-    if let Some(s) = stats {
-        s.h2_streams_timed_out
-            .fetch_add(timed_out.len(), Ordering::Relaxed);
-    }
-    for sid in timed_out {
-        conn.send_rst(sid, ErrorCode::Cancel);
-        if let Some(p) = pending.remove(&sid) {
-            let err = Error::timeout("h2 response did not complete in time");
-            let _ = p.body_tx.map(|tx| tx.send(Err(err.clone())));
-            let _ = p.reply.map(|r| r.send(Err(err)));
-        }
-    }
-}
-
-/// Retry commands that were deferred because the peer's concurrent-stream
-/// budget was exhausted. Stops as soon as the budget is full again.
-/// Returns `false` if the driver must shut down.
-fn retry_deferred(
-    conn: &mut DriverConn<'_>,
-    pending: &mut HashMap<u32, Pending>,
-    stream_bodies: &mut HashMap<u32, StreamBody>,
-    goaway: &mut bool,
-    deferred: &mut VecDeque<DeferredCommand>,
-    timeout: Option<Duration>,
-    stats: Option<&Stats>,
-) -> bool {
-    expire_deferred(deferred);
-    while let Some(mut entry) = deferred.pop_front() {
-        if stream_limit_reached(conn, pending) {
-            deferred.push_front(entry);
-            return true;
-        }
-        if let Some(deadline) = entry.deadline {
-            match &mut entry.command {
-                H2Cmd::Request { timeout, .. } | H2Cmd::RequestStream { timeout, .. } => {
-                    *timeout = Some(deadline.saturating_duration_since(std::time::Instant::now()));
-                }
-                H2Cmd::Shutdown => {}
+    pending.retain(|&sid, p| {
+        if p.deadline.is_some_and(|d| now >= d) {
+            conn.send_rst(sid, ErrorCode::Cancel);
+            if let Some(s) = stats {
+                s.h2_streams_timed_out.fetch_add(1, Ordering::Relaxed);
             }
+            p.fail(Error::timeout("h2 response did not complete in time"));
+            false
+        } else {
+            true
         }
-        if !handle_cmd(
-            conn,
-            pending,
-            stream_bodies,
-            goaway,
-            deferred,
-            entry.command,
-            timeout,
-            stats,
-        ) {
-            return false;
-        }
-    }
-    true
+    });
 }
 
 /// Feed streaming request-body chunks into the connection, respecting
@@ -936,20 +866,19 @@ fn drain_stream_bodies(
     conn: &mut DriverConn<'_>,
     bodies: &mut HashMap<u32, StreamBody>,
     pending: &mut HashMap<u32, Pending>,
-) {
-    let mut done = Vec::new();
-    for (&sid, b) in bodies.iter_mut() {
+) -> bool {
+    let mut more = false;
+    bodies.retain(|&sid, b| {
         // A continuously producing channel must not starve other streams,
         // inbound WINDOW_UPDATE frames or deadline processing.
         for _ in 0..64 {
             if let Some(chunk) = b.pending_chunk.as_mut() {
                 if let Err(error) = conn.send_body_chunk(sid, chunk) {
                     fail_request_body(conn, pending, sid, error);
-                    done.push(sid);
-                    break;
+                    return false;
                 }
                 if !chunk.is_empty() {
-                    break;
+                    return true;
                 }
                 b.pending_chunk = None;
             }
@@ -962,23 +891,22 @@ fn drain_stream_bodies(
                 }
                 Ok(Err(error)) => {
                     fail_request_body(conn, pending, sid, error);
-                    done.push(sid);
-                    break;
+                    return false;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if let Err(error) = conn.send_data(sid, Bytes::new(), true) {
                         fail_request_body(conn, pending, sid, error);
                     }
-                    done.push(sid);
-                    break;
+                    return false;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
             }
         }
-    }
-    for sid in done {
-        bodies.remove(&sid);
-    }
+        // The producer may already have sent its last notification.
+        more = true;
+        true
+    });
+    more
 }
 
 fn fail_request_body(
@@ -990,13 +918,8 @@ fn fail_request_body(
     // END_STREAM would present a truncated prefix as a complete request.
     // Reset only this stream and preserve the producer error for the caller.
     conn.send_rst(stream_id, ErrorCode::Cancel);
-    if let Some(request) = pending.remove(&stream_id) {
-        if let Some(body) = request.body_tx {
-            let _ = body.send(Err(error.clone()));
-        }
-        if let Some(reply) = request.reply {
-            let _ = reply.send(Err(error));
-        }
+    if let Some(mut request) = pending.remove(&stream_id) {
+        request.fail(error);
     }
 }
 
@@ -1007,7 +930,7 @@ fn drain_events(
     goaway: &mut bool,
     accepting: &Arc<AtomicBool>,
     max_body: usize,
-    timeout: Option<Duration>,
+    feedback: &Arc<Feedback>,
 ) {
     while let Some(ev) = conn.next_event() {
         match ev {
@@ -1018,7 +941,7 @@ fn drain_events(
                 ..
             } => {
                 if let Some(p) = pending.get_mut(&stream_id) {
-                    match build_response(&headers) {
+                    match build_response(headers) {
                         Ok(head) => {
                             if end_stream {
                                 if let Some(reply) = p.reply.take() {
@@ -1030,25 +953,25 @@ fn drain_events(
                                 }
                                 pending.remove(&stream_id);
                             } else {
-                                let body_rx = p.body_rx.take();
                                 if let Some(reply) = p.reply.take() {
-                                    let body = match body_rx {
-                                        Some(rx) => Body::Channel(rx),
-                                        None => Body::Empty,
-                                    };
+                                    let (tx, rx) = channel();
+                                    let credit = Credit::new(feedback);
+                                    p.body_tx = Some((tx, credit.clone()));
+                                    let body = Body::Stream(ChannelStream::controlled(rx, credit));
                                     let _ = reply.send(Ok(H2Response {
                                         head,
                                         body,
                                         trailers: p.trailers.clone(),
                                     }));
                                 }
-                                if let Some(t) = timeout {
-                                    p.deadline = Some(std::time::Instant::now() + t);
-                                }
+                                p.deadline = deadline_from(p.timeout);
                             }
                         }
                         Err(e) => {
-                            let _ = p.reply.take().map(|r| r.send(Err(e)));
+                            if conn.stream_open(stream_id) {
+                                conn.send_rst(stream_id, ErrorCode::ProtocolError);
+                            }
+                            p.fail(e);
                             pending.remove(&stream_id);
                         }
                     }
@@ -1059,32 +982,56 @@ fn drain_events(
                 data,
                 end_stream,
             } => {
-                if let Some(p) = pending.get_mut(&stream_id) {
-                    p.body_len = p.body_len.saturating_add(data.len());
-                    if p.body_len > max_body {
+                let Some(p) = pending.get_mut(&stream_id) else {
+                    conn.release_buffered(data.len());
+                    continue;
+                };
+                if data.len() > max_body.saturating_sub(p.body_len) {
+                    conn.release_buffered(data.len());
+                    if conn.stream_open(stream_id) {
                         conn.send_rst(stream_id, ErrorCode::EnhanceYourCalm);
-                        let err = Error::overflow("response body exceeds limit");
-                        let _ = p.body_tx.take().map(|tx| tx.send(Err(err.clone())));
-                        let _ = p.reply.take().map(|r| r.send(Err(err)));
+                    }
+                    p.fail(Error::overflow("response body exceeds limit"));
+                    pending.remove(&stream_id);
+                    continue;
+                }
+                let Some((tx, credit)) = &p.body_tx else {
+                    conn.release_buffered(data.len());
+                    if conn.stream_open(stream_id) {
+                        conn.send_rst(stream_id, ErrorCode::ProtocolError);
+                    }
+                    p.fail(Error::protocol("DATA before response headers"));
+                    pending.remove(&stream_id);
+                    continue;
+                };
+                if !data.is_empty() {
+                    p.body_len += data.len();
+                    credit.enqueue(data.len());
+                    if tx.send(Ok(data)).is_err() {
+                        if conn.stream_open(stream_id) {
+                            conn.send_rst(stream_id, ErrorCode::Cancel);
+                        }
                         pending.remove(&stream_id);
                         continue;
                     }
-                    let _ = p.body_tx.as_ref().map(|tx| tx.send(Ok(data)));
-                    if let Some(t) = timeout {
-                        p.deadline = Some(std::time::Instant::now() + t);
-                    }
-                    if end_stream {
-                        pending.remove(&stream_id);
-                    }
+                    p.deadline = deadline_from(p.timeout);
+                }
+                if end_stream {
+                    // A streaming upload can outlive its response. Retire
+                    // stream credit while the queue budget still accounts
+                    // for any response bytes the caller has not read.
+                    conn.retain_data(stream_id, 0);
+                    pending.remove(&stream_id);
                 }
             }
             Event::Trailers { stream_id, headers } => {
                 if let Some(p) = pending.get_mut(&stream_id) {
-                    let mut map = HeaderMap::new();
-                    for f in &headers {
-                        map.append(f.name.clone(), f.value.clone());
+                    let mut map = HeaderMap::with_capacity(headers.len());
+                    for f in headers {
+                        map.append(f.name, f.value);
                     }
                     *crate::lock(&p.trailers) = Some(map);
+                    conn.retain_data(stream_id, 0);
                     pending.remove(&stream_id);
                 }
             }
@@ -1092,15 +1039,14 @@ fn drain_events(
                 stream_id,
                 error_code,
             } => {
-                if let Some(p) = pending.remove(&stream_id) {
+                if let Some(mut p) = pending.remove(&stream_id) {
                     let err = Error::h2(error_code.as_u32(), "stream reset by peer");
                     // A mid-stream reset must also reach callers that
                     // already consumed the response head and are reading
                     // the streaming body: silently dropping `body_tx`
                     // would look like a clean end-of-stream and a gRPC
                     // caller would report a truncated response as OK.
-                    let _ = p.body_tx.map(|tx| tx.send(Err(err.clone())));
-                    let _ = p.reply.map(|r| r.send(Err(err)));
+                    p.fail(err);
                 }
             }
             Event::StreamError {
@@ -1114,10 +1060,9 @@ fn drain_events(
                 // response head was already delivered (so `reply` was
                 // consumed), the error still reaches the caller through
                 // the streaming body channel.
-                if let Some(p) = pending.remove(&stream_id) {
+                if let Some(mut p) = pending.remove(&stream_id) {
                     let err = Error::h2(error_code.as_u32(), message.as_str());
-                    let _ = p.body_tx.map(|tx| tx.send(Err(err.clone())));
-                    let _ = p.reply.map(|r| r.send(Err(err)));
+                    p.fail(err);
                 }
             }
             Event::GoAway {
@@ -1127,18 +1072,13 @@ fn drain_events(
             } => {
                 accepting.store(false, std::sync::atomic::Ordering::Release);
                 *goaway = true;
-                let dead: Vec<u32> = pending
-                    .keys()
-                    .copied()
-                    .filter(|&s| s > last_stream_id)
-                    .collect();
-                for sid in dead {
-                    if let Some(p) = pending.remove(&sid) {
-                        let err = Error::h2(error_code.as_u32(), "peer sent GOAWAY");
-                        let _ = p.body_tx.map(|tx| tx.send(Err(err.clone())));
-                        let _ = p.reply.map(|r| r.send(Err(err)));
+                pending.retain(|&sid, p| {
+                    if sid <= last_stream_id {
+                        return true;
                     }
-                }
+                    p.fail(Error::h2(error_code.as_u32(), "peer sent GOAWAY"));
+                    false
+                });
             }
             _ => {}
         }
@@ -1146,9 +1086,9 @@ fn drain_events(
 }
 
 /// Rebuild a response head from an h2 header block.
-fn build_response(headers: &[HeaderField]) -> Result<ResponseHead> {
+fn build_response(headers: Vec<HeaderField>) -> Result<ResponseHead> {
     let mut status = StatusCode::OK;
-    let mut map = HeaderMap::new();
+    let mut map = HeaderMap::with_capacity(headers.len().saturating_sub(1));
     for f in headers {
         if f.name.is_pseudo() {
             if f.name.as_str() == ":status" {
@@ -1160,7 +1100,7 @@ fn build_response(headers: &[HeaderField]) -> Result<ResponseHead> {
             }
             // Other pseudo-headers are ignored in responses.
         } else {
-            map.append(f.name.clone(), f.value.clone());
+            map.append(f.name, f.value);
         }
     }
     Ok(ResponseHead {
@@ -1174,14 +1114,10 @@ fn h2_config(cfg: &ClientConfig) -> H2Config {
     let mut c = H2Config {
         client: true,
         max_send_buffer: cfg.max_body,
-        auto_release_credit: true,
+        auto_release_credit: false,
         ..Default::default()
     };
-    // RFC 9113 §6.5.2: a client MUST NOT advertise `SETTINGS_ENABLE_PUSH=1`.
-    // This implementation does not consume server-push streams, so it
-    // declares 0; a peer that pushes anyway then rightly triggers a
-    // PROTOCOL_ERROR connection error instead of silently corrupting the
-    // stream space.
+    // This client does not consume server-push streams (RFC 9113 §6.5.2).
     c.local_settings.enable_push = 0;
     if c.local_settings.initial_window_size < 256 * 1024 {
         c.local_settings.initial_window_size = 256 * 1024;
@@ -1200,182 +1136,10 @@ pub(crate) fn upgrade_settings_b64(cfg: &ClientConfig) -> String {
     crate::courierust_crypto::base64::encode_url_no_pad(&c.local_settings.to_wire())
 }
 
-/// The outcome of an RFC 7540 §3.2 `h2c` Upgrade handshake.
-pub(crate) enum UpgradeOutcome {
-    /// Server accepted: `101 Switching Protocols`. The seed holds any
-    /// bytes already read past the 101 headers (the server's h2 SETTINGS
-    /// frame) and must be fed to the h2 driver.
-    Upgraded(Vec<u8>),
-    /// Server declined with an ordinary HTTP/1.1 response head. `leftover`
-    /// holds any bytes already read past the response headers (the start
-    /// of the body) and must be fed to the HTTP/1.1 response parser.
-    Declined(ResponseHead, Vec<u8>),
-}
-
-/// Perform the RFC 7540 §3.2 `h2c` Upgrade handshake on a fresh socket:
-/// send `request_wire` (an HTTP/1.1 request carrying `Upgrade: h2c`,
-/// `Connection: Upgrade, HTTP2-Settings` and `HTTP2-Settings`) and read
-/// the response head. The head is read with a bounded buffer and never
-/// discards bytes past the head terminator.
-pub(crate) fn h2c_upgrade_handshake(
-    mut stream: &std::net::TcpStream,
-    request_wire: &[u8],
-) -> Result<UpgradeOutcome> {
-    use std::io::{Read as _, Write as _};
-    stream
-        .write_all(request_wire)
-        .map_err(|e| Error::io(e.to_string()))?;
-    stream.flush().map_err(|e| Error::io(e.to_string()))?;
-
-    let mut buf = [0u8; 8192];
-    let mut filled = 0usize;
-    let mut head_end = None;
-    while filled < buf.len() {
-        let n = stream
-            .read(&mut buf[filled..])
-            .map_err(|e| Error::io(e.to_string()))?;
-        if n == 0 {
-            return Err(Error::eof());
-        }
-        filled += n;
-        if let Some(i) = find_subslice(&buf[..filled], b"\r\n\r\n") {
-            head_end = Some(i + 4);
-            break;
-        }
-    }
-    let end = head_end.ok_or_else(|| Error::protocol("101 response head too large"))?;
-    let (status, version, headers) = parse_head_headers(&buf[..end])?;
-    let leftover = buf[end..filled].to_vec();
-    if status == StatusCode::SWITCHING_PROTOCOLS {
-        Ok(UpgradeOutcome::Upgraded(leftover))
-    } else {
-        Ok(UpgradeOutcome::Declined(
-            ResponseHead {
-                status,
-                version,
-                headers,
-            },
-            leftover,
-        ))
-    }
-}
-
-/// Build the wire bytes of the HTTP/1.1 request that carries the `h2c`
-/// Upgrade headers (RFC 7540 §3.2). Hop-by-hop headers are dropped;
-/// `Host` is set from `authority`; a materialized body is sent with an
-/// explicit `Content-Length`.
-pub(crate) fn build_upgrade_request(
-    req: &crate::courierust_http::request::Request<Body>,
-    authority: &str,
-    settings_b64: &str,
-    user_agent: Option<&str>,
-) -> Result<Vec<u8>> {
-    let body = match &req.body {
-        Body::Empty => None,
-        Body::Bytes(b) => Some(b),
-        Body::Channel(_) | Body::Stream(_) => {
-            return Err(Error::protocol(
-                "streaming request bodies cannot use the h2c Upgrade",
-            ));
-        }
-    };
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(req.method.as_str().as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(req.uri.as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
-    out.extend_from_slice(b"Host: ");
-    out.extend_from_slice(authority.as_bytes());
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(b"Connection: Upgrade, HTTP2-Settings\r\n");
-    out.extend_from_slice(b"Upgrade: h2c\r\n");
-    out.extend_from_slice(b"HTTP2-Settings: ");
-    out.extend_from_slice(settings_b64.as_bytes());
-    out.extend_from_slice(b"\r\n");
-    if let Some(b) = body {
-        if !b.is_empty() {
-            out.extend_from_slice(b"Content-Length: ");
-            let cl = crate::courierust_h1::IToA::new(b.len());
-            out.extend_from_slice(cl.as_slice());
-            out.extend_from_slice(b"\r\n");
-        }
-    }
-    for (n, v) in req.headers.iter() {
-        let name = n.as_str();
-        if crate::courierust_h1::is_hop_by_hop(name) || name == "host" {
-            continue;
-        }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    if !req.headers.contains_key("user-agent") {
-        if let Some(ua) = user_agent {
-            out.extend_from_slice(b"User-Agent: ");
-            out.extend_from_slice(ua.as_bytes());
-            out.extend_from_slice(b"\r\n");
-        }
-    }
-    out.extend_from_slice(b"\r\n");
-    if let Some(b) = body {
-        out.extend_from_slice(b.as_slice());
-    }
-    Ok(out)
-}
-
-/// Parse a complete HTTP/1.1 response head into its components
-fn parse_head_headers(head: &[u8]) -> Result<(StatusCode, Version, HeaderMap)> {
-    let end =
-        find_subslice(head, b"\r\n").ok_or_else(|| Error::protocol("malformed response head"))?;
-    let (status, version) = crate::courierust_h1::parse_status_line(&head[..end])?;
-    let mut map = HeaderMap::new();
-    let mut pos = end + 2;
-    while pos < head.len() {
-        let line_end = match find_subslice(&head[pos..], b"\r\n") {
-            Some(i) => pos + i,
-            None => head.len(),
-        };
-        let line = &head[pos..line_end];
-        if line.is_empty() {
-            break;
-        }
-        let colon = line
-            .iter()
-            .position(|&b| b == b':')
-            .ok_or_else(|| Error::protocol("malformed header line"))?;
-        let name = crate::courierust_http::header::HeaderName::from_bytes(&line[..colon])?;
-        let mut val = &line[colon + 1..];
-        while val.first() == Some(&b' ') || val.first() == Some(&b'\t') {
-            val = &val[1..];
-        }
-        map.append(
-            name,
-            crate::courierust_http::header::HeaderValue::from_bytes(val)?,
-        );
-        pos = line_end + 2;
-    }
-    Ok((status, version, map))
-}
-
-/// Locate `needle` in `haystack`.
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 fn fail_all(pending: &mut HashMap<u32, Pending>, err: Error) {
-    for (_, p) in pending.drain() {
-        let _ = p.body_tx.map(|tx| tx.send(Err(err.clone())));
-        let _ = p.reply.map(|r| r.send(Err(err.clone())));
+    for (_, mut p) in pending.drain() {
+        p.fail(err.clone());
     }
-}
-
-fn cleanup(
-    _conn: &mut DriverConn<'_>,
-    pending: &mut HashMap<u32, Pending>,
-    _bodies: &mut HashMap<u32, StreamBody>,
-) {
-    fail_all(pending, Error::canceled("connection closed"));
 }
 
 /// Convert a header list into the HPACK fields for an h2 request.
@@ -1389,13 +1153,13 @@ pub fn request_fields(
     scheme: &str,
     authority: &str,
 ) -> Vec<HeaderField> {
-    let head = crate::courierust_http::request::RequestHead {
-        method: req.method.clone(),
-        uri: req.uri.clone(),
-        version: req.version,
-        headers: req.headers.clone(),
-    };
-    head.to_h2_fields(scheme, Some(authority))
+    crate::courierust_http::request::h2_fields(
+        &req.method,
+        &req.uri,
+        &req.headers,
+        scheme,
+        Some(authority),
+    )
 }
 
 #[cfg(test)]
@@ -1423,9 +1187,11 @@ mod tests {
         };
         let (waiting, waiting_reply) = make(None);
         let (expired, expired_reply) = make(Some(Duration::ZERO));
-        let mut deferred = VecDeque::from([waiting, expired]);
-        expire_deferred(&mut deferred);
-        assert_eq!(deferred.len(), 1);
+        let mut deferred = DeferredQueue::default();
+        deferred.push(waiting);
+        deferred.push(expired);
+        deferred.expire(Instant::now());
+        assert_eq!(deferred.entries.len(), 1);
         assert!(matches!(
             waiting_reply.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -1457,8 +1223,7 @@ mod tests {
             ),
             h2_config(&ClientConfig::default()),
         );
-        let pending = HashMap::new();
-        assert!(stream_limit_reached(&conn, &pending));
+        assert!(stream_limit_reached(&conn));
         for limit in [0, 2] {
             let mut bytes = crate::courierust_bytes::BytesMut::new();
             Frame::Settings {
@@ -1476,7 +1241,16 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
-            assert_eq!(stream_limit_reached(&conn, &pending), limit == 0);
+            assert_eq!(stream_limit_reached(&conn), limit == 0);
+        }
+    }
+
+    impl H2Conn {
+        fn load(&self) -> usize {
+            self.selection_rank().2
+        }
+        fn is_idle(&self) -> bool {
+            !self.selection_rank().1
         }
     }
 
@@ -1490,9 +1264,7 @@ mod tests {
             wake: Arc::new(writer),
             peer: "127.0.0.1:1".parse().unwrap(),
             accepting: Arc::new(AtomicBool::new(true)),
-            reservations: Arc::new(AtomicUsize::new(0)),
-            body_load: Arc::new(AtomicUsize::new(0)),
-            ewma_service_us: Arc::new(AtomicU64::new(0)),
+            load: Arc::new(DriverLoad::default()),
         }
     }
 

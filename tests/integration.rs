@@ -1749,6 +1749,16 @@ fn http11_requires_exactly_one_non_empty_host_header() {
         // HTTP/1.0 may omit Host; the request is still served.
         let resp = ask("HTTP/1.0 without Host", b"GET / HTTP/1.0\r\n\r\n");
         assert!(resp.starts_with("HTTP/1.1 200"), "{driver}: got {resp}");
+        assert!(resp
+            .to_ascii_lowercase()
+            .contains("\r\nconnection: close\r\n"));
+        let resp = ask(
+            "HTTP/1.0 keep-alive",
+            b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+        );
+        assert!(resp
+            .to_ascii_lowercase()
+            .contains("\r\nconnection: keep-alive\r\n"));
 
         // A request line the server cannot parse is answered, not dropped:
         // both drivers must agree, because a client behind a proxy cannot

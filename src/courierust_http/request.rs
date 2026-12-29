@@ -159,52 +159,59 @@ impl RequestHead {
         scheme: &str,
         authority: Option<&str>,
     ) -> crate::courierust_hpack::HeaderList {
-        let mut fields = crate::courierust_hpack::HeaderList::with_capacity(self.headers.len() + 4);
-        fields.push(crate::courierust_hpack::HeaderField::new(
-            HeaderName::from_lowercase(":method"),
-            HeaderValue::from(self.method.as_str()),
-        ));
-        fields.push(crate::courierust_hpack::HeaderField::new(
-            HeaderName::from_lowercase(":path"),
-            HeaderValue::from_bytes(self.uri.as_bytes())
-                .unwrap_or_else(|_| HeaderValue::from_static("/")),
-        ));
-        let auth = self
-            .headers
-            .get("authority")
-            .or_else(|| self.headers.get("host"))
-            .cloned()
-            .or_else(|| authority.and_then(|a| HeaderValue::from_bytes(a.as_bytes()).ok()));
-        if let Some(auth) = auth {
-            fields.push(crate::courierust_hpack::HeaderField::new(
-                HeaderName::from_lowercase(":authority"),
-                auth,
-            ));
-        }
-        let is_https = scheme.eq_ignore_ascii_case("https");
-        fields.push(crate::courierust_hpack::HeaderField::new(
-            HeaderName::from_lowercase(":scheme"),
-            HeaderValue::from_bytes(if is_https { b"https" } else { b"http" })
-                .unwrap_or_else(|_| HeaderValue::from_static("http")),
-        ));
-        for (n, v) in self.headers.iter() {
-            if n.as_str() == "authority"
-                || n.as_str() == "host"
-                || n.as_str() == "connection"
-                || n.as_str() == "keep-alive"
-                || n.as_str() == "proxy-connection"
-                || n.as_str() == "transfer-encoding"
-                || n.as_str() == "upgrade"
-            {
-                continue; // hop-by-hop / translated by HTTP/2
-            }
-            fields.push(crate::courierust_hpack::HeaderField::new(
-                n.clone(),
-                v.clone(),
-            ));
-        }
-        fields
+        h2_fields(&self.method, &self.uri, &self.headers, scheme, authority)
     }
+}
+
+pub(crate) fn h2_fields(
+    method: &Method,
+    uri: &PathAndQuery,
+    headers: &HeaderMap,
+    scheme: &str,
+    authority: Option<&str>,
+) -> crate::courierust_hpack::HeaderList {
+    let mut fields = crate::courierust_hpack::HeaderList::with_capacity(headers.len() + 4);
+    fields.push(crate::courierust_hpack::HeaderField::new(
+        HeaderName::from_lowercase(":method"),
+        HeaderValue::from(method.as_str()),
+    ));
+    fields.push(crate::courierust_hpack::HeaderField::new(
+        HeaderName::from_lowercase(":path"),
+        HeaderValue::from_bytes(uri.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("/")),
+    ));
+    let auth = headers
+        .get("authority")
+        .or_else(|| headers.get("host"))
+        .cloned()
+        .or_else(|| authority.and_then(|a| HeaderValue::from_bytes(a.as_bytes()).ok()));
+    if let Some(auth) = auth {
+        fields.push(crate::courierust_hpack::HeaderField::new(
+            HeaderName::from_lowercase(":authority"),
+            auth,
+        ));
+    }
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    fields.push(crate::courierust_hpack::HeaderField::new(
+        HeaderName::from_lowercase(":scheme"),
+        HeaderValue::from_static(if is_https { "https" } else { "http" }),
+    ));
+    for (n, v) in headers.iter() {
+        if n.as_str() == "authority"
+            || n.as_str() == "host"
+            || n.as_str() == "connection"
+            || n.as_str() == "keep-alive"
+            || n.as_str() == "proxy-connection"
+            || n.as_str() == "transfer-encoding"
+            || n.as_str() == "upgrade"
+        {
+            continue; // hop-by-hop / translated by HTTP/2
+        }
+        fields.push(crate::courierust_hpack::HeaderField::new(
+            n.clone(),
+            v.clone(),
+        ));
+    }
+    fields
 }
 
 #[cfg(test)]

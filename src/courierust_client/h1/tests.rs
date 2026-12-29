@@ -1,4 +1,5 @@
 use super::*;
+use crate::courierust_http::header::{HeaderName, HeaderValue};
 use std::net::{Shutdown, TcpListener, TcpStream};
 
 fn seeded(bytes: &[u8], cfg: &ClientConfig) -> (H1Connection, TcpStream) {
@@ -8,6 +9,41 @@ fn seeded(bytes: &[u8], cfg: &ClientConfig) -> (H1Connection, TcpStream) {
     let connection =
         H1Connection::from_stream_seeded(ConnStream::plain(client), cfg, bytes).unwrap();
     (connection, peer)
+}
+
+#[test]
+fn local_close_is_sent_once_and_overrides_a_persistent_reply() {
+    use std::io::{BufRead, BufReader, Write};
+    let cfg = ClientConfig {
+        read_timeout: Some(Duration::from_secs(3)),
+        ..Default::default()
+    };
+    for proxy in [false, true] {
+        let (mut connection, mut peer) = seeded(&[], &cfg);
+        peer.set_read_timeout(cfg.read_timeout).unwrap();
+        // Leave the socket open to rule out an EOF-based pool eviction.
+        peer.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        let mut request = Request::new(Method::GET, "/");
+        for value in ["keep-alive", "Upgrade, cLoSe"] {
+            request.headers.append("connection".into(), value.into());
+        }
+        request.headers.append("upgrade".into(), "h2c".into());
+        let response = connection.send(&request, &cfg, "localhost", proxy).unwrap();
+        assert_eq!(response.body.as_bytes(), Some(b"ok".as_slice()));
+        assert!(!connection.is_reusable());
+        let mut options = Vec::new();
+        for line in BufReader::new(peer).lines() {
+            let line = line.unwrap().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if line.starts_with("connection:") || line.starts_with("upgrade:") {
+                options.push(line);
+            }
+        }
+        assert_eq!(options, ["connection: close"]);
+    }
 }
 
 #[test]

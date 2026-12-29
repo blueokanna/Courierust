@@ -30,6 +30,7 @@ use crate::courierust_http::response::Response;
 use crate::courierust_http::version::Version;
 use crate::courierust_net::poller::{fd_of, Fd, Poller, WAKE_ID};
 use crate::courierust_net::stats::Stats;
+use crate::courierust_net::wake::{drain_wake, wake_nudge, wakeup_pair};
 use crate::courierust_server::{Admission, ConnectionPermit, Handler, ServerConfig};
 use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
@@ -203,7 +204,7 @@ struct PendingConn {
 }
 
 impl PendingConn {
-    fn classify(&mut self, http2: bool) -> std::io::Result<Class> {
+    fn classify(&mut self, config: &ServerConfig) -> std::io::Result<Class> {
         use std::io::Read;
 
         let expected = &CLIENT_PREFACE[self.matched..];
@@ -212,10 +213,16 @@ impl PendingConn {
         if n == 0 {
             return Ok(Class::Closed);
         }
-        if self.matched == 0 && buf[0] == 0x16 {
-            return Ok(Class::Tls);
+        // The listener's TLS policy applies before any HTTP parser runs.
+        // In particular, a cleartext HTTP/2 preface cannot select h2c on HTTPS.
+        if config.tls.is_some() {
+            return Ok(if buf[0] == 0x16 {
+                Class::Tls
+            } else {
+                Class::Closed
+            });
         }
-        if !http2 || !expected.starts_with(&buf[..n]) {
+        if !config.http2 || !expected.starts_with(&buf[..n]) {
             return Ok(Class::H1);
         }
         // This is the only reader. Drain just the verified prefix so a
@@ -947,7 +954,8 @@ impl EventConn {
                     } else {
                         seg_end(&mut self.parse_us, parse);
                     }
-                    let request_close = courierust_h1::wants_close(&req.headers);
+                    let request_close =
+                        !courierust_h1::keep_alive_requested(req.version, &req.headers);
                     let is_head = req.method == crate::courierust_http::method::Method::HEAD;
 
                     if let Some(reason) =
@@ -1288,8 +1296,8 @@ pub(crate) fn serve_event(
     let (wake_reader, wake_writer) = wakeup_pair()?;
     let wake_writer = Arc::new(wake_writer);
 
-    stop.install_reactor_wake(wake_writer.try_clone()?);
-    stop.install_listener(listener.try_clone()?);
+    stop.install_reactor_wake(&wake_writer);
+    stop.install_listener(listener.local_addr()?);
 
     let config = Arc::new(config);
     let loop_handler = handler.clone();
@@ -1314,13 +1322,7 @@ pub(crate) fn serve_event(
             );
         })?;
 
-    let workers = if config.event_workers == 0 {
-        std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 8))
-            .unwrap_or(4)
-    } else {
-        config.event_workers
-    };
+    let workers = super::worker_count(config.event_workers);
     let mut worker_handles = Vec::new();
     for _ in 0..workers {
         let w_registries = registries.clone();
@@ -1362,8 +1364,6 @@ pub(crate) fn serve_event(
     }
     Ok(())
 }
-
-pub(crate) use crate::courierust_net::wake::{drain_wake, wake_nudge, wakeup_pair};
 
 /// The WebSocket connections whose keepalive or close-handshake deadline
 /// has elapsed.
@@ -1713,7 +1713,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                 continue;
             };
             if let Some((mut conn, permit)) = pending.remove(&id) {
-                let class = match conn.classify(config.http2) {
+                let class = match conn.classify(&config) {
                     Ok(class) => {
                         *at = Instant::now();
                         class
@@ -1740,7 +1740,7 @@ fn event_loop(msg_rx: Receiver<EventMsg>, wake_reader: TcpStream, context: LoopC
                         pool.spawn(move || {
                             let _permit = permit;
                             if class == Class::Tls {
-                                let _ = super::serve_connection(stream, &*h, &c);
+                                let _ = super::serve_tcp(stream, &*h, &c);
                             } else {
                                 let conn = crate::courierust_net::ConnStream::plain(stream);
                                 let _ = super::h2::serve_after_preface(&conn, &*h, &c);
@@ -2115,6 +2115,10 @@ fn accept_loop(
     stop: &crate::courierust_server::ServerStop,
 ) {
     let mut next_id = 1usize;
+    // A stop can precede registration of the accept wakeup socket.
+    if stop.is_requested() {
+        return;
+    }
     for stream in listener.incoming() {
         if stop.is_requested() {
             return;
@@ -2196,16 +2200,35 @@ mod tests {
     }
 
     #[test]
+    fn tls_listener_classifies_only_tls_records_for_dispatch() {
+        use std::io::Write;
+        let config = ServerConfig {
+            tls: Some(super::super::TlsSettings::default()),
+            ..test_config()
+        };
+        for prefix in [b"GET / HTTP/1.1\r\n".as_slice(), CLIENT_PREFACE] {
+            let (mut conn, mut peer) = pending_pair();
+            peer.write_all(prefix).unwrap();
+            assert_eq!(conn.classify(&config).unwrap(), Class::Closed);
+            assert_eq!(conn.matched, 0);
+        }
+        let (mut conn, mut peer) = pending_pair();
+        peer.write_all(&[0x16]).unwrap();
+        assert_eq!(conn.classify(&config).unwrap(), Class::Tls);
+    }
+
+    #[test]
     fn fragmented_preface_stops_before_the_first_frame() {
         use std::io::{Read, Write};
         let (mut conn, mut peer) = pending_pair();
+        let config = test_config();
         let (&last, prefix) = CLIENT_PREFACE.split_last().unwrap();
         for &byte in prefix {
             peer.write_all(&[byte]).unwrap();
-            assert_eq!(conn.classify(true).unwrap(), Class::NeedMore);
+            assert_eq!(conn.classify(&config).unwrap(), Class::NeedMore);
         }
         peer.write_all(&[last, 0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
-        assert_eq!(conn.classify(true).unwrap(), Class::H2);
+        assert_eq!(conn.classify(&config).unwrap(), Class::H2);
         let mut frame = [0; 9];
         conn.stream.read_exact(&mut frame).unwrap();
         assert_eq!(frame, [0, 0, 0, 4, 0, 0, 0, 0, 0]);
@@ -2215,13 +2238,14 @@ mod tests {
     fn fragmented_post_replays_the_consumed_prefix_once() {
         use std::io::Write;
         let (mut conn, mut peer) = pending_pair();
+        let config = test_config();
         peer.write_all(b"P").unwrap();
-        assert_eq!(conn.classify(true).unwrap(), Class::NeedMore);
+        assert_eq!(conn.classify(&config).unwrap(), Class::NeedMore);
         peer.write_all(b"OST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx")
             .unwrap();
-        assert_eq!(conn.classify(true).unwrap(), Class::H1);
+        assert_eq!(conn.classify(&config).unwrap(), Class::H1);
         conn.stream.set_nonblocking(true).unwrap();
-        let mut conn = conn.into_h1(&test_config());
+        let mut conn = conn.into_h1(&config);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(req) = conn.reader.next_request(&conn.socket, None, None).unwrap() {

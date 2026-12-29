@@ -16,7 +16,13 @@
 | gRPC | [tonic](https://github.com/grpc/grpc-rust) + prost | 两客户端 × 两服务端 × 四种调用形态 × 1 KiB / 64 KiB；h2c、共享 schema/编码器、identity 压缩、单连接；校验序号、字节和最终状态 | 有限消息流不证明交互式全双工；Courierust 服务端目前收齐请求再调用服务，尚无端到端流式背压 |
 | WebSocket | [tungstenite / tokio-tungstenite](https://github.com/snapview/tungstenite-rs) | 三客户端 × 两服务端；64 B / 1 KiB / 16 KiB / 256 KiB 二进制回显；ws、无压缩、单连接、NODELAY、两端无 socket 超时；校验 opcode 与全部字节 | 本矩阵未测 wss、压缩、推送和慢消费者；Tokio 每次操作的 runtime 入口成本包含在计时内 |
 
-`interop` 单独验证真实 socket、路径隔离、POST、连接复用、多路复用和流控。`h3` 上传/下载是本地诊断，不是独立实现对照。OpenSSL、curl、nginx 和 rustls/hyper TLS 外部互通由 `tls-interop.yml` 执行，本地回显不能代替该工作流。
+`interop` 在回环套接字上验证路径隔离、POST、连接复用、多路复用和流控。每个用例单独启动并关闭对端。HTTP/2 双向并发测试检查实际连接数和流数。Courierust 客户端在一条连接上发送 242 个请求，Hyper 客户端在一条连接上先预热一次，再分 15 批并发提交每批 4 个请求。GOAWAY 用例在同一地址上接受第二条连接，并核对两次响应内容。
+
+`courierust_resumes_with_rustls` 和 `rustls_resumes_with_courierust` 分别让 rustls 充当服务端和客户端。每个方向使用两条独立的 TCP 连接，验证 TLS 1.3、ALPN `http/1.1`、状态码和响应体，并通过 rustls 的 `handshake_kind()` 确认第二次握手恢复了会话。`tls-interop.yml` 另行验证 OpenSSL、curl、nginx 和 rustls/hyper 的 TLS 互操作。
+
+`courierust_h3_client_to_quinn` 让 Quinn/h3 服务端仅接受一条 QUIC 连接，校验 Courierust 客户端的 GET 路径和 64 KiB POST 回显。`h3_self_*` 用例的两端均使用 Courierust。
+
+`compare` 默认使用 rustls 的 aws-lc 密钥交换组配置。若对端声明支持 X25519 但首次 ClientHello 未提供该密钥份额，Courierust 的 QUIC 服务端会发送一次 TLS 1.3 HelloRetryRequest。运行 `compare` 前设置 `$env:BENCH_H3_X25519='1'`，可额外验证仅启用 X25519 的 Quinn/h3 客户端。每种载荷预热一次，再发送两次请求，逐次校验状态码、长度和正文内容。结果写入 `DIAGNOSTIC|case=quinn_h3_x25519`，默认配置的计时和错误记录保持独立。
 
 ## 工作线程池对照
 
@@ -79,7 +85,24 @@ cargo +1.98.0 bench --manifest-path benches/Cargo.toml --locked --bench tls
 WS_BENCH_SECTION=compare cargo +1.98.0 bench --manifest-path benches/Cargo.toml --locked --bench ws
 cargo +1.98.0 bench --manifest-path benches/Cargo.toml --locked --bench compare
 cargo +1.98.0 bench --manifest-path benches/Cargo.toml --locked --bench interop
+cargo +1.98.0 bench --manifest-path benches/Cargo.toml --locked --bench client_allocations
+cargo +1.98.0 bench --manifest-path benches/Cargo.toml --locked --bench client_peak
 ```
+
+`client_allocations` 在 HTTP/1 回环连接上测量调用线程从 `Client::execute` 到收集响应体的分配。每组预热 3 次，随后采集 9 次，按分配次数、累计申请字节数、单次申请至少 1 MiB 的次数依次排序，输出居中的整条记录。`realloc` 按新申请大小计数。请求构造、服务端线程和连接预热均不计入结果。所有请求首次尝试即成功，重试组测量启用策略的额外开销。累计申请字节数与峰值存活内存应分开解读。
+
+每组 HTTP 请求都通过服务端的 `connections_accepted` 计数验证连接复用。明文 HTTP/1.1 请求结果以 CSV 写入标准输出。以下四项采用相同的采样方式，结果写入标准错误流。
+
+| 记录 | 计量范围 |
+| --- | --- |
+| `CODEC\|case=hpack_decoder_new` | 构造 `Decoder::new(4096, 65536)` 的堆分配。静态表及后续解码不计入该项。 |
+| `TLS\|case=clone_one_root` | 克隆包含一张 DER 证书的 `RootStore`，不修改克隆后的信任库。 |
+| `TLS\|case=clone_identity` | 克隆已验证的 `Identity`，其中包含一张 Ed25519 证书和对应的私钥。PEM 解析和证书密钥匹配校验在测量前完成。 |
+| `TLS\|case=pooled_https_h1_get` | 在已验证证书并协商 `http/1.1` 的本地 TLS 连接上执行 GET，响应体为空。初次握手发生在预热阶段。 |
+
+`client_peak` 在客户端进程中按 Rust 全局分配器收到的布局大小统计存活字节数。成功分配时增加计数，释放时扣减，`realloc` 成功后按新旧大小的差值调整。每次发送 1 MiB PUT 前先构造请求并记录当前值，从 `Client::execute` 至收集完响应体期间的最高值减去该值，即为该次请求的额外堆内存峰值。该指标不含分配器元数据、移动分配时的内部临时副本和内核缓冲区，不能用于推算进程 RSS。
+
+服务端在子进程中只接受一条回环连接，逐次核对方法、长度和正文的每个字节。启用和关闭重试分别预热 3 次、采样 9 次，首次尝试均成功。CSV 中的 `min_extra_live_bytes`、`median_extra_live_bytes` 和 `max_extra_live_bytes` 分别为 9 个峰值的最小值、中位数和最大值。比较版本时应使用同一份基准源码、工具链、构建参数和分配器。
 
 `BENCH_REPETITIONS` 设置进程内重复次数。gRPC/TLS 默认每行测量至少 1 秒，使用 `BENCH_DURATION_MS` 调整；只有显式设为 `0` 才以 `BENCH_REQUESTS` 限定调用数。其他 suite 仍使用请求数预算，不能把它们写成定时负载。gRPC/TLS/WS 用 `BENCH_WARMUP`，预热不计时；HTTP 对照保留各用例自己的预热逻辑。HTTP 大请求诊断默认每轮至多 32 次。`h3` 诊断使用 `BENCH_RUNS`，与矩阵的重复参数不同。运行环境和日志 `META` 是实际配置依据。
 

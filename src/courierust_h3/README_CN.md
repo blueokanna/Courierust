@@ -1,34 +1,58 @@
 # courierust_h3
 
-HTTP/3（RFC 9114）：帧、流角色、SETTINGS、QPACK（RFC 9204）字段行压缩。codec 部分 `no_std`；`std` 下，UDP reactor + QUIC-TLS 适配器把 HTTP/3 路径端到端跑起来，底下是内置的 QUIC v1 codec 和 TLS 1.3。
+HTTP/3 帧、流角色、SETTINGS 和 QPACK（RFC 9114、RFC 9204）支持 `no_std + alloc`。QUIC v1 网络运行时依赖 `std`、UDP 和通过 ALPN 协商 `h3` 的 TLS 1.3。
 
-## 里面有什么
+## 协议核心
 
-- **`frame.rs`**——HTTP/3 帧类型、SETTINGS 标识符、单向流角色（control / push / QPACK encoder / QPACK decoder）。
-- **`qpack.rs`**——完整 QPACK codec：**99 项静态表**、前缀整数、Huffman 字符串、每一种字段行表示（T 位、relative/post-base 索引）、动态表、编码器/解码器指令流。对照 RFC 9204 附录 B.1–B.4 验证。
-- **`runtime.rs`**（std）——把它们接起来的 UDP reactor：QUIC v1 包保护、ALPN `h3` 的 TLS 1.3、control/QPACK 流、请求流、响应 trailer、GOAWAY 校验、重传、严格流重组。
+- `frame.rs` 负责帧、SETTINGS 和单向流类型的编解码。
+- `qpack.rs` 实现 99 项静态表、动态索引、前缀整数、Huffman 字符串、字段表示和指令编解码。QPACK 静态索引从零开始，HPACK 静态索引从一开始。
+- `qpack_conn.rs` 中的 `QpackConnection` 管理连接状态和阻塞的字段区段，处理字段区段确认、流取消和插入计数增量。使用自定义传输层的应用负责接入编码器流和解码器流。
+- `runtime/control.rs` 根据包大小和流控额度分段发送指令，受阻后从已发送的偏移继续。接收端释放控制流和 QPACK 流中已解析的字节，保留不完整的指令和乱序数据。
 
-## 畸形消息是流级错误
+运行时通告的动态表容量为 4,096 字节，最多允许 100 条流阻塞。编码器遵循对端的限制。为保证延迟到达的字段区段仍可解码，编码器保留已有条目，插入操作会导致淘汰时改用字面量。对端不允许流阻塞时，编码器收到插入计数增量后才引用新条目。解码后的字段区段按每个字段额外 32 字节计算大小，每个区段最多包含 256 个字段。
 
-RFC 9114 §4.1.2：帧序列本身合法、但违反消息规则的报文（伪首部规则、连接专用字段、与 body 不符的 `content-length`）会用 `H3_MESSAGE_ERROR`（0x010e）只中止**那一条流**并告知调用方，连接连同其上的其它请求照常工作。这个区分由错误类型（[`ErrorKind::H3Stream`](../courierust_error/index.html)）承载，流层据此决策；连接级错误只保留给真正破坏连接同步的情况（CONTROL 流违规、QPACK 失败、帧层错误）。
+编码器为 `authorization`、`proxy-authorization`、`cookie` 和 `set-cookie` 设置禁止索引标记。字面量保留字段值的原始字节。动态表使用 UTF-8 字符串，编码器将非 UTF-8 值作为字面量发送，解码器会拒绝对端编码器流中的非 UTF-8 插入指令。
 
-## QPACK 的坑
+## 连接调度
 
-QPACK 的静态表是 **0 索引**的，跟 HPACK 的 1 索引不一样。这里错一位，每条 indexed 字段行都会解到错误的头上。这正是那种"冒烟测试能过、生产环境炸掉"的 off-by-one——附录向量就是用来抓它的。
+服务器按目标连接 ID 路由数据报。本地生成的 ID 长度为 8 字节。每批接收的数据报数量有上限，接收后事件循环处理由数据包、工作线程完成通知或计时器到期激活的连接。同一连接的重复通知合并为一个就绪队列条目。每条等待中的连接在有序计时器集合中最多占一个条目。集合中有 `n` 条连接时，更新计时器的时间复杂度为 `O(log n)`。
 
-## 诚实的边界
+下一次唤醒时间由握手和空闲超时、待发送 ACK、丢包恢复、路径验证以及受阻写入共同决定。轮询器同时监听工作线程的通知套接字。独立的请求队列按连接轮转，每轮每条连接派发一个请求，每个工作线程最多对应两个尚未完成的任务。任务完成后即可使用释放的名额，无需等待新的数据报。
 
-传输长尾已实现并有测试覆盖：完整 PTO/时间阈值丢包恢复、动态本地流控 credit（MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS）、连接迁移与路径验证、stateless reset（生成与校验）、带单次保护的双向自动 key update、QPACK blocked-stream ack（解码器流上的 Section Acknowledgment / Stream Cancellation / Insert Count Increment）。刻意不做：0-RTT / early data（不承担重放防护的复杂度），以及独立实现互操作（quinn+h3 的握手互操作缺口在基准套件里如实上报，而不是造假）。这两项是把它当"互联网就绪"前的剩余事项。
+`ServerHandle::stop()` 通过工作线程使用的通知套接字唤醒 UDP 事件循环。事件循环停止派发请求，尝试在已建立的连接上发送 GOAWAY 和 CONNECTION_CLOSE，随后释放套接字和连接状态。`ServerHandle::join()` 等待清理完成。关停可能中断正在传输的响应。已开始执行的处理器或正在收集响应体的工作线程可能晚于事件循环退出，应用应确保这些操作可以结束。
 
-## Reactor 与延迟模型
+同一接收批次中需要确认的数据包可以合并确认。重复包可触发延迟 ACK。各包号空间独立维护拥塞控制所需的在途字节数。判定丢包后立即扣减在途字节数，并保留待重传的帧。发送受阻时保留待确认状态，流发送偏移和流控额度在发送成功后才更新。
 
-reactor 是 poller 驱动的事件循环（一个 UDP socket、一根 wake pipe、有界 drain），不是固定周期扫描。两条规则保证长尾是诚实的：
+## 消息缓冲与截止时间
 
-1. **每个 ack-eliciting 包立即回 ACK。** burst 的第一个包标记为"已到期"并随批次 flush，其余包合并进这同一个 ACK；只有 straggler 或重复包才打开一个有界窗口。把每个 ACK 都压在固定窗口后面正是环回长尾的根源——以前每个 cwnd-limited round 要等满 `ack_delay()` *外加* reactor 的 poll tick。
-2. **poll timeout 是绝对 deadline，不是节拍。** reactor 睡到最早的协议 deadline（待发 ACK 批次、loss/PTO 定时器、路径校验、请求超时），绝不"睡 5 ms 再看"。数据报仍然即时唤醒它；deadline 只约束纯定时器事件的等待上界。
+客户端在调用线程收集通道中的请求体，完成后才向连接池申请名额。收集请求体、等待连接或流名额、QUIC 握手和接收响应共用一个截止时间。超时间隔依次取自 `RequestBuilder::timeout`、`ClientConfig::read_timeout`，均未设置时使用 60 秒。服务端由工作线程收集处理器返回的响应体。两端均通过 `max_body` 限制单个消息体的大小。
 
-`COURIERUST_H3_ACK_DELAY_MS` / `COURIERUST_H3_MIN_ACK_DELAY_MS` 仍控制 straggler 窗口，`COURIERUST_H3_POLL_*` 约束兜底 park，`COURIERUST_H3_CWND` 控制初始拥塞窗口。`courierust_net::Stats` 里的 `h3_ack_deferred` / `h3_credit_stalls` 计数器可以证明到底是批次窗口还是拥塞窗口在给一条流限速。
+对于 HEAD 请求以及状态码为 204、205 或 304 的响应，服务端直接丢弃正文和尾部字段，无需等待生产者结束。HEAD 和 304 响应的 `Content-Length` 可描述所选表示的长度，允许非零值。服务端会移除 204 和 205 响应的 `Content-Length`。
 
-## 用法
+发送较大的消息时，首部与尾部字段块之间的正文保留原始 `Bytes`。客户端上传与服务端响应均按数据块轮转，跳过暂时没有额度的流，每轮最多发送 256 个消息数据包。
 
-公开的 `Client`/`Server`（`courierust_client` / `courierust_server`）会把 `http3://`（以及 ALPN `h3` 的 `https://`）路由进这个 runtime。`examples/h3.rs` 是可跑的端到端示例：冷连接 vs 池化复用、大响应流控、并发多路复用、证书拒绝。
+两端分别为每条连接设置 64 MiB 的缓冲预算，计入重组数据、排队请求的字段和正文、正在传输的消息缓冲、阻塞的 QPACK 字段区段及待发送指令。`runtime/buffers.rs` 在流和队列发生变化时更新字节计数，检查预算所需的时间为常数。单个编码响应上限为 32 MiB，最后一个数据块发出前按完整编码长度计入预算。每条连接最多保留 256 个已收齐且等待工作线程处理的请求，超出的请求收到 `H3_REQUEST_REJECTED`。重传副本、分配器开销、处理器和应用持有的缓冲区另占内存。
+
+接收端使用已连续接收的数据校验重叠的重传内容，并直接从重组缓冲区解析完整帧。收到 FIN 且重组完成后，接收端在原缓冲区中合并 DATA 载荷。服务端最多跟踪 1,024 条开放的请求流，其中包括由较大流 ID 隐式打开的流。已关闭的流在连接存续期间不会重新打开。
+
+活动请求超时后，客户端通知对端停止发送响应，并按已发送的字节偏移重置未完成的上传。取消操作会丢弃排队的输出和迟到的处理结果。已经开始执行的同步处理器仍可能继续运行。
+
+收到服务端 GOAWAY 后，客户端停止在该连接上打开新流，取消尚未分配流的请求，并对流 ID 大于或等于截止值的请求报告 `H3_REQUEST_REJECTED`。流 ID 较小的请求可继续完成。后续 GOAWAY 可以调低截止值。
+
+## 配置与诊断
+
+客户端启用 `ClientConfig::http3`、配置 TLS，并使用 `https://` 地址。服务端需启用 `ServerConfig::http3`，配置 TLS 身份并在 ALPN 列表中包含 `h3`。两端均拒绝将 TLS 版本上限设为 1.2 的配置。同一端口号上，服务端可通过 TCP 提供 `h2` 和 `http/1.1`，通过 UDP 提供 `h3`。可通过 `cargo run --example h3` 启动本地客户端与服务器。
+
+对外提供服务时应保持 QUIC Retry 启用。`COURIERUST_H3_RETRY=0` 仅适用于可信环境中的回环测量。禁用 Retry 后，服务端在验证源地址前不会执行防放大流量限制。
+
+`COURIERUST_H3_ACK_DELAY_MS` 和 `COURIERUST_H3_MIN_ACK_DELAY_MS` 设置 ACK 延迟范围。`COURIERUST_H3_CWND` 设置初始拥塞窗口字节数。`COURIERUST_H3_SERVER_POLL_MS`、`COURIERUST_H3_CLIENT_POLL_MS` 和 `COURIERUST_H3_CLIENT_IDLE_POLL_MS` 限制轮询等待时间。这些变量应在启动运行时前设置。`Stats::h3_ack_deferred` 统计推迟发送 ACK 的次数，`h3_credit_stalls` 统计拥塞窗口阻止发送的次数。
+
+## 错误处理与互操作性
+
+客户端逐个校验信息响应后再丢弃，因 QPACK 阻塞而延迟解码的字段区段也遵循相同规则。每个响应必须以唯一的 `:status` 开头。HTTP/3 禁止使用状态码 101。流结束前必须收到最终响应。
+
+非法伪首部、连接专用字段和内容长度不一致属于消息错误。受影响的流收到 `H3_MESSAGE_ERROR`（`0x010e`），调用方通过 `ErrorKind::H3Stream` 识别。控制流违规和 QPACK 状态失步可能导致连接关闭。
+
+运行时支持 QUIC Retry 地址验证、路径验证、连接迁移、无状态重置和密钥更新，未启用 0-RTT。若客户端声明支持 X25519 但未提供密钥份额，服务端会发送一次 TLS 1.3 HelloRetryRequest。第二次 ClientHello 必须提供该份额，并保持包括 QUIC 传输参数在内的协商参数一致。
+
+`interop` 验证 Courierust 客户端与 Quinn/h3 服务端的互操作性，并运行 Courierust 双端回环用例。`compare` 验证反向互操作性。设置 `BENCH_H3_X25519=1` 可额外验证仅启用 X25519 的 Quinn/h3 客户端，诊断结果与默认配置的计时结果分开记录。

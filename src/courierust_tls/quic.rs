@@ -352,7 +352,6 @@ pub(crate) struct QuicClient {
     retry_source_cid: Option<Vec<u8>>,
     private_key: [u8; 32],
     client_hello: Vec<u8>,
-    initial_in: Vec<u8>,
     handshake_in: Vec<u8>,
     transcript: Option<Transcript>,
     key_schedule: Option<KeySchedule>,
@@ -388,7 +387,6 @@ impl QuicClient {
             retry_source_cid: None,
             private_key: [0; 32],
             client_hello: Vec::new(),
-            initial_in: Vec::new(),
             handshake_in: Vec::new(),
             transcript: None,
             key_schedule: None,
@@ -403,7 +401,7 @@ impl QuicClient {
         }
     }
 
-    pub(crate) fn start(&mut self, source_cid: &[u8]) -> TlsResult<Vec<u8>> {
+    pub(crate) fn start(&mut self, source_cid: &[u8]) -> TlsResult<()> {
         let mut random = [0u8; 32];
         super::handshake::fill_entropy(&mut random)?;
         super::handshake::fill_entropy(&mut self.private_key)?;
@@ -416,12 +414,16 @@ impl QuicClient {
             Some(&self.server_name),
             Some(&params),
         );
-        Ok(self.client_hello.clone())
+        Ok(())
+    }
+
+    /// QUIC Retry reuses the same ClientHello starting at offset zero.
+    pub(crate) fn client_hello(&self) -> &[u8] {
+        &self.client_hello
     }
 
     pub(crate) fn on_initial(&mut self, bytes: &[u8]) -> TlsResult<()> {
-        append_bounded(&mut self.initial_in, bytes, MAX_CRYPTO_BUFFER)?;
-        let message = parse_single_message(&self.initial_in, HS_SERVER_HELLO)?;
+        let message = parse_single_message(bytes, HS_SERVER_HELLO)?;
         if super::handshake::is_hello_retry_request(&message[4..]) {
             return Err(TlsError::Protocol(
                 "QUIC peer sent HelloRetryRequest for an offered group".into(),
@@ -435,13 +437,13 @@ impl QuicClient {
         }
         let mut transcript = Transcript::new(sh.suite.hash());
         transcript.update(&self.client_hello);
-        transcript.update(&message);
+        transcript.update(message);
         let shared = x25519::x25519(&self.private_key, &sh.key_share);
         super::handshake::validate_shared_secret(&shared)?;
         let th = transcript.current_hash();
         self.key_schedule = Some(KeySchedule::handshake(sh.suite, &shared, &th));
         self.transcript = Some(transcript);
-        self.initial_in.clear();
+        self.client_hello = Vec::new();
         Ok(())
     }
 
@@ -668,6 +670,8 @@ pub(crate) struct QuicServer {
     alpn: Vec<Vec<u8>>,
     server_transport: TransportParameters,
     server_source_cid: Vec<u8>,
+    /// Only present between HelloRetryRequest and the second ClientHello.
+    retry: Option<(CipherSuite, Vec<u8>)>,
     transcript: Option<Transcript>,
     key_schedule: Option<KeySchedule>,
     complete: bool,
@@ -685,13 +689,21 @@ impl QuicServer {
             alpn,
             server_transport,
             server_source_cid,
+            retry: None,
             transcript: None,
             key_schedule: None,
             complete: false,
         }
     }
 
+    pub(crate) fn retry_pending(&self) -> bool {
+        self.retry.is_some()
+    }
+
     pub(crate) fn on_client_hello(&mut self, bytes: &[u8]) -> TlsResult<QuicTlsFlight> {
+        if self.key_schedule.is_some() {
+            return Err(TlsError::Protocol("unexpected QUIC ClientHello".into()));
+        }
         let message = parse_single_message(bytes, HS_CLIENT_HELLO)?;
         let ch: ClientHelloInfo = parse_client_hello(
             &message[4..],
@@ -709,14 +721,44 @@ impl QuicServer {
                 "server is not configured to negotiate ALPN h3".into(),
             ));
         }
-        if self.identity.cert_chain.is_empty() || self.identity.private_key.is_empty() {
+        if self.identity.is_empty() {
             return Err(TlsError::Certificate(
                 "QUIC server identity is incomplete".into(),
             ));
         }
-        let ch_share = ch.key_share.ok_or_else(|| {
-            TlsError::Protocol("QUIC ClientHello lacks an X25519 key share".into())
-        })?;
+        if !ch.x25519_in_groups {
+            return Err(TlsError::Protocol(
+                "no shared QUIC key exchange group".into(),
+            ));
+        }
+        let mut transcript = if let Some((suite, hash)) = &self.retry {
+            if ch.suite != *suite
+                || ch.key_share.is_none()
+                || super::handshake::retry_hash(&message[4..], *suite, true)? != *hash
+            {
+                return Err(TlsError::Protocol(
+                    "invalid retried QUIC ClientHello".into(),
+                ));
+            }
+            self.retry = None;
+            self.transcript
+                .take()
+                .ok_or_else(|| TlsError::Internal("missing QUIC retry transcript".into()))?
+        } else {
+            Transcript::new(ch.suite.hash())
+        };
+        let Some(ch_share) = ch.key_share else {
+            let hash = super::handshake::retry_hash(&message[4..], ch.suite, false)?;
+            let initial = super::handshake::build_hello_retry_request(ch.suite, &ch.session_id);
+            transcript.update(&super::handshake::message_hash_message(message, ch.suite));
+            transcript.update(&initial);
+            self.transcript = Some(transcript);
+            self.retry = Some((ch.suite, hash));
+            return Ok(QuicTlsFlight {
+                initial,
+                ..Default::default()
+            });
+        };
         let mut s_priv = [0u8; 32];
         super::handshake::fill_entropy(&mut s_priv)?;
         let s_pub = x25519::x25519(&s_priv, &x25519::BASE_POINT);
@@ -725,15 +767,15 @@ impl QuicServer {
         let mut random = [0u8; 32];
         super::handshake::fill_entropy(&mut random)?;
         let params = self.server_transport.encode(&self.server_source_cid)?;
-        let sh = super::handshake::build_server_hello(&random, &s_pub, ch.suite, &ch.session_id);
-        let mut transcript = Transcript::new(ch.suite.hash());
-        transcript.update(&message);
+        let sh =
+            super::handshake::build_server_hello(&random, &s_pub, ch.suite, &ch.session_id, false);
+        transcript.update(message);
         transcript.update(&sh);
         let th = transcript.current_hash();
         let mut ks = KeySchedule::handshake(ch.suite, &shared, &th);
 
         let ee = encrypted_extensions_h3(Some(&params));
-        let cert = certificate_message(&self.identity.cert_chain)?;
+        let cert = certificate_message(self.identity.cert_chain())?;
         transcript.update(&ee);
         transcript.update(&cert);
         let cv_hash = transcript.current_hash();
@@ -787,7 +829,7 @@ impl QuicServer {
                 description: 51,
             });
         }
-        self.transcript_mut()?.update(&message);
+        self.transcript_mut()?.update(message);
         self.complete = true;
         let ks = self.key_schedule_ref()?;
         Ok(QuicTlsFlight {
@@ -879,7 +921,7 @@ fn certificate_message(chain: &[Vec<u8>]) -> TlsResult<Vec<u8>> {
     Ok(encode_hs(HS_CERTIFICATE, &body))
 }
 
-fn parse_single_message(bytes: &[u8], expected_type: u8) -> TlsResult<Vec<u8>> {
+fn parse_single_message(bytes: &[u8], expected_type: u8) -> TlsResult<&[u8]> {
     let message = parse_hs(bytes)
         .ok_or_else(|| TlsError::Protocol("incomplete TLS handshake message".into()))?;
     let total = 4usize
@@ -890,7 +932,7 @@ fn parse_single_message(bytes: &[u8], expected_type: u8) -> TlsResult<Vec<u8>> {
             "unexpected TLS handshake message layout".into(),
         ));
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn next_complete_message(buf: &[u8]) -> TlsResult<Option<Vec<u8>>> {
@@ -930,4 +972,89 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::courierust_tls::{handshake, testdata};
+
+    fn server() -> QuicServer {
+        QuicServer::new(
+            testdata::server_identity(),
+            vec![b"h3".to_vec()],
+            TransportParameters::default(),
+            vec![1; 8],
+        )
+    }
+
+    fn hello(share: Option<&[u8; 32]>, cid: u8) -> Vec<u8> {
+        let params = TransportParameters::default().encode(&[cid; 8]).unwrap();
+        handshake::build_client_hello_negotiated(
+            &[7; 32],
+            share,
+            &[b"h3".to_vec()],
+            Some("localhost"),
+            Some(&params),
+            true,
+            false,
+            None,
+        )
+    }
+
+    #[test]
+    fn quic_hello_retry_binds_both_hellos_and_finished() {
+        let mut server = server();
+        let first = hello(None, 2);
+        let retry = server.on_client_hello(&first).unwrap();
+        assert!(server.retry_pending());
+        assert!(handshake::is_hello_retry_request(&retry.initial[4..]));
+        assert!(retry.handshake.is_empty() && retry.handshake_read.is_none());
+        assert!(retry.application_write.is_none() && retry.peer_transport.is_none());
+        let private = [5; 32];
+        let public = x25519::x25519(&private, &x25519::BASE_POINT);
+        let second = hello(Some(&public), 2);
+        let flight = server.on_client_hello(&second).unwrap();
+        assert!(!server.retry_pending());
+        let sh = parse_server_hello(&flight.initial[4..]).unwrap();
+        let shared = x25519::x25519(&private, &sh.key_share);
+        let mut transcript = Transcript::new(sh.suite.hash());
+        transcript.update(&handshake::message_hash_message(&first, sh.suite));
+        transcript.update(&retry.initial);
+        transcript.update(&second);
+        transcript.update(&flight.initial);
+        let ks = KeySchedule::handshake(sh.suite, &shared, &transcript.current_hash());
+        transcript.update(&flight.handshake);
+        let verify = finished_verify_data(&ks, ks.client_handshake(), &transcript.current_hash());
+        server
+            .on_client_finished(&encode_hs(HS_FINISHED, &verify))
+            .unwrap();
+        assert!(server.complete);
+        assert!(server.on_client_hello(&second).is_err());
+    }
+
+    #[test]
+    fn quic_rejects_missing_share_and_changed_retry_parameters() {
+        let first = hello(None, 2);
+        let mut changed_random = hello(Some(&x25519::BASE_POINT), 2);
+        changed_random[6] ^= 1;
+        for second in [
+            first.clone(),
+            changed_random,
+            hello(Some(&x25519::BASE_POINT), 3),
+        ] {
+            let mut server = server();
+            server.on_client_hello(&first).unwrap();
+            assert!(server.on_client_hello(&second).is_err());
+            assert!(server.key_schedule.is_none());
+        }
+        let mut unsupported = first;
+        let groups = [0, 10, 0, 6, 0, 4, 0, 29, 0, 23];
+        let offset = unsupported
+            .windows(groups.len())
+            .position(|group| group == groups)
+            .unwrap();
+        unsupported[offset + 7] = 24;
+        assert!(server().on_client_hello(&unsupported).is_err());
+    }
 }

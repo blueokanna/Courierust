@@ -1,28 +1,19 @@
 # courierust_h1
 
-HTTP/1.x wire helpers shared by the client and the server: request-line parsing, header-block reading, body framing (Content-Length / chunked), and head serialization. This is where HTTP/1.1 actually gets *parsed*, as opposed to modeled (`courierust_http`).
+The HTTP/1.x codec parses start lines, header fields and message framing. It serializes request and response heads and encodes chunks. It builds with `no_std + alloc` and uses the message types in `courierust_http`.
 
-## The part that must be strict
+## Parsing and limits
 
-**Request-line parsing** follows RFC 9112 §3 to the letter: exactly three tokens (`METHOD SP target SP HTTP/x.y`), version required, trailing junk rejected. The reason isn't pedantry — it's smuggling. If a proxy and your server disagree on where a message boundary is, attackers get to smuggle requests. Strict three-token parsing is the cheap way to make disagreement impossible.
+- `parse_request_line` requires exactly three space-separated components, `METHOD SP target SP HTTP/x.y`. Only `CONNECT` accepts an authority target. The host is an ASCII name or a bracketed IPv6 address. An explicit decimal port from 1 to 65535 is required, as in `example.test:443` or `[::1]:443`.
+- `read_headers_scratch` reuses line storage across requests. Each line, including its terminator, must be shorter than 64 KiB. The reader accepts at most 1,024 fields and defaults to 1 MiB per header block. The HTTP client uses `max_header_list` for each response header block.
+- `body_length` first accounts for responses without a body, including HEAD, informational, 204 and 304 responses. When determining framing it rejects conflicting `Content-Length` values and the combination of `Transfer-Encoding` and `Content-Length`. A transfer-coding list must contain `chunked` exactly once, in the final position.
+- `read_body_fixed_scratch` and `read_body_chunked_scratch` enforce the supplied body limit. The blocking and event-driven server paths share the chunk-size parser. The size requires one or more hexadecimal digits. Signs and leading whitespace are invalid.
+- `keep_alive_requested` and `wants_close` match complete tokens across repeated `Connection` fields. `close` takes precedence over `keep-alive`. HTTP/1.0 requires explicit `keep-alive` for persistence.
 
-**Chunked framing** is the same story. Chunk sizes, CRLF terminators, trailer sections — all parsed by a *single* shared parser, and the event-driven incremental server path reuses that exact parser (see `courierust_server::event`). Two code paths that disagree on a request's meaning are exactly how smuggling happens behind a proxy, so there is exactly one authority.
+## Serialization and connection reuse
 
-## What's here
+An HTTP/1 request that specifies `Connection: close` sends a single `close` option. The client reads the response and drops the connection even if the peer advertises `keep-alive`. In h2c Upgrade mode this request stays on HTTP/1.1 and leaves any existing HTTP/2 connection available for other requests.
 
-- `parse_request_line` requires three tokens. Only `CONNECT` accepts an authority target. Use an ASCII host (letters, digits, dots, hyphens or underscores) or bracketed IPv6 address and a decimal port from 1 to 65535, e.g. `example.test:443` or `[::1]:443`.
-- `read_headers_scratch` — header block reading against caps (line/header-count/block-size), reusing a `Scratch` so a keep-alive steady state allocates no *scratch* buffer per request (the fields themselves still land in the `HeaderMap`).
-- `body_length` — decides `None` / `Content-Length` / `chunked` from the method + headers. A message carrying **both** framings is *refused*, not resolved (RFC 9112 §6.1, CWE-444): two peers reading the same bytes as two different messages is exactly how a request-smuggling desync is built, so this layer never picks a winner a neighbour might not pick. Duplicate `Content-Length` fields with differing values, a repeated `chunked`, and a `chunked` that is not the final coding are refused for the same reason. `HTTP/2` and `HTTP/3` forbid `transfer-encoding` outright and are rejected there.
-- `read_body_fixed_scratch` / `read_body_chunked_scratch` — bounded body reads (a huge advertised length is rejected up front, not waited for).
-- `parse_chunk_size` — the single authority for chunk sizes, shared by the blocking and event-driven paths. The size is strictly `1*HEXDIG` (RFC 9112 §7.1): a sign, leading space, or a non-hex digit in the size is rejected instead of being parsed leniently.
-- `write_request_head` / `write_response_head` — serialization.
-- `keep_alive_requested` / `wants_close` — exact-token `Connection` semantics (a `closex` token does *not* close), so the two server paths never disagree.
-- `is_hop_by_hop` — the RFC 9110 hop-by-hop field list.
+`write_request_head` and `write_response_head` append to a caller-owned buffer. They borrow ordered fields, preserve duplicates, omit pseudo-headers and validate names and values before writing each field. Discard any partially written head on error. `encode_chunk` writes a data chunk and `CHUNKED_END` terminates a chunked body without trailers.
 
-## The caps
-
-64 KiB per line, 1024 headers, 1 MiB header block, body limits from config. Slowloris feeds are bounded before they become a problem.
-
-## Usage
-
-The client and server call these directly. If you're writing your own h1 transport, this is the parsing layer to reuse — it's shared for a reason.
+The client uses the same writer and response parser for ordinary HTTP/1.1 requests and h2c Upgrade. Both require a buffered request body. A declared `Content-Length` must match the body length. The client accepts up to 32 informational responses before the final response. After a valid `101 Switching Protocols`, the HTTP/2 driver receives the socket and any bytes already read beyond the upgrade. If the server declines, the client finishes the HTTP/1 response under the request timeout and can reuse the connection after restoring its configured timeout.

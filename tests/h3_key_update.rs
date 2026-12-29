@@ -43,7 +43,6 @@ fn h3_automatic_bidirectional_key_update_keeps_connection_alive() {
                 .with_body(Body::Bytes(courierust::courierust_bytes::Bytes::from(path)))
         })
         .unwrap();
-    std::mem::forget(handle);
 
     let client = Client::with_config(ClientConfig {
         http3: true,
@@ -68,4 +67,7 @@ fn h3_automatic_bidirectional_key_update_keeps_connection_alive() {
         let body = resp.body.collect().unwrap();
         assert_eq!(body.to_str().unwrap(), format!("/key-update-{i}"));
     }
+    drop(client);
+    handle.stop();
+    handle.join().unwrap();
 }

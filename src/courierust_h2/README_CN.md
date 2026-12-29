@@ -1,37 +1,28 @@
 # courierust_h2
 
-HTTP/2（RFC 9113）：帧、流状态机、流控、RFC 9218 优先级。`no_std`、零依赖，泛型于本 crate 的 `Read`/`Write` trait——所以**同一套 codec** 既能跑在 TCP 上，也能跑在 TLS 流上。
+HTTP/2 协议核心实现 RFC 9113 帧编解码、流状态管理、HPACK 集成、流控和 RFC 9218 优先级。`connection::Connection` 使用本库的 `Read` 与 `Write` 接口，支持 `no_std + alloc`。启用 `std` 后，客户端和服务端负责轮询、套接字及 TLS。
 
-没错，又一个 HTTP/2 实现。区别是：这个不包 `h2`。
+## 连接状态
 
-## 里面有什么
-
-- **完整帧编解码**——DATA / HEADERS / PRIORITY / RST_STREAM / SETTINGS / PUSH_PROMISE / PING / GOAWAY / WINDOW_UPDATE / CONTINUATION，外加 RFC 9218 的 `PRIORITY_UPDATE`（类型 `0x10`）。
-- **严格按 §5.1 的流状态机**。非法迁移直接 `PROTOCOL_ERROR`。没有"差不多"的状态。
-- **畸形消息是流级错误**（RFC 9113 §8.1.1）：非法字段块——连接专用字段（§8.2.2）、常规字段之后的伪首部或对该消息类型未定义的伪首部（§8.3）、携带伪首部或分帧字段的 trailer——会用 `PROTOCOL_ERROR` 复位*那一条流*，连接与其它流保持可用，而不是让一个坏请求拖垮整个多路复用。两个值得知道的推论：RFC 8441 扩展 CONNECT（`:protocol`）的拒绝方式正是 RFC 8441 §3 为「对端从未声明 `SETTINGS_ENABLE_CONNECT_PROTOCOL`」定义的；而在 h2 连接上发 HTTP/1.1 式的 WebSocket `Upgrade`，得到的是被复位的流，而不是一个被交给 handler 的普通请求。连接级错误只留给真会破坏连接同步的情况：HPACK 解码失败（`COMPRESSION_ERROR`）、帧层违规，以及相互冲突的分帧字段（请求走私，CWE-444）。
-- **两级流控**（连接级 + 每流），窗口按帧推进，双向都查溢出。
-- **RFC 9218 优先级**——`Priority` 头 / `PRIORITY_UPDATE` 解析，背后是 WUCS 调度器（`priority.rs`）。每帧 O(1)，可证明反饥饿；设计稿在 `blogs/01-wucs-scheduler.md`。
-- **BCR（批量信用回流）**——已收数据信用攒批归还，而不是每帧一个 `WINDOW_UPDATE`。控制帧降一个数量级；窗口永远不会坍缩到 0，发送方不会卡在 RTT 上。见 `blogs/02-bcr-flow-control.md`。
-
-## 架构
-
-`connection.rs` 是有状态的心脏——它拥有流表、两级流控窗口、WUCS 调度器和编解码器的接线，并产出一条有序事件流供传输层消费。其余是零件：
-
-| 文件 | 角色 |
+| 模块 | 职责 |
 |---|---|
-| `frame.rs` | 每种帧的线上编解码 |
-| `stream.rs` | 每流状态 + 发送/接收窗口 |
-| `flow.rs` | `FlowWindow`，i64 饱和运算 |
-| `settings.rs` | SETTINGS 跟踪与 RFC 规定的重配规则 |
-| `priority.rs` | RFC 9218 解析 + WUCS 调度器 |
-| `error.rs` | HTTP/2 错误码 → crate 统一 `Error` |
+| `connection.rs` | 连接前言、流表、字段校验、事件交付与发送调度 |
+| `frame.rs` | 帧编解码，包括 CONTINUATION 与 PRIORITY_UPDATE |
+| `stream.rs`、`flow.rs` | 流状态迁移、收发窗口与 DATA 缓冲 |
+| `settings.rs` | 本地和对端 SETTINGS、确认与窗口调整 |
+| `priority.rs` | 解析 `Priority`，通过 WUCS 调度八个紧急级别的流 |
+| `error.rs` | HTTP/2 错误码与本库 `Error` 类型之间的映射 |
 
-连接泛型于 `Read`/`Write`——这正是阻塞服务器、h2 客户端 driver 线程、（经 TLS 记录层）HTTPS 三处复用同一份实现的原因。
+客户端收到对端 SETTINGS 后才打开新流。半关闭流仍占用 `SETTINGS_MAX_CONCURRENT_STREAMS` 规定的并发名额。没有可用名额时，驱动将请求排队并检查等待期间的截止时间。
 
-## 加固
+## 接收额度
 
-这层把对端每个字节都当恶意：HPACK 炸弹（整数溢出、头列表上限、动态表大小、Huffman EOS/padding）、流控窗口溢出（`FLOW_CONTROL_ERROR`）、无 body 消息上的 DATA、流结束时的 `content-length` 不匹配、idle 流上的 RST、`SETTINGS_TIMEOUT`、keepalive 死对端检测。39 个加固测试就是干这个的。
+编解码器批量发送 `WINDOW_UPDATE`。设置 `auto_release_credit = false` 后，应用在读取仍开放的流时调用 `release_data(stream_id, n)` 归还 DATA 额度。填充字节由编解码器处理。窗口为零时，即使归还的字节数未达到批量更新阈值，也可以恢复传输。
 
-## 用法
+`set_receive_budget(bytes)` 限制同一连接上各流未读 DATA 载荷的总量，须在首次轮询前调用。协议规定初始连接窗口至少为 65,535 字节。启用此预算后，应用须通过 `release_buffered(n)` 为每个已读取或丢弃的载荷字节归还一次额度，流关闭后也适用。连接额度与单流额度分别归还。
 
-通常你不直接碰它——`courierust_client` 和 `courierust_server` 会驱动它。但如果你想要一个跑在自己传输上的裸 h2 codec，`connection::Connection` 是公开的，测试很全。
+`std` 客户端使用 256 KiB 单流窗口和 1 MiB 连接预算。`ChannelStream` 上报读取进度，提前释放时请求取消未完成的流。已完成响应的未读数据仍占用连接额度，直到应用读取或丢弃该响应。应用已接收的数据块和传输元数据另占内存。
+
+## 协议错误
+
+伪首部顺序错误、禁用的连接专用字段和非法尾部字段会触发流错误。HTTP/2 连接不支持 HTTP/1.1 WebSocket Upgrade 和 RFC 8441 扩展 CONNECT。HPACK 解码失败可能导致压缩状态失步并关闭连接。协议测试覆盖字段大小限制、Huffman 填充、窗口溢出、内容长度不一致、SETTINGS 超时和连接保活。
